@@ -379,6 +379,9 @@ pub enum ErrorCode {
 #[serde(tag = "type")]
 pub enum Response {
     Ack,
+    Progress {
+        message: String,
+    },
     Error {
         error: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

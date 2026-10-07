@@ -118,6 +118,7 @@ pub async fn login_with(
         Err(rbw::error::Error::TwoFactorRequired {
             providers,
             sso_email_2fa_session_token,
+            ..
         }) => {
             if token.is_some() {
                 return Err(coded(
