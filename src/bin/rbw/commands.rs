@@ -2688,9 +2688,9 @@ fn version_or_quit() -> anyhow::Result<u32> {
 }
 
 // Prints the field names `rbw edit --field` accepts for this entry. Field
-// values are deliberately not decrypted. For an entry that asks for the
-// master password again, its custom field names are protected too, so they
-// are left out instead of making completion prompt for the password.
+// values are deliberately not decrypted. Custom names are asked for in a
+// noninteractive request, so a closed reprompt entry leaves them out instead
+// of prompting; one opened with `rbw item unlock` lists them.
 fn print_editable_field_names(entry: &rbw::db::Entry) -> anyhow::Result<()> {
     for name in editable_field_names(entry)? {
         println!("{name}");
@@ -2731,20 +2731,10 @@ fn editable_field_names(
             fields.len()
         );
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut custom_names = Vec::new();
     for name in decrypted {
         match name {
-            // `edit --field` reads a name that parses as a built-in field as
-            // that built-in, so a custom field with the same name can't be
-            // edited and must not be offered. Two custom fields with the
-            // same name are ambiguous, so only offer the name once.
-            Ok(name)
-                if !is_builtin_field_name(&name, &entry.data)
-                    && seen.insert(name.clone()) =>
-            {
-                names.push(name);
-            }
-            Ok(_) => {}
+            Ok(name) => custom_names.push(name),
             // a name the agent won't decrypt without asking for the master
             // password (the entry is closed) only removes that suggestion;
             // the built-in names above are still useful to completion
@@ -2760,6 +2750,7 @@ fn editable_field_names(
             }
         }
     }
+    names.extend(unique_editable_custom_names(custom_names, &entry.data));
 
     Ok(names)
 }
@@ -2784,6 +2775,26 @@ fn is_editable_custom_field(field: &rbw::db::Field) -> bool {
 
 // Whether `edit --field` would treat this name as a built-in field of the
 // entry, which makes a custom field with the same name unreachable.
+// A name that parses as a built-in field is unreachable as a custom field,
+// and two custom fields with the same name are ambiguous, so neither is a
+// usable completion candidate.
+fn unique_editable_custom_names(
+    names: Vec<String>,
+    data: &rbw::db::EntryData,
+) -> Vec<String> {
+    let mut counts = std::collections::HashMap::new();
+    for name in &names {
+        *counts.entry(name.clone()).or_insert(0_usize) += 1;
+    }
+    names
+        .into_iter()
+        .filter(|name| {
+            counts.get(name).copied() == Some(1)
+                && !is_builtin_field_name(name, data)
+        })
+        .collect()
+}
+
 fn is_builtin_field_name(name: &str, data: &rbw::db::EntryData) -> bool {
     let Ok(field) = name.parse::<Field>() else {
         return false;
@@ -5769,6 +5780,18 @@ mod test_editable_fields {
         assert_eq!(
             editable_field_names(&entry).unwrap(),
             vec!["name", "notes", "username", "password", "totp", "uris"]
+        );
+    }
+
+    #[test]
+    fn test_unique_editable_custom_names() {
+        let names = ["a", "a", "password", "b", "b", "c"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        assert_eq!(
+            unique_editable_custom_names(names, &login()),
+            vec!["c".to_string()]
         );
     }
 
