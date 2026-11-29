@@ -21,6 +21,11 @@ ignore = [
     # no secret-dependent ecdsa operation runs on this code. drop this once
     # ssh-agent-lib moves to ssh-key 0.7.
     "RUSTSEC-2026-0387",
+    # wrong results from curve25519-dalek's AVX-512 backend, pulled in by
+    # ed25519-dalek through ssh-key. on 4.x that backend only builds with a
+    # nightly compiler, and rbw-ng builds on stable. drop this once
+    # ed25519-dalek allows curve25519-dalek 5.
+    "RUSTSEC-2026-0620",
 ]
 
 [bans]
