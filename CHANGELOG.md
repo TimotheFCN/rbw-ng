@@ -4,13 +4,15 @@
 
 ### Added
 
-* `rbw edit` sends the entry's revision date, so the server refuses an edit
-  that would overwrite a change another client saved after this edit synced.
-  On a conflict, the editor reopens with the text that wasn't saved (for
-  `--field`, the field value) and a line to delete; nothing is written
-  unless that line is removed. `rbw edit` and `rbw item edit` refuse to
-  write when the server didn't return a revision date, since they can't
-  detect a concurrent change then; the error code is `missing_revision`.
+* `rbw edit` no longer overwrites a change that another client saved while
+  the editor was open. The server refuses the edit, and the editor opens
+  again with the text that wasn't saved (for `--field`, the field value) and
+  a line to delete: nothing is written unless that line is removed. If the
+  entry changes once more, nothing is saved. Piped input fails with
+  `conflict` instead, since it can't be read again. `rbw edit` and
+  `rbw item edit` refuse to write when `rbw` has no revision date for the
+  entry, since they couldn't detect a concurrent change; the error code is
+  `missing_revision`.
 * `rbw edit` refuses empty piped input instead of clearing the password and
   notes, which is how a closed stdin lost an entry (doy/rbw#377). A single
   newline still means an explicitly empty password.

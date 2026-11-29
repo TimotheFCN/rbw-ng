@@ -1034,17 +1034,14 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
         encrypt_fields(item.fields.as_deref().unwrap_or(&[]), Some(entry))?;
     let mut history = entry.history.clone();
     let data = encrypt_data(&item, Some(entry), &mut history)?;
-    let revision_date = item
-        .revision_date
-        .as_deref()
-        .or(entry.revision_date.as_deref())
-        .ok_or_else(|| {
-            coded(
-                ErrorCode::MissingRevision,
-                "the server did not return a revision date for this entry, \
-                 so rbw can't tell whether it changed; refusing to edit it",
-            )
-        })?;
+    // the entry on stdin says which version it was read from; without one,
+    // the edit is checked against the last sync
+    let revision_date = crate::commands::require_revision_date(
+        item.revision_date
+            .as_deref()
+            .filter(|date| !date.trim().is_empty())
+            .or(entry.revision_date.as_deref()),
+    )?;
     let written = rbw::actions::edit(
         &access_token,
         &refresh_token,

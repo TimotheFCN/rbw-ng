@@ -1882,7 +1882,7 @@ impl Client {
             reqwest::StatusCode::OK => {
                 let json = res.json_with_path().map_err(|source| {
                     Error::ResponseAfterWrite {
-                        detail: source.to_string(),
+                        source: Box::new(source),
                     }
                 })?;
                 Ok(SavedCipher::from_response(&json))
@@ -1993,7 +1993,7 @@ impl Client {
             reqwest::StatusCode::OK => {
                 let json = res.json_with_path().map_err(|source| {
                     Error::ResponseAfterWrite {
-                        detail: source.to_string(),
+                        source: Box::new(source),
                     }
                 })?;
                 Ok(SavedCipher::from_response(&json))
@@ -2220,7 +2220,7 @@ impl Client {
                 let folders_res: FoldersResData = res
                     .json_with_path()
                     .map_err(|source| Error::ResponseAfterWrite {
-                        detail: source.to_string(),
+                        source: Box::new(source),
                     })?;
                 Ok(folders_res.id)
             }

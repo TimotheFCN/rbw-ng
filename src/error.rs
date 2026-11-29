@@ -287,14 +287,13 @@ pub enum Error {
     #[error("invalid kdf type: {ty}")]
     InvalidKdfType { ty: String },
 
-    #[error("the entry has no revision date, so rbw can't tell whether it changed")]
-    MissingRevision,
-
+    // the server answered that it made the change, and only reading the
+    // rest of its answer failed, so the change must not be sent again
     #[error(
-        "the server accepted the change, but reading its response failed: \
-         {detail}; run `rbw sync` and do not retry the change"
+        "the server accepted the change, but reading its response failed; \
+         run `rbw sync` and do not retry the change"
     )]
-    ResponseAfterWrite { detail: String },
+    ResponseAfterWrite { source: Box<Self> },
 
     #[error("the entry changed on the server since it was last synced")]
     CipherOutOfDate,
@@ -330,7 +329,6 @@ impl Error {
             }
             Self::RegistrationRequired => ErrorCode::RegistrationRequired,
             Self::CipherOutOfDate => ErrorCode::Conflict,
-            Self::MissingRevision => ErrorCode::MissingRevision,
             Self::ResponseAfterWrite { .. } => ErrorCode::LocalState,
             Self::InvalidProfile { .. }
             | Self::InvalidGeneratorOptions { .. } => ErrorCode::InvalidInput,
@@ -403,11 +401,8 @@ mod test {
         let error = anyhow::Error::new(Error::CipherOutOfDate)
             .context("failed to edit");
         assert_eq!(code(&error), ErrorCode::Conflict);
-        let error = anyhow::Error::new(Error::MissingRevision)
-            .context("failed to edit");
-        assert_eq!(code(&error), ErrorCode::MissingRevision);
         let error = anyhow::Error::new(Error::ResponseAfterWrite {
-            detail: "connection closed".to_string(),
+            source: Box::new(Error::RequestFailed { status: 500 }),
         })
         .context("failed to add");
         assert_eq!(code(&error), ErrorCode::LocalState);

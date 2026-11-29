@@ -54,7 +54,7 @@ The message is for people and can change. Some codes carry more:
 | `reprompt_required` | the entry asks for the master password again; open it with `rbw item unlock` |
 | `not_found` | no entry or folder with this id, or the entry has no such field |
 | `conflict` | the entry changed on the server since the last sync |
-| `missing_revision` | the server didn't return the entry's revision date, so rbw can't tell whether it changed |
+| `missing_revision` | `rbw` has no revision date for the entry, so it can't tell whether the entry changed; run `rbw sync` and try again |
 | `local_state` | the server accepted the change, but the local follow-up failed (refresh, read-back, or output); run `rbw sync` and do not retry the write |
 | `forbidden` | the server refused, for example an entry in a read-only collection |
 | `unsupported` | `rbw` can't do this yet |
@@ -254,7 +254,10 @@ official clients do. It keeps what `rbw` doesn't save, such as passkeys and
 attachments. If the entry changed on the server since the `revisionDate` of
 the entry on stdin, as `rbw item get` printed it, the edit fails with
 `conflict` instead of overwriting the change; without a `revisionDate`, it
-fails if the entry changed since the last sync.
+fails if the entry changed since the last sync. If `rbw` has no revision date
+for the entry either, which happens with a db from before rbw-ng 1.19 until
+the next sync, the edit fails with `missing_revision`; run `rbw sync` and try
+again.
 
 Entries shared through an organization are read, edited and deleted like the
 others; an edit keeps the entry's `organizationId`, also when the item on stdin

@@ -758,12 +758,7 @@ fn main() {
     if let Err(e) = res {
         let status = commands::exit_status(&e);
         if json_errors() {
-            let code = if commands::is_local_state_after_write(&e) {
-                rbw::protocol::ErrorCode::LocalState
-            } else {
-                rbw::error::code(&e)
-            };
-            print_json_error(code, &format!("{e:#}"));
+            print_json_error(rbw::error::code(&e), &format!("{e:#}"));
         } else {
             eprintln!("{e:#}");
         }
