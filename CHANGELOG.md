@@ -6,8 +6,10 @@
 
 * `rbw get --list-editable-fields` lists the fields `rbw edit --field`
   accepts for an entry: the builtin fields for its type and its custom
-  fields, without linked fields. It decrypts field names only, so shell
-  completion doesn't trigger the master password prompt for hidden values.
+  fields, without linked fields or names that collide with a builtin one.
+  For an entry that asks for the master password again, custom field names
+  are left out because the agent protects them too; completion doesn't
+  prompt for the password.
 
 ## [1.19.0] - 2026-11-26
 

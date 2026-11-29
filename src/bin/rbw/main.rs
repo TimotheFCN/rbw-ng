@@ -188,7 +188,9 @@ enum Opt {
         #[arg(
             long,
             conflicts_with = "list_fields",
-            help = "List the fields `rbw edit --field` can change"
+            help = "List the fields `rbw edit --field` can change; custom \
+                names need the entry opened if it asks for the master \
+                password again"
         )]
         list_editable_fields: bool,
     },

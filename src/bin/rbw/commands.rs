@@ -2688,8 +2688,9 @@ fn version_or_quit() -> anyhow::Result<u32> {
 }
 
 // Prints the field names `rbw edit --field` accepts for this entry. Field
-// values are deliberately not decrypted: hidden values are what the master
-// password reprompt protects, and shell completion shouldn't ask for it.
+// values are deliberately not decrypted. For an entry that asks for the
+// master password again, its custom field names are protected too, so they
+// are left out instead of making completion prompt for the password.
 fn print_editable_field_names(entry: &rbw::db::Entry) -> anyhow::Result<()> {
     for name in editable_field_names(entry)? {
         println!("{name}");
@@ -2708,6 +2709,13 @@ fn editable_field_names(
         .iter()
         .map(|name| (*name).to_string())
         .collect();
+
+    // field names are protected values of a reprompt entry: asking the agent
+    // to decrypt them would open pinentry, which is what completion must not
+    // do. The built-in names above need no decryption.
+    if entry.master_password_reprompt() {
+        return Ok(names);
+    }
 
     let fields: Vec<&rbw::db::Field> = entry
         .fields
@@ -2731,10 +2739,24 @@ fn editable_field_names(
         );
     }
     for name in decrypted {
-        names.push(
-            name.map_err(rbw::protocol::DecryptError::into_error)
-                .context("failed to decrypt a field name")?,
-        );
+        match name {
+            // `edit --field` reads a name that parses as a built-in field as
+            // that built-in, so a custom field with the same name can't be
+            // edited and must not be offered.
+            Ok(name) if !is_builtin_field_name(&name, &entry.data) => {
+                names.push(name);
+            }
+            Ok(_) => {}
+            // a name the agent won't decrypt (for example because an earlier
+            // reprompt was canceled) only removes that suggestion; the
+            // built-in names above are still useful to completion
+            Err(err) => {
+                eprintln!(
+                    "failed to decrypt a field name: {}",
+                    err.into_error()
+                );
+            }
+        }
     }
 
     Ok(names)
@@ -2756,6 +2778,20 @@ fn editable_builtin_field_names(
 
 fn is_editable_custom_field(field: &rbw::db::Field) -> bool {
     field.ty != Some(rbw::api::FieldType::Linked) && field.name.is_some()
+}
+
+// Whether `edit --field` would treat this name as a built-in field of the
+// entry, which makes a custom field with the same name unreachable.
+fn is_builtin_field_name(name: &str, data: &rbw::db::EntryData) -> bool {
+    let Ok(field) = name.parse::<Field>() else {
+        return false;
+    };
+    matches!(field, Field::Name | Field::Notes)
+        || (matches!(data, rbw::db::EntryData::Login { .. })
+            && matches!(
+                field,
+                Field::Username | Field::Password | Field::Totp | Field::Uris
+            ))
 }
 
 // Finds an entry without decrypting its values. Used where only the
@@ -5683,6 +5719,55 @@ mod test_editable_fields {
             Some("a")
         )));
         assert!(!is_editable_custom_field(&field(FieldType::Text, None)));
+    }
+
+    #[test]
+    fn test_is_builtin_field_name() {
+        use rbw::db::EntryData;
+        for name in ["name", "notes", "password", "user", "code", "urls"] {
+            assert!(is_builtin_field_name(name, &login()), "{name}");
+        }
+        for name in ["number", "whatever"] {
+            assert!(!is_builtin_field_name(name, &login()), "{name}");
+        }
+        for name in ["name", "note", "notes"] {
+            assert!(
+                is_builtin_field_name(name, &EntryData::SecureNote),
+                "{name}"
+            );
+        }
+        for name in ["password", "user", "number"] {
+            assert!(
+                !is_builtin_field_name(name, &EntryData::SecureNote),
+                "{name}"
+            );
+        }
+        let card = EntryData::Card {
+            cardholder_name: None,
+            number: None,
+            brand: None,
+            exp_month: None,
+            exp_year: None,
+            code: None,
+        };
+        assert!(is_builtin_field_name("name", &card));
+        assert!(is_builtin_field_name("notes", &card));
+        assert!(!is_builtin_field_name("number", &card));
+        assert!(!is_builtin_field_name("card", &card));
+    }
+
+    #[test]
+    fn test_editable_field_names_skips_reprompt_entries() {
+        let mut entry = entry(
+            login(),
+            vec![field(rbw::api::FieldType::Text, Some("custom"))],
+        );
+        entry.master_password_reprompt =
+            rbw::api::CipherRepromptType::Password;
+        assert_eq!(
+            editable_field_names(&entry).unwrap(),
+            vec!["name", "notes", "username", "password", "totp", "uris"]
+        );
     }
 
     #[test]
