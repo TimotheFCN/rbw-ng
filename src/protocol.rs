@@ -282,6 +282,9 @@ pub enum Action {
     // Serve SSH also at the socket of the macOS service, which rbw ssh-agent
     // install leaves unloaded until this agent stops
     ServeServiceSocket,
+    // Stop serving SSH there, and remove the socket: rbw ssh-agent
+    // uninstall asks it
+    StopServiceSocket,
     Quit,
     Version,
 }

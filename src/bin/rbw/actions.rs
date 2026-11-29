@@ -270,6 +270,11 @@ pub fn serve_service_socket() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::ServeServiceSocket)
 }
 
+#[cfg(target_os = "macos")]
+pub fn stop_service_socket() -> anyhow::Result<()> {
+    simple_action(rbw::protocol::Action::StopServiceSocket)
+}
+
 pub fn unlock_touch_id() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::UnlockTouchId)
 }

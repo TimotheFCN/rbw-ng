@@ -166,8 +166,23 @@ pub fn uninstall(name: &str) -> anyhow::Result<bool> {
     if !installed(name) {
         return Ok(false);
     }
+    // Unloading the job stops the job's agent. An agent that runs while the
+    // job isn't loaded serves the job's socket itself and goes on after
+    // uninstall, so it's asked to stop serving it.
+    let loaded = loaded(name);
     unload(name)?;
+    if !loaded && super::running_agent().is_some() {
+        if let Err(e) = crate::actions::stop_service_socket() {
+            // an agent older than this rbw doesn't know the request; with
+            // the file removed below, SSH can't reach its listener anyway
+            log::warn!(
+                "the agent that runs couldn't stop serving the service's \
+                socket ({e:#}); it stops when the agent does"
+            );
+        }
+    }
     super::remove_file(&plist_path(name)?)?;
+    // a socket the agent didn't make, or one left by an agent that stopped
     remove_socket(&rbw::dirs::service_ssh_agent_socket_file())?;
     Ok(true)
 }
