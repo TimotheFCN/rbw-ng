@@ -88,9 +88,9 @@ pub struct State {
     pub touch_id_unlock: bool,
     // Ask before every SSH signature, kept the same way.
     pub ssh_confirm: bool,
-    // whether the agent serves SSH at the macOS service's socket too, while
+    // the macOS service's socket, when the agent serves SSH there too while
     // the service waits for it to stop
-    pub serves_service_socket: bool,
+    pub service_socket: Option<ServiceSocket>,
     #[cfg(target_os = "macos")]
     pub biometric_unlock: Option<std::sync::Arc<crate::biometric::Session>>,
 
@@ -219,8 +219,60 @@ impl State {
     }
 }
 
+// A socket the agent bound at the service's path. rbw ssh-agent uninstall
+// removes the file while the agent goes on, and a later install asks the
+// agent to serve the path again: the file it bound tells whether it still
+// does.
+pub struct ServiceSocket {
+    // the file's device and inode
+    pub file: (u64, u64),
+    pub task: tokio::task::AbortHandle,
+}
+
+impl ServiceSocket {
+    // Whether the path still leads to the socket this agent listens on.
+    pub fn is_at(&self, path: &std::path::Path) -> bool {
+        file_id(path) == Some(self.file)
+    }
+}
+
+pub fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+impl Drop for ServiceSocket {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[cfg(test)]
 mod test {
+
+    #[tokio::test]
+    async fn a_service_socket_knows_when_its_file_is_gone_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ssh-agent-socket");
+        let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let socket = ServiceSocket {
+            file: file_id(&path).unwrap(),
+            task: tokio::spawn(async {}).abort_handle(),
+        };
+        assert!(socket.is_at(&path));
+
+        // as rbw ssh-agent uninstall leaves it
+        std::fs::remove_file(&path).unwrap();
+        assert!(!socket.is_at(&path));
+
+        // another listener at the same path
+        let _other = tokio::net::UnixListener::bind(&path).unwrap();
+        assert!(!socket.is_at(&path));
+    }
+
     use super::*;
 
     #[tokio::test]

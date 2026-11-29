@@ -720,14 +720,22 @@ pub async fn reload_config(
 }
 
 // The socket stays until the agent exits: then the service, which rbw
-// loads, binds the path again.
+// loads, binds the path again. A socket whose file was removed, by rbw
+// ssh-agent uninstall, or replaced, is bound again: ssh finds a listener by
+// its path only.
 pub async fn serve_service_socket(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 ) -> anyhow::Result<()> {
     let mut locked = state.lock().await;
-    if !locked.serves_service_socket {
-        let path = rbw::dirs::service_ssh_agent_socket_file();
+    let path = rbw::dirs::service_ssh_agent_socket_file();
+    if !locked
+        .service_socket
+        .as_ref()
+        .is_some_and(|socket| socket.is_at(&path))
+    {
+        // stop listening on a file that no longer has the path
+        locked.service_socket = None;
         // one left by an agent that stopped; the service isn't loaded, or
         // rbw wouldn't ask
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| {
@@ -741,15 +749,20 @@ pub async fn serve_service_socket(
             tokio::net::UnixListener::bind(&path).with_context(|| {
                 format!("failed to listen on {}", path.display())
             })?;
+        let file = crate::state::file_id(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
         let agent = crate::ssh_agent::SshAgent::new(state.clone());
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             if let Err(e) =
                 ssh_agent_lib::agent::listen(listener, agent).await
             {
                 log::warn!("the service's SSH socket stopped: {e}");
             }
         });
-        locked.serves_service_socket = true;
+        locked.service_socket = Some(crate::state::ServiceSocket {
+            file,
+            task: task.abort_handle(),
+        });
     }
     drop(locked);
     respond_ack(sock).await
