@@ -27,6 +27,24 @@
 * When the folder auto-created by `rbw add --folder` or `rbw generate
   --folder` can't report its id, the error says the folder was created and
   the entry was not sent, instead of claiming the entry's write landed.
+* `rbw ssh-agent install`, run again after `rbw ssh-agent uninstall` while
+  the same agent kept running, left SSH with no socket on macOS: the agent
+  answered that it served the service's socket, which uninstall had removed.
+  It now binds the socket again when its file is gone or replaced.
+* `rbw ssh-agent uninstall` on macOS has the agent that runs stop serving
+  the service's socket and remove it, instead of keeping it until the
+  agent stops.
+* `rbw-agent` no longer logs an error for each SSH request it doesn't
+  handle, such as the `session-bind@openssh.com` that ssh sends before
+  every authentication. When ssh asks for keys and the vault can't be
+  unlocked, the agent's log says which program asked and why it failed,
+  where ssh says only "agent refused operation".
+* With `base_url` set to `https://vault.bitwarden.com` or
+  `https://vault.bitwarden.eu`, the agent finds Bitwarden's notifications
+  server, and syncs as soon as the vault changes elsewhere.
+* `base_url` set to `https://api.bitwarden.com` leads to Bitwarden's US
+  servers, as `https://api.bitwarden.eu` does to the EU ones; login failed
+  with it.
 
 ## [1.19.0] - 2026-11-26
 

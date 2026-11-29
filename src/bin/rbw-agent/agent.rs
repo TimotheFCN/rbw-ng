@@ -291,6 +291,10 @@ async fn handle_request(
             crate::actions::serve_service_socket(sock, state.clone()).await?;
             false
         }
+        rbw::protocol::Action::StopServiceSocket => {
+            crate::actions::stop_service_socket(sock, state.clone()).await?;
+            false
+        }
         rbw::protocol::Action::Status => {
             crate::actions::status(sock, state.clone()).await?;
             false

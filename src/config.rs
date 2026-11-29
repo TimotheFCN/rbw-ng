@@ -89,6 +89,33 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+// The servers of one of Bitwarden's cloud regions.
+struct Cloud {
+    api: &'static str,
+    identity: &'static str,
+    // the web vault
+    vault: &'static str,
+    icons: &'static str,
+    notifications: &'static str,
+}
+
+const CLOUDS: [Cloud; 2] = [
+    Cloud {
+        api: "https://api.bitwarden.com",
+        identity: "https://identity.bitwarden.com",
+        vault: "https://vault.bitwarden.com",
+        icons: "https://icons.bitwarden.net",
+        notifications: "https://notifications.bitwarden.com",
+    },
+    Cloud {
+        api: "https://api.bitwarden.eu",
+        identity: "https://identity.bitwarden.eu",
+        vault: "https://vault.bitwarden.eu",
+        icons: "https://icons.bitwarden.eu",
+        notifications: "https://notifications.bitwarden.eu",
+    },
+];
+
 impl Config {
     pub fn new() -> Self {
         Self::default()
@@ -199,47 +226,26 @@ impl Config {
     }
 
     pub fn base_url(&self) -> String {
-        self.base_url.clone().map_or_else(
-            || "https://api.bitwarden.com".to_string(),
-            |url| {
-                let clean_url = url.trim_end_matches('/');
-                if clean_url == "https://api.bitwarden.eu" {
-                    "https://api.bitwarden.eu".to_string()
-                } else {
-                    format!("{clean_url}/api")
-                }
-            },
+        self.cloud().map_or_else(
+            || self.self_hosted("/api"),
+            |cloud| cloud.api.into(),
         )
     }
 
     pub fn identity_url(&self) -> String {
         self.identity_url.clone().unwrap_or_else(|| {
-            self.base_url.clone().map_or_else(
-                || "https://identity.bitwarden.com".to_string(),
-                |url| {
-                    let clean_url = url.trim_end_matches('/');
-                    if clean_url == "https://api.bitwarden.eu" {
-                        "https://identity.bitwarden.eu".to_string()
-                    } else {
-                        format!("{clean_url}/identity")
-                    }
-                },
+            self.cloud().map_or_else(
+                || self.self_hosted("/identity"),
+                |cloud| cloud.identity.into(),
             )
         })
     }
 
     pub fn ui_url(&self) -> String {
         self.ui_url.clone().unwrap_or_else(|| {
-            self.base_url.clone().map_or_else(
-                || "https://vault.bitwarden.com".to_string(),
-                |url| {
-                    let clean_url = url.trim_end_matches('/');
-                    if clean_url == "https://api.bitwarden.eu" {
-                        "https://vault.bitwarden.eu".to_string()
-                    } else {
-                        clean_url.to_string()
-                    }
-                },
+            self.cloud().map_or_else(
+                || self.self_hosted(""),
+                |cloud| cloud.vault.into(),
             )
         })
     }
@@ -247,33 +253,44 @@ impl Config {
     // The icon service: Bitwarden's own for its cloud servers, /icons on a
     // self-hosted one.
     pub fn icons_url(&self) -> String {
-        self.base_url.clone().map_or_else(
-            || "https://icons.bitwarden.net".to_string(),
-            |url| {
-                let clean_url = url.trim_end_matches('/');
-                if clean_url == "https://api.bitwarden.eu" {
-                    "https://icons.bitwarden.eu".to_string()
-                } else {
-                    format!("{clean_url}/icons")
-                }
-            },
+        self.cloud().map_or_else(
+            || self.self_hosted("/icons"),
+            |cloud| cloud.icons.into(),
         )
     }
 
     pub fn notifications_url(&self) -> String {
         self.notifications_url.clone().unwrap_or_else(|| {
-            self.base_url.clone().map_or_else(
-                || "https://notifications.bitwarden.com".to_string(),
-                |url| {
-                    let clean_url = url.trim_end_matches('/');
-                    if clean_url == "https://api.bitwarden.eu" {
-                        "https://notifications.bitwarden.eu".to_string()
-                    } else {
-                        format!("{clean_url}/notifications")
-                    }
-                },
+            // Bitwarden's cloud servers have no /notifications behind the
+            // web vault's address, which people often give as base_url
+            let by_vault = CLOUDS
+                .iter()
+                .find(|cloud| self.server() == Some(cloud.vault));
+            self.cloud().or(by_vault).map_or_else(
+                || self.self_hosted("/notifications"),
+                |cloud| cloud.notifications.into(),
             )
         })
+    }
+
+    // The Bitwarden cloud region that base_url names by its API server's
+    // address; the US one without base_url.
+    fn cloud(&self) -> Option<&'static Cloud> {
+        self.server().map_or_else(
+            || Some(&CLOUDS[0]),
+            |server| CLOUDS.iter().find(|cloud| cloud.api == server),
+        )
+    }
+
+    fn server(&self) -> Option<&str> {
+        self.base_url
+            .as_deref()
+            .map(|url| url.trim_end_matches('/'))
+    }
+
+    // A service at a path of a self-hosted server.
+    fn self_hosted(&self, path: &str) -> String {
+        format!("{}{path}", self.server().unwrap_or_default())
     }
 
     pub fn confirms_ssh_signatures(&self) -> bool {
@@ -414,6 +431,87 @@ mod tests {
         assert_eq!(config.icons_url(), "https://icons.bitwarden.eu");
         config.base_url = Some("https://vault.example.com/".to_string());
         assert_eq!(config.icons_url(), "https://vault.example.com/icons");
+    }
+
+    #[test]
+    fn a_cloud_regions_api_address_leads_to_its_servers() {
+        let urls = |base_url: Option<&str>| {
+            let mut config = Config::new();
+            config.base_url = base_url.map(str::to_string);
+            [
+                config.base_url(),
+                config.identity_url(),
+                config.ui_url(),
+                config.icons_url(),
+                config.notifications_url(),
+            ]
+        };
+        let us = [
+            "https://api.bitwarden.com",
+            "https://identity.bitwarden.com",
+            "https://vault.bitwarden.com",
+            "https://icons.bitwarden.net",
+            "https://notifications.bitwarden.com",
+        ];
+        assert_eq!(urls(None), us);
+        assert_eq!(urls(Some("https://api.bitwarden.com/")), us);
+        assert_eq!(
+            urls(Some("https://api.bitwarden.eu")),
+            [
+                "https://api.bitwarden.eu",
+                "https://identity.bitwarden.eu",
+                "https://vault.bitwarden.eu",
+                "https://icons.bitwarden.eu",
+                "https://notifications.bitwarden.eu",
+            ]
+        );
+        assert_eq!(
+            urls(Some("https://vault.example.com/")),
+            [
+                "https://vault.example.com/api",
+                "https://vault.example.com/identity",
+                "https://vault.example.com",
+                "https://vault.example.com/icons",
+                "https://vault.example.com/notifications",
+            ]
+        );
+    }
+
+    #[test]
+    fn notifications_come_from_the_cloud_servers_hub() {
+        let mut config = Config::new();
+        assert_eq!(
+            config.notifications_url(),
+            "https://notifications.bitwarden.com"
+        );
+        for (base_url, notifications) in [
+            (
+                "https://api.bitwarden.eu/",
+                "https://notifications.bitwarden.eu",
+            ),
+            (
+                "https://vault.bitwarden.eu",
+                "https://notifications.bitwarden.eu",
+            ),
+            (
+                "https://vault.bitwarden.com/",
+                "https://notifications.bitwarden.com",
+            ),
+            (
+                "https://vault.example.com/",
+                "https://vault.example.com/notifications",
+            ),
+        ] {
+            config.base_url = Some(base_url.to_string());
+            assert_eq!(
+                config.notifications_url(),
+                notifications,
+                "{base_url}"
+            );
+        }
+        config.notifications_url =
+            Some("https://hub.example.com".to_string());
+        assert_eq!(config.notifications_url(), "https://hub.example.com");
     }
 
     #[test]
