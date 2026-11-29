@@ -10,7 +10,7 @@
   `--field`, the field value) and a line to delete; nothing is written
   unless that line is removed. `rbw edit` and `rbw item edit` refuse to
   write when the server didn't return a revision date, since they can't
-  detect a concurrent change then.
+  detect a concurrent change then; the error code is `missing_revision`.
 * `rbw edit` refuses empty piped input instead of clearing the password and
   notes, which is how a closed stdin lost an entry (doy/rbw#377). A single
   newline still means an explicitly empty password.

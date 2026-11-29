@@ -1606,6 +1606,7 @@ pub fn after_server_write<T>(
 
 pub fn is_local_state_after_write(err: &anyhow::Error) -> bool {
     err.is::<LocalStateAfterWrite>()
+        || rbw::error::code(err) == rbw::protocol::ErrorCode::LocalState
 }
 
 pub fn exit_status(err: &anyhow::Error) -> i32 {
@@ -1964,10 +1965,8 @@ fn write_edit(
 // an edit would silently overwrite one. Refuse instead of sending it.
 fn require_revision_date(entry: &rbw::db::Entry) -> anyhow::Result<&str> {
     entry.revision_date.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "the server did not return a revision date for this entry, so \
-             rbw can't tell whether it changed; refusing to edit it"
-        )
+        anyhow::Error::new(rbw::error::Error::MissingRevision)
+            .context("refusing to edit it")
     })
 }
 
@@ -2027,6 +2026,16 @@ fn overwrite_confirmed(replayed: &str) -> bool {
         .any(|line| line.trim() == "# KEEP-SERVER-VERSION")
 }
 
+fn without_conflict_help(replayed: &str, help: &str) -> String {
+    let replayed = replayed.trim_end_matches('\n');
+    let help = help.trim_end_matches('\n');
+    replayed
+        .strip_suffix(help)
+        .unwrap_or(replayed)
+        .trim_end_matches('\n')
+        .to_string()
+}
+
 fn retry_after_conflict(
     user_id: &str,
     entry_id: &str,
@@ -2061,44 +2070,66 @@ fn retry_default_after_conflict(
         ));
     }
 
-    // refresh so the retry sends the revision the server has now
-    crate::actions::sync()
-        .context("failed to sync after the entry changed on the server")?;
-    let db = load_db()?;
-    let entry = db
-        .entries
-        .iter()
-        .find(|entry| entry.id == entry_id)
-        .cloned()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "the entry disappeared after it changed on the server"
-            )
-        })?;
-    let decrypted = decrypt_cipher_batched(&entry)?;
+    let mut contents = buffer.contents.clone();
+    let mut conflict = Some(conflict);
+    // the entry can change again while the person reads the conflict text;
+    // keep reopening with their latest version instead of discarding it
+    for _ in 0..3 {
+        // refresh so the retry sends the revision the server has now
+        crate::actions::sync().context(
+            "failed to sync after the entry changed on the server",
+        )?;
+        let db = load_db()?;
+        let entry = db
+            .entries
+            .iter()
+            .find(|entry| entry.id == entry_id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the entry disappeared after it changed on the server"
+                )
+            })?;
+        let decrypted = decrypt_cipher_batched(&entry)?;
 
-    let (replayed, source) =
-        rbw::edit::edit_from(&buffer.contents, CONFLICT_HELP)?;
-    if source != rbw::edit::Source::Editor || !overwrite_confirmed(&replayed)
-    {
-        return Err(conflict
-            .context("nothing was saved; the server's version was kept"));
+        let (replayed, source) =
+            rbw::edit::edit_from(&contents, CONFLICT_HELP)?;
+        if source != rbw::edit::Source::Editor
+            || !overwrite_confirmed(&replayed)
+        {
+            return Err(conflict.take().unwrap().context(
+                "nothing was saved; the server's version was kept",
+            ));
+        }
+
+        let (name, data, fields, notes, history) =
+            build_edit_default(&entry, &decrypted, &replayed)?;
+        match write_edit(
+            &db,
+            user_id,
+            &entry,
+            &name,
+            &data,
+            &fields,
+            notes.as_deref(),
+            &history,
+        ) {
+            Ok(written) => {
+                after_server_write(written, |_| Ok(()))?;
+                return Ok(());
+            }
+            Err(err) if is_conflict(&err) => {
+                contents = without_conflict_help(&replayed, CONFLICT_HELP);
+                conflict = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
     }
 
-    let (name, data, fields, notes, history) =
-        build_edit_default(&entry, &decrypted, &replayed)?;
-    let written = write_edit(
-        &db,
-        user_id,
-        &entry,
-        &name,
-        &data,
-        &fields,
-        notes.as_deref(),
-        &history,
-    )?;
-    after_server_write(written, |_| Ok(()))?;
-    Ok(())
+    Err(conflict
+        .take()
+        .unwrap()
+        .context("the entry kept changing; nothing was saved"))
 }
 
 fn retry_field_after_conflict(
@@ -2116,54 +2147,74 @@ fn retry_field_after_conflict(
         ));
     }
 
-    crate::actions::sync()
-        .context("failed to sync after the entry changed on the server")?;
-    let db = load_db()?;
-    let entry = db
-        .entries
-        .iter()
-        .find(|entry| entry.id == entry_id)
-        .cloned()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "the entry disappeared after it changed on the server"
-            )
-        })?;
-    let decrypted = decrypt_cipher_batched(&entry)?;
+    let mut value = buffer.value.clone();
+    let mut conflict = Some(conflict);
+    for _ in 0..3 {
+        crate::actions::sync().context(
+            "failed to sync after the entry changed on the server",
+        )?;
+        let db = load_db()?;
+        let entry = db
+            .entries
+            .iter()
+            .find(|entry| entry.id == entry_id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the entry disappeared after it changed on the server"
+                )
+            })?;
+        let decrypted = decrypt_cipher_batched(&entry)?;
 
-    let (replayed, source) = rbw::edit::edit_from(
-        buffer.value.as_deref().unwrap_or(""),
-        CONFLICT_FIELD_HELP,
-    )?;
-    if source != rbw::edit::Source::Editor || !overwrite_confirmed(&replayed)
-    {
-        return Err(conflict
-            .context("nothing was saved; the server's version was kept"));
+        let (replayed, source) = rbw::edit::edit_from(
+            value.as_deref().unwrap_or(""),
+            CONFLICT_FIELD_HELP,
+        )?;
+        if source != rbw::edit::Source::Editor
+            || !overwrite_confirmed(&replayed)
+        {
+            return Err(conflict.take().unwrap().context(
+                "nothing was saved; the server's version was kept",
+            ));
+        }
+
+        let new_value = parse_field_value(&replayed, CONFLICT_FIELD_HELP);
+        let (edited, _) = edit_field(
+            &entry,
+            &decrypted,
+            field,
+            create,
+            FieldInput::Supplied(new_value.as_deref()),
+        )?;
+        let Some((name, data, fields, notes, history)) = edited else {
+            return Ok(());
+        };
+        match write_edit(
+            &db,
+            user_id,
+            &entry,
+            &name,
+            &data,
+            &fields,
+            notes.as_deref(),
+            &history,
+        ) {
+            Ok(written) => {
+                after_server_write(written, |_| Ok(()))?;
+                return Ok(());
+            }
+            Err(err) if is_conflict(&err) => {
+                value = new_value;
+                conflict = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
     }
 
-    let new_value = parse_field_value(&replayed, CONFLICT_FIELD_HELP);
-    let (edited, _) = edit_field(
-        &entry,
-        &decrypted,
-        field,
-        create,
-        FieldInput::Supplied(new_value.as_deref()),
-    )?;
-    let Some((name, data, fields, notes, history)) = edited else {
-        return Ok(());
-    };
-    let written = write_edit(
-        &db,
-        user_id,
-        &entry,
-        &name,
-        &data,
-        &fields,
-        notes.as_deref(),
-        &history,
-    )?;
-    after_server_write(written, |_| Ok(()))?;
-    Ok(())
+    Err(conflict
+        .take()
+        .unwrap()
+        .context("the entry kept changing; nothing was saved"))
 }
 
 // what an edit sends: the encrypted name, data, custom fields, notes and
@@ -5949,8 +6000,19 @@ mod test_writes {
     }
 
     #[test]
+    fn test_without_conflict_help() {
+        let content = format!("value\n{CONFLICT_HELP}");
+        assert_eq!(without_conflict_help(&content, CONFLICT_HELP), "value");
+        assert_eq!(without_conflict_help("value\n", CONFLICT_HELP), "value");
+    }
+
+    #[test]
     fn test_require_revision_date() {
-        assert!(require_revision_date(&entry(None)).is_err());
+        let err = require_revision_date(&entry(None)).unwrap_err();
+        assert_eq!(
+            rbw::error::code(&err),
+            rbw::protocol::ErrorCode::MissingRevision
+        );
         assert_eq!(
             require_revision_date(&entry(Some("2026-11-29T00:00:00Z")))
                 .unwrap(),

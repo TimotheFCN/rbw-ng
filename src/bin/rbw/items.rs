@@ -1040,7 +1040,7 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
         .or(entry.revision_date.as_deref())
         .ok_or_else(|| {
             coded(
-                ErrorCode::Conflict,
+                ErrorCode::MissingRevision,
                 "the server did not return a revision date for this entry, \
                  so rbw can't tell whether it changed; refusing to edit it",
             )
