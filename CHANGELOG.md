@@ -20,7 +20,13 @@
 * A write that the server accepted but whose following local work failed now
   exits with status 3 and says not to retry the write, so a script can tell
   it apart from a write that didn't land. Status 2 stays clap's usage error.
-  `RBW_ERROR_FORMAT=json` reports the same case as `local_state`.
+  `RBW_ERROR_FORMAT=json` reports the same case as `local_state`. Reading the
+  body of a successful response is part of this: a connection that drops
+  after the server accepted the write no longer looks like a write that
+  never landed.
+* When the folder auto-created by `rbw add --folder` or `rbw generate
+  --folder` can't report its id, the error says the folder was created and
+  the entry was not sent, instead of claiming the entry's write landed.
 
 ## [1.19.0] - 2026-11-26
 

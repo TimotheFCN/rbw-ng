@@ -1604,6 +1604,15 @@ pub fn after_server_write<T>(
     local(value).context(LocalStateAfterWrite)
 }
 
+fn is_response_after_write(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rbw::error::Error>(),
+            Some(rbw::error::Error::ResponseAfterWrite { .. })
+        )
+    })
+}
+
 pub fn is_local_state_after_write(err: &anyhow::Error) -> bool {
     err.is::<LocalStateAfterWrite>()
         || rbw::error::code(err) == rbw::protocol::ErrorCode::LocalState
@@ -1698,13 +1707,31 @@ pub fn add(
             }
         }
         if folder_id.is_none() {
-            let (tokens, id) = rbw::actions::create_folder(
+            match rbw::actions::create_folder(
                 &access_token,
                 &refresh_token,
                 &crate::actions::encrypt(folder_name, None, None)?,
-            )?;
-            update_tokens(tokens, &mut access_token, &mut refresh_token);
-            folder_id = Some(id);
+            ) {
+                Ok((tokens, id)) => {
+                    update_tokens(
+                        tokens,
+                        &mut access_token,
+                        &mut refresh_token,
+                    );
+                    folder_id = Some(id);
+                }
+                Err(err) => {
+                    let err = anyhow::Error::new(err);
+                    if is_response_after_write(&err) {
+                        return Err(anyhow::anyhow!(
+                            "the folder was created, but the entry was not \
+                             sent; run the command again to add it, the \
+                             folder will be reused"
+                        ));
+                    }
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -1827,13 +1854,32 @@ pub fn generate(
                 }
             }
             if folder_id.is_none() {
-                let (tokens, id) = rbw::actions::create_folder(
+                match rbw::actions::create_folder(
                     &access_token,
                     &refresh_token,
                     &crate::actions::encrypt(folder_name, None, None)?,
-                )?;
-                update_tokens(tokens, &mut access_token, &mut refresh_token);
-                folder_id = Some(id);
+                ) {
+                    Ok((tokens, id)) => {
+                        update_tokens(
+                            tokens,
+                            &mut access_token,
+                            &mut refresh_token,
+                        );
+                        folder_id = Some(id);
+                    }
+                    Err(err) => {
+                        let err = anyhow::Error::new(err);
+                        if is_response_after_write(&err) {
+                            return Err(anyhow::anyhow!(
+                                "the folder was created, but the entry was \
+                                 not sent; the password printed above was \
+                                 not saved. Run the command again to \
+                                 generate and add a new one"
+                            ));
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
 
@@ -2020,6 +2066,25 @@ const CONFLICT_FIELD_HELP: &str = r"
 # KEEP-SERVER-VERSION
 ";
 
+const CONFLICT_LAST_HELP: &str = r"
+# The entry changed on the server after you started editing.
+# Nothing has been saved. The text above replaces the whole entry, so a
+# password or notes the server saved meanwhile are overwritten too.
+# This is the last attempt: if the entry changes again, nothing is saved.
+# To overwrite the server's change, delete the line below and save. To
+# keep the server's change, close without changing anything.
+# KEEP-SERVER-VERSION
+";
+
+const CONFLICT_FIELD_LAST_HELP: &str = r"
+# The entry changed on the server after you started editing.
+# Nothing has been saved. Saving replaces this field with the text above.
+# This is the last attempt: if the entry changes again, nothing is saved.
+# To overwrite the server's change, delete the line below and save. To
+# keep the server's change, close without changing anything.
+# KEEP-SERVER-VERSION
+";
+
 fn overwrite_confirmed(replayed: &str) -> bool {
     !replayed
         .lines()
@@ -2027,13 +2092,16 @@ fn overwrite_confirmed(replayed: &str) -> bool {
 }
 
 fn without_conflict_help(replayed: &str, help: &str) -> String {
-    let replayed = replayed.trim_end_matches('\n');
-    let help = help.trim_end_matches('\n');
-    replayed
-        .strip_suffix(help)
-        .unwrap_or(replayed)
-        .trim_end_matches('\n')
-        .to_string()
+    let help_lines: Vec<&str> =
+        help.lines().filter(|line| line.starts_with('#')).collect();
+    let mut lines: Vec<&str> = replayed.lines().collect();
+    while lines
+        .last()
+        .is_some_and(|line| line.is_empty() || help_lines.contains(line))
+    {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 fn retry_after_conflict(
@@ -2074,7 +2142,12 @@ fn retry_default_after_conflict(
     let mut conflict = Some(conflict);
     // the entry can change again while the person reads the conflict text;
     // keep reopening with their latest version instead of discarding it
-    for _ in 0..3 {
+    for attempt in 0..3 {
+        let help = if attempt == 2 {
+            CONFLICT_LAST_HELP
+        } else {
+            CONFLICT_HELP
+        };
         // refresh so the retry sends the revision the server has now
         crate::actions::sync().context(
             "failed to sync after the entry changed on the server",
@@ -2092,8 +2165,7 @@ fn retry_default_after_conflict(
             })?;
         let decrypted = decrypt_cipher_batched(&entry)?;
 
-        let (replayed, source) =
-            rbw::edit::edit_from(&contents, CONFLICT_HELP)?;
+        let (replayed, source) = rbw::edit::edit_from(&contents, help)?;
         if source != rbw::edit::Source::Editor
             || !overwrite_confirmed(&replayed)
         {
@@ -2119,7 +2191,7 @@ fn retry_default_after_conflict(
                 return Ok(());
             }
             Err(err) if is_conflict(&err) => {
-                contents = without_conflict_help(&replayed, CONFLICT_HELP);
+                contents = without_conflict_help(&replayed, help);
                 conflict = Some(err);
             }
             Err(err) => return Err(err),
@@ -2149,7 +2221,12 @@ fn retry_field_after_conflict(
 
     let mut value = buffer.value.clone();
     let mut conflict = Some(conflict);
-    for _ in 0..3 {
+    for attempt in 0..3 {
+        let help = if attempt == 2 {
+            CONFLICT_FIELD_LAST_HELP
+        } else {
+            CONFLICT_FIELD_HELP
+        };
         crate::actions::sync().context(
             "failed to sync after the entry changed on the server",
         )?;
@@ -2166,10 +2243,8 @@ fn retry_field_after_conflict(
             })?;
         let decrypted = decrypt_cipher_batched(&entry)?;
 
-        let (replayed, source) = rbw::edit::edit_from(
-            value.as_deref().unwrap_or(""),
-            CONFLICT_FIELD_HELP,
-        )?;
+        let (replayed, source) =
+            rbw::edit::edit_from(value.as_deref().unwrap_or(""), help)?;
         if source != rbw::edit::Source::Editor
             || !overwrite_confirmed(&replayed)
         {
@@ -2178,7 +2253,7 @@ fn retry_field_after_conflict(
             ));
         }
 
-        let new_value = parse_field_value(&replayed, CONFLICT_FIELD_HELP);
+        let new_value = parse_field_value(&replayed, help);
         let (edited, _) = edit_field(
             &entry,
             &decrypted,
@@ -6003,7 +6078,10 @@ mod test_writes {
     fn test_without_conflict_help() {
         let content = format!("value\n{CONFLICT_HELP}");
         assert_eq!(without_conflict_help(&content, CONFLICT_HELP), "value");
-        assert_eq!(without_conflict_help("value\n", CONFLICT_HELP), "value");
+        // the normal path removes the marker before this runs
+        let confirmed = CONFLICT_HELP.replace("# KEEP-SERVER-VERSION\n", "");
+        let content = format!("value\n{confirmed}");
+        assert_eq!(without_conflict_help(&content, CONFLICT_HELP), "value");
     }
 
     #[test]
