@@ -1577,6 +1577,67 @@ pub fn code(
     Ok(())
 }
 
+// Runs everything left after the server accepted a write: the sync, and
+// whatever the caller does with what the write returned, such as printing
+// it. It takes that value, so it can't run before the write succeeded. Any
+// failure in here means the write landed, so it's reported as local_state:
+// retrying it could add a second entry, or save a second generated password.
+pub fn after_server_write<T>(
+    written: (Option<rbw::actions::RefreshedTokens>, T),
+    local: impl FnOnce(T) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // the refreshed tokens are already saved by exchange_refresh_token
+    let (_tokens, value) = written;
+    crate::actions::sync()
+        .and_then(|()| local(value))
+        .map_err(|err| {
+            rbw::error::coded(
+                rbw::protocol::ErrorCode::LocalState,
+                format!(
+                    "saved on the server, but a local step after it failed: \
+                     {err:#}; run `rbw sync` and do not retry the write"
+                ),
+            )
+        })
+}
+
+pub fn exit_status(err: &anyhow::Error) -> i32 {
+    if rbw::error::code(err) == rbw::protocol::ErrorCode::LocalState {
+        // not 2: clap uses 2 for a command line that never ran a write
+        3
+    } else {
+        1
+    }
+}
+
+// Creates the folder that a new entry goes in, and returns its id. When the
+// server created the folder but its id couldn't be read back, the entry was
+// never sent: running the command again is safe, and finds the folder.
+fn create_folder_for_entry(
+    access_token: &mut String,
+    refresh_token: &mut String,
+    folder_name: &str,
+    run_again: &str,
+) -> anyhow::Result<String> {
+    match rbw::actions::create_folder(
+        access_token,
+        refresh_token,
+        &crate::actions::encrypt(folder_name, None, None)?,
+    ) {
+        Ok((tokens, id)) => {
+            update_tokens(tokens, access_token, refresh_token);
+            Ok(id)
+        }
+        Err(rbw::error::Error::ResponseAfterWrite { source }) => {
+            Err(anyhow::Error::from(*source).context(format!(
+                "the folder was created, but reading the server's response \
+                 failed, so the entry was not sent; {run_again}"
+            )))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub fn add(
     name: &str,
     username: Option<&str>,
@@ -1657,13 +1718,12 @@ pub fn add(
             }
         }
         if folder_id.is_none() {
-            let (tokens, id) = rbw::actions::create_folder(
-                &access_token,
-                &refresh_token,
-                &crate::actions::encrypt(folder_name, None, None)?,
-            )?;
-            update_tokens(tokens, &mut access_token, &mut refresh_token);
-            folder_id = Some(id);
+            folder_id = Some(create_folder_for_entry(
+                &mut access_token,
+                &mut refresh_token,
+                folder_name,
+                "run the command again to add it",
+            )?);
         }
     }
 
@@ -1678,7 +1738,7 @@ pub fn add(
         }
     };
 
-    rbw::actions::add(
+    let written = rbw::actions::add(
         &access_token,
         &refresh_token,
         &user_id,
@@ -1689,8 +1749,7 @@ pub fn add(
         folder_id.as_deref(),
         false,
     )?;
-
-    crate::actions::sync()?;
+    after_server_write(written, |_| Ok(()))?;
 
     Ok(())
 }
@@ -1787,17 +1846,17 @@ pub fn generate(
                 }
             }
             if folder_id.is_none() {
-                let (tokens, id) = rbw::actions::create_folder(
-                    &access_token,
-                    &refresh_token,
-                    &crate::actions::encrypt(folder_name, None, None)?,
-                )?;
-                update_tokens(tokens, &mut access_token, &mut refresh_token);
-                folder_id = Some(id);
+                folder_id = Some(create_folder_for_entry(
+                    &mut access_token,
+                    &mut refresh_token,
+                    folder_name,
+                    "the password printed above was not saved, run the \
+                     command again to generate and add a new one",
+                )?);
             }
         }
 
-        rbw::actions::add(
+        let written = rbw::actions::add(
             &access_token,
             &refresh_token,
             &user_id,
@@ -1813,8 +1872,7 @@ pub fn generate(
             folder_id.as_deref(),
             false,
         )?;
-
-        crate::actions::sync()?;
+        after_server_write(written, |_| Ok(()))?;
     }
 
     Ok(())
@@ -1836,8 +1894,6 @@ pub fn edit(
     crate::actions::sync().context("failed to sync before editing entry")?;
     let db = load_db()?;
     let user_id = user_id(&db)?.to_string();
-    let access_token = db.access_token.as_ref().unwrap();
-    let refresh_token = db.refresh_token.as_ref().unwrap();
 
     let desc = format!(
         "{}{}",
@@ -1848,38 +1904,251 @@ pub fn edit(
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+    // before the editor opens, so that what the person types isn't lost
+    require_revision_date(entry.revision_date.as_deref())?;
 
-    let edited = if let Some(field) = field {
-        edit_field(&entry, &decrypted, field, create)?
+    let (edited, typed) = if let Some(field) = field {
+        edit_field(&entry, &decrypted, field, create, FieldInput::Read)?
     } else {
-        Some(edit_default(&entry, &decrypted)?)
+        let (edited, typed) = edit_default(&entry, &decrypted)?;
+        (Some(edited), typed)
     };
-    let Some((name, data, fields, notes, history)) = edited else {
+    let Some(edited) = edited else {
         eprintln!("'{}' is unchanged, nothing to save", field.unwrap_or(""));
         return Ok(());
     };
 
-    rbw::actions::edit(
+    match write_edit(&db, &user_id, &entry, &edited) {
+        Ok(written) => after_server_write(written, |_| Ok(())),
+        Err(err) if is_conflict(&err) => match typed {
+            Some(typed) => retry_after_conflict(
+                &user_id, &entry.id, field, create, &typed, err,
+            ),
+            // piped input can't be read again
+            None => Err(err.context(
+                "the entry changed on the server since this edit started; \
+                 nothing was saved, re-run the command",
+            )),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+fn write_edit(
+    db: &rbw::db::Db,
+    user_id: &str,
+    entry: &rbw::db::Entry,
+    edited: &EditedEntry,
+) -> anyhow::Result<(
+    Option<rbw::actions::RefreshedTokens>,
+    rbw::api::SavedCipher,
+)> {
+    let (name, data, fields, notes, history) = edited;
+    // the db was loaded again after a conflict, and could have been logged
+    // out of meanwhile
+    let (Some(access_token), Some(refresh_token)) =
+        (db.access_token.as_deref(), db.refresh_token.as_deref())
+    else {
+        return Err(rbw::error::coded(
+            rbw::protocol::ErrorCode::NotLoggedIn,
+            "not logged in",
+        ));
+    };
+    Ok(rbw::actions::edit(
         access_token,
         refresh_token,
-        &user_id,
+        user_id,
         &entry.id,
         entry.org_id.as_deref(),
-        &name,
-        &data,
-        &fields,
+        name,
+        data,
+        fields,
         notes.as_deref(),
         entry.folder_id.as_deref(),
-        &history,
+        history,
         entry.key.as_deref(),
-        // the command line edits what the local copy has, like rbw always
-        // did; a newer change on the server is overwritten
+        // the server refuses the edit if the entry changed since this
+        // snapshot, instead of silently overwriting the other change
+        Some(require_revision_date(entry.revision_date.as_deref())?),
         None,
-        None,
-    )?;
+    )?)
+}
 
-    crate::actions::sync()?;
-    Ok(())
+// Without a revision date the server can't detect a concurrent change, so
+// an edit would silently overwrite one. Refuse instead of sending it. A db
+// from before rbw-ng 1.19 has no revision dates until the next sync.
+pub fn require_revision_date(
+    revision_date: Option<&str>,
+) -> anyhow::Result<&str> {
+    revision_date
+        .filter(|date| !date.trim().is_empty())
+        .ok_or_else(|| {
+            rbw::error::coded(
+                rbw::protocol::ErrorCode::MissingRevision,
+                "rbw has no revision date for this entry, so it can't tell \
+                 whether the entry changed on the server; run `rbw sync` and \
+                 try again",
+            )
+        })
+}
+
+fn is_conflict(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<rbw::error::Error>(),
+        Some(rbw::error::Error::CipherOutOfDate)
+    )
+}
+
+// What the person typed in the editor, without its help text, kept so that
+// a conflict can show it to them again. Piped input isn't kept: it can't be
+// read a second time.
+enum Typed {
+    // the whole buffer of `rbw edit`: the password and the notes, or the
+    // notes of a secure note
+    Entry(String),
+    // the value of `rbw edit --field`
+    Field(Option<String>),
+}
+
+#[derive(Clone, Copy)]
+enum FieldInput<'a> {
+    Read,
+    Supplied(Option<&'a str>),
+}
+
+// Removing this line and saving is the explicit decision to overwrite the
+// change another client made. Closing the editor without removing it keeps
+// the server's version and writes nothing.
+const KEEP_SERVER_VERSION: &str = "# KEEP-SERVER-VERSION";
+
+fn conflict_help(typed: &Typed) -> String {
+    let replaces = match typed {
+        Typed::Entry(_) => {
+            "# Nothing has been saved. The text above replaces the whole \
+             entry,\n# so a change the server saved meanwhile is overwritten \
+             too."
+        }
+        Typed::Field(_) => {
+            "# Nothing has been saved. Saving replaces this field with the \
+             text\n# above."
+        }
+    };
+    format!(
+        "\n# The entry changed on the server after you started editing.\n\
+         {replaces}\n\
+         # To overwrite the server's change, delete the line below and \
+         save.\n\
+         # To keep the server's change, close without changing anything.\n\
+         {KEEP_SERVER_VERSION}\n"
+    )
+}
+
+fn overwrite_confirmed(replayed: &str) -> bool {
+    !replayed
+        .lines()
+        .any(|line| line.trim() == KEEP_SERVER_VERSION)
+}
+
+// Removes the lines of the given help text, wherever they are, and blank
+// lines at the end, and ends the text with a line break. Only exact help
+// lines go: a value can start with '#', like a password or a markdown
+// heading in the notes.
+fn without_help(contents: &str, help: &str) -> String {
+    let help_lines: Vec<&str> =
+        help.lines().filter(|line| line.starts_with('#')).collect();
+    let mut lines: Vec<&str> = contents
+        .lines()
+        .filter(|line| !help_lines.contains(line))
+        .collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+// After the server refused an edit because the entry changed, shows the
+// person what they typed once more, on top of the entry the server has now,
+// and saves it only if they remove the KEEP_SERVER_VERSION line. If the
+// entry changes yet again, nothing is saved.
+fn retry_after_conflict(
+    user_id: &str,
+    entry_id: &str,
+    field: Option<&str>,
+    create: bool,
+    typed: &Typed,
+    conflict: anyhow::Error,
+) -> anyhow::Result<()> {
+    crate::actions::sync()
+        .context("failed to sync after the entry changed on the server")?;
+    let db = load_db()?;
+    let entry = db
+        .entries
+        .iter()
+        .find(|entry| entry.id == entry_id)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!("the entry was removed on the server meanwhile")
+        })?;
+    require_revision_date(entry.revision_date.as_deref())?;
+    let decrypted = decrypt_cipher_batched(&entry)?;
+
+    // checks the entry the server has now before asking anything, so that
+    // the person doesn't confirm an edit that then can't be made
+    let build = |typed: &Typed| match (typed, field) {
+        (Typed::Entry(contents), _) => {
+            build_edit_default(&entry, &decrypted, contents).map(Some)
+        }
+        (Typed::Field(value), Some(field)) => edit_field(
+            &entry,
+            &decrypted,
+            field,
+            create,
+            FieldInput::Supplied(value.as_deref()),
+        )
+        .map(|(edited, _)| edited),
+        (Typed::Field(_), None) => unreachable!("a field edit has a field"),
+    };
+    if build(typed)?.is_none() {
+        // the other change saved the same value
+        eprintln!(
+            "'{}' already has this value on the server, nothing to save",
+            field.unwrap_or("")
+        );
+        return Ok(());
+    }
+
+    let help = conflict_help(typed);
+    let text = match typed {
+        Typed::Entry(contents) => contents.clone(),
+        Typed::Field(value) => {
+            format!("{}\n", value.as_deref().unwrap_or(""))
+        }
+    };
+    let (replayed, source) = rbw::edit::edit_from(&text, &help)?;
+    if source != rbw::edit::Source::Editor || !overwrite_confirmed(&replayed)
+    {
+        return Err(conflict
+            .context("nothing was saved; the server's version was kept"));
+    }
+    let replayed = match typed {
+        Typed::Entry(_) => Typed::Entry(without_help(&replayed, &help)),
+        Typed::Field(_) => Typed::Field(parse_field_value(&replayed, &help)),
+    };
+
+    let Some(edited) = build(&replayed)? else {
+        eprintln!("'{}' is unchanged, nothing to save", field.unwrap_or(""));
+        return Ok(());
+    };
+    match write_edit(&db, user_id, &entry, &edited) {
+        Ok(written) => after_server_write(written, |_| Ok(())),
+        Err(err) if is_conflict(&err) => Err(err.context(
+            "the entry changed on the server again; nothing was saved, \
+             re-run the command",
+        )),
+        Err(err) => Err(err),
+    }
 }
 
 // what an edit sends: the encrypted name, data, custom fields, notes and
@@ -1908,37 +2177,100 @@ fn ensure_decrypted(
     Ok(())
 }
 
-fn edit_default(
+// checks every value an edit will show, so a failed decryption can't look
+// like an emptied field and get saved over the ciphertext
+fn ensure_edit_decrypted(
     entry: &rbw::db::Entry,
     decrypted: &DecryptedCipher,
-) -> anyhow::Result<EditedEntry> {
+) -> anyhow::Result<()> {
     ensure_decrypted(
         entry.notes.as_deref(),
         decrypted.notes.as_deref(),
         "notes",
     )?;
-    let (data, fields, notes, history) = match &decrypted.data {
+    if let (
+        DecryptedData::Login { password, .. },
+        rbw::db::EntryData::Login {
+            password: encrypted,
+            ..
+        },
+    ) = (&decrypted.data, &entry.data)
+    {
+        ensure_decrypted(
+            encrypted.as_deref(),
+            password.as_deref(),
+            "password",
+        )?;
+    }
+    Ok(())
+}
+
+// Refuses zero-byte piped input for the whole-entry edit. A closed or
+// redirected stdin would otherwise look like "clear the password and the
+// notes", which is how doy/rbw#377 lost entries. A single newline is
+// explicit and still clears them.
+fn check_piped_edit(
+    contents: &str,
+    source: rbw::edit::Source,
+) -> anyhow::Result<()> {
+    if source == rbw::edit::Source::Pipe && contents.is_empty() {
+        return Err(rbw::error::coded(
+            rbw::protocol::ErrorCode::InvalidInput,
+            "no input on stdin; run the command in a terminal to open the \
+             editor, or pipe the new content",
+        ));
+    }
+    Ok(())
+}
+
+fn edit_default(
+    entry: &rbw::db::Entry,
+    decrypted: &DecryptedCipher,
+) -> anyhow::Result<(EditedEntry, Option<Typed>)> {
+    ensure_edit_decrypted(entry, decrypted)?;
+    let (template, help) = match &decrypted.data {
         DecryptedData::Login { password, .. } => {
-            if let rbw::db::EntryData::Login {
-                password: encrypted,
-                ..
-            } = &entry.data
-            {
-                ensure_decrypted(
-                    encrypted.as_deref(),
-                    password.as_deref(),
-                    "password",
-                )?;
-            }
             let mut contents =
                 format!("{}\n", password.as_deref().unwrap_or(""));
             if let Some(notes) = decrypted.notes.clone() {
                 write!(contents, "\n{notes}\n").unwrap();
             }
+            (contents, HELP_PW)
+        }
+        DecryptedData::SecureNote => {
+            let contents = decrypted.notes.clone().map_or_else(
+                || "\n".to_string(),
+                |notes| format!("{notes}\n"),
+            );
+            (contents, HELP_NOTES)
+        }
+        _ => {
+            return Err(anyhow::anyhow!(
+                "modifications are only supported for login and note entries"
+            ));
+        }
+    };
 
-            let contents = rbw::edit::edit(&contents, HELP_PW)?;
+    let (contents, source) = rbw::edit::edit_from(&template, help)?;
+    check_piped_edit(&contents, source)?;
+    let edited = build_edit_default(entry, decrypted, &contents)?;
+    let typed = (source == rbw::edit::Source::Editor)
+        .then(|| Typed::Entry(without_help(&contents, help)));
+    Ok((edited, typed))
+}
 
-            let (new_password, notes) = parse_editor(&contents);
+// Parses an editor buffer and encrypts what it changes. Kept apart from
+// reading the editor, so that after a conflict the buffer can be applied to
+// the entry the server has now.
+fn build_edit_default(
+    entry: &rbw::db::Entry,
+    decrypted: &DecryptedCipher,
+    contents: &str,
+) -> anyhow::Result<EditedEntry> {
+    ensure_edit_decrypted(entry, decrypted)?;
+    let (data, fields, notes, history) = match &decrypted.data {
+        DecryptedData::Login { password, .. } => {
+            let (new_password, notes) = parse_editor(contents);
             let notes = notes
                 .map(|notes| {
                     crate::actions::encrypt(
@@ -1977,12 +2309,6 @@ fn edit_default(
         }
         DecryptedData::SecureNote => {
             let data = rbw::db::EntryData::SecureNote {};
-
-            let editor_content = decrypted.notes.clone().map_or_else(
-                || "\n".to_string(),
-                |notes| format!("{notes}\n"),
-            );
-            let contents = rbw::edit::edit(&editor_content, HELP_NOTES)?;
 
             // prepend blank line to be parsed as pw by `parse_editor`
             let (_, notes) = parse_editor(&format!("\n{contents}\n"));
@@ -2077,14 +2403,16 @@ fn find_custom_field(
     Ok(None)
 }
 
+// The new value, and what was typed for it in the editor, if it was.
 fn read_field_value(
     current: Option<&str>,
     help: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<(Option<String>, Option<Typed>)> {
     if std::io::stdin().is_terminal() {
         let contents =
             rbw::edit::edit(&format!("{}\n", current.unwrap_or("")), help)?;
-        Ok(parse_field_value(&contents, help))
+        let value = parse_field_value(&contents, help);
+        Ok((value.clone(), Some(Typed::Field(value))))
     } else {
         // taken verbatim on purpose, not run through the editor parser
         let input = std::io::read_to_string(std::io::stdin())
@@ -2098,7 +2426,7 @@ fn read_field_value(
                  a terminal and save an empty value"
             );
         }
-        Ok(parse_piped_field_value(&input))
+        Ok((parse_piped_field_value(&input), None))
     }
 }
 
@@ -2210,7 +2538,8 @@ fn edit_field(
     decrypted: &DecryptedCipher,
     field: &str,
     create: bool,
-) -> anyhow::Result<Option<EditedEntry>> {
+    input: FieldInput<'_>,
+) -> anyhow::Result<(Option<EditedEntry>, Option<Typed>)> {
     if field.is_empty() {
         anyhow::bail!("the field name can't be empty");
     }
@@ -2262,10 +2591,15 @@ fn edit_field(
                     &format!("field '{field}'"),
                 )?;
             }
-            let new_value = read_field_value(current, HELP_FIELD)?;
+            let (new_value, typed) = match input {
+                FieldInput::Supplied(value) => {
+                    (value.map(std::string::ToString::to_string), None)
+                }
+                FieldInput::Read => read_field_value(current, HELP_FIELD)?,
+            };
             check_custom_field_value(field, ty, new_value.as_deref())?;
             if idx.is_some() && new_value.as_deref() == current {
-                return Ok(None);
+                return Ok((None, typed));
             }
             let value = new_value.as_deref().map(encrypt).transpose()?;
 
@@ -2286,13 +2620,16 @@ fn edit_field(
                     linked_id: None,
                 });
             }
-            return Ok(Some((
-                entry.name.clone(),
-                entry.data.clone(),
-                fields,
-                entry.notes.clone(),
-                entry.history.clone(),
-            )));
+            return Ok((
+                Some((
+                    entry.name.clone(),
+                    entry.data.clone(),
+                    fields,
+                    entry.notes.clone(),
+                    entry.history.clone(),
+                )),
+                typed,
+            ));
         }
     };
 
@@ -2352,7 +2689,12 @@ fn edit_field(
     } else {
         HELP_FIELD
     };
-    let new_value = read_field_value(current.as_deref(), help)?;
+    let (new_value, typed) = match input {
+        FieldInput::Supplied(value) => {
+            (value.map(std::string::ToString::to_string), None)
+        }
+        FieldInput::Read => read_field_value(current.as_deref(), help)?,
+    };
     if parsed == Field::Name && new_value.is_none() {
         anyhow::bail!("the entry name can't be empty");
     }
@@ -2363,7 +2705,7 @@ fn edit_field(
         new_value == current
     };
     if unchanged {
-        return Ok(None);
+        return Ok((None, typed));
     }
 
     let mut name = entry.name.clone();
@@ -2436,7 +2778,10 @@ fn edit_field(
         _ => unreachable!("field_target only returns editable built-ins"),
     }
 
-    Ok(Some((name, data, entry.fields.clone(), notes, history)))
+    Ok((
+        Some((name, data, entry.fields.clone(), notes, history)),
+        typed,
+    ))
 }
 
 // removes the help text the editor was given, and nothing else: a value can
@@ -2493,9 +2838,9 @@ pub fn remove(
     let (entry, _) = find_entry(&db, name, username, folder, ignore_case)
         .with_context(|| format!("couldn't find entry for '{desc}'"))?;
 
-    rbw::actions::remove(access_token, refresh_token, &entry.id)?;
-
-    crate::actions::sync()?;
+    let written =
+        rbw::actions::remove(access_token, refresh_token, &entry.id)?;
+    after_server_write(written, |()| Ok(()))?;
 
     Ok(())
 }
@@ -5626,6 +5971,131 @@ mod test {
                 notes: None,
             },
         )
+    }
+
+    #[test]
+    fn test_check_piped_edit() {
+        use rbw::edit::Source::{Editor, Pipe};
+        // a closed or redirected stdin must not clear the entry
+        let err = check_piped_edit("", Pipe).unwrap_err();
+        assert_eq!(
+            rbw::error::code(&err),
+            rbw::protocol::ErrorCode::InvalidInput
+        );
+        // a single newline is an explicit empty password
+        assert!(check_piped_edit("\n", Pipe).is_ok());
+        assert!(check_piped_edit("password\n", Pipe).is_ok());
+        // an editor buffer can legitimately be empty
+        assert!(check_piped_edit("", Editor).is_ok());
+    }
+
+    #[test]
+    fn test_exit_status() {
+        use rbw::protocol::ErrorCode;
+        // as after_server_write reports it, under the command's context
+        let err = rbw::error::coded(ErrorCode::LocalState, "saved")
+            .context("rbw add");
+        assert_eq!(exit_status(&err), 3);
+        // the server's answer to a write couldn't be read
+        let err = anyhow::Error::new(rbw::error::Error::ResponseAfterWrite {
+            source: Box::new(rbw::error::Error::RequestFailed {
+                status: 500,
+            }),
+        })
+        .context("failed to edit")
+        .context("rbw edit");
+        assert_eq!(exit_status(&err), 3);
+        let err =
+            rbw::error::coded(ErrorCode::Conflict, "changed").context("rbw");
+        assert_eq!(exit_status(&err), 1);
+        assert_eq!(exit_status(&anyhow::anyhow!("other")), 1);
+    }
+
+    #[test]
+    fn test_is_conflict() {
+        let err = anyhow::Error::new(rbw::error::Error::CipherOutOfDate);
+        assert!(is_conflict(&err));
+        let err = err.context("rbw edit");
+        assert!(is_conflict(&err));
+        assert!(!is_conflict(&anyhow::anyhow!("other")));
+    }
+
+    #[test]
+    fn test_require_revision_date() {
+        for missing in [None, Some(""), Some("  ")] {
+            let err = require_revision_date(missing).unwrap_err();
+            assert_eq!(
+                rbw::error::code(&err),
+                rbw::protocol::ErrorCode::MissingRevision
+            );
+        }
+        assert_eq!(
+            require_revision_date(Some("2026-11-29T00:00:00Z")).unwrap(),
+            "2026-11-29T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn test_without_help() {
+        let saved = format!("password\n\nnotes\n{HELP_PW}");
+        assert_eq!(without_help(&saved, HELP_PW), "password\n\nnotes\n");
+        // an emptied password stays the first line
+        let saved = format!("\n\nnotes\n{HELP_PW}");
+        assert_eq!(without_help(&saved, HELP_PW), "\n\nnotes\n");
+        assert_eq!(without_help(&format!("\n{HELP_PW}"), HELP_PW), "\n");
+        // a line that only starts like the help text is kept
+        let saved = format!("# heading\n{HELP_NOTES}");
+        assert_eq!(without_help(&saved, HELP_NOTES), "# heading\n");
+    }
+
+    // the editor file after a conflict, with the KEEP_SERVER_VERSION line
+    // removed by the person
+    fn confirmed(text: &str, help: &str) -> String {
+        let replayed = format!("{text}{help}")
+            .replace(&format!("{KEEP_SERVER_VERSION}\n"), "");
+        assert!(overwrite_confirmed(&replayed));
+        replayed
+    }
+
+    #[test]
+    fn test_overwrite_confirmed() {
+        let typed = Typed::Entry("password\n".to_string());
+        let help = conflict_help(&typed);
+        assert!(!overwrite_confirmed(&format!("password\n{help}")));
+        assert!(!overwrite_confirmed("  # KEEP-SERVER-VERSION  \n"));
+        assert!(overwrite_confirmed(&confirmed("password\n", &help)));
+    }
+
+    #[test]
+    fn test_conflict_replay_entry() {
+        let typed = Typed::Entry("password\n\nnotes\n".to_string());
+        let help = conflict_help(&typed);
+        let replayed = confirmed("password\n\nnotes\n", &help);
+        let contents = without_help(&replayed, &help);
+        assert_eq!(contents, "password\n\nnotes\n");
+        assert_eq!(
+            parse_editor(&contents),
+            (Some("password".to_string()), Some("notes".to_string()))
+        );
+
+        // an emptied entry, where the person also removed the blank first
+        // line: a help line must not become the password
+        let replayed = confirmed("\n", &help);
+        let replayed = replayed.strip_prefix('\n').unwrap();
+        let (password, notes) = parse_editor(&without_help(replayed, &help));
+        assert_eq!(password.as_deref().unwrap_or(""), "");
+        assert_eq!(notes, None);
+    }
+
+    #[test]
+    fn test_conflict_replay_field() {
+        let typed = Typed::Field(Some("new value".to_string()));
+        let help = conflict_help(&typed);
+        let replayed = confirmed("new value\n", &help);
+        assert_eq!(
+            parse_field_value(&replayed, &help).as_deref(),
+            Some("new value")
+        );
     }
 }
 

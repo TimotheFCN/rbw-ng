@@ -4,6 +4,18 @@
 
 ### Added
 
+* `rbw edit` no longer overwrites a change that another client saved while
+  the editor was open. The server refuses the edit, and the editor opens
+  again with the text that wasn't saved (for `--field`, the field value) and
+  a line to delete: nothing is written unless that line is removed. If the
+  entry changes once more, nothing is saved. Piped input fails with
+  `conflict` instead, since it can't be read again. `rbw edit` and
+  `rbw item edit` refuse to write when `rbw` has no revision date for the
+  entry, since they couldn't detect a concurrent change; the error code is
+  `missing_revision`.
+* `rbw edit` refuses empty piped input instead of clearing the password and
+  notes, which is how a closed stdin lost an entry (doy/rbw#377). A single
+  newline still means an explicitly empty password.
 * `rbw get --list-editable-fields` lists the fields `rbw edit --field`
   accepts for an entry: the builtin fields for its type and its custom
   fields, without linked fields, names that collide with a builtin one, or
@@ -15,6 +27,16 @@
 
 ### Fixed
 
+* A write that the server accepted but whose following local work failed now
+  exits with status 3 and says not to retry the write, so a script can tell
+  it apart from a write that didn't land. Status 2 stays clap's usage error.
+  `RBW_ERROR_FORMAT=json` reports the same case as `local_state`. Reading the
+  body of a successful response is part of this: a connection that drops
+  after the server accepted the write no longer looks like a write that
+  never landed.
+* When the folder auto-created by `rbw add --folder` or `rbw generate
+  --folder` can't report its id, the error says the folder was created and
+  the entry was not sent, instead of claiming the entry's write landed.
 * `rbw ssh-agent install`, run again after `rbw ssh-agent uninstall` while
   the same agent kept running, left SSH with no socket on macOS: the agent
   answered that it served the service's socket, which uninstall had removed.

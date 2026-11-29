@@ -287,6 +287,14 @@ pub enum Error {
     #[error("invalid kdf type: {ty}")]
     InvalidKdfType { ty: String },
 
+    // the server answered that it made the change, and only reading the
+    // rest of its answer failed, so the change must not be sent again
+    #[error(
+        "the server accepted the change, but reading its response failed; \
+         run `rbw sync` and do not retry the change"
+    )]
+    ResponseAfterWrite { source: Box<Self> },
+
     #[error("the entry changed on the server since it was last synced")]
     CipherOutOfDate,
 
@@ -321,6 +329,7 @@ impl Error {
             }
             Self::RegistrationRequired => ErrorCode::RegistrationRequired,
             Self::CipherOutOfDate => ErrorCode::Conflict,
+            Self::ResponseAfterWrite { .. } => ErrorCode::LocalState,
             Self::InvalidProfile { .. }
             | Self::InvalidGeneratorOptions { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,
@@ -392,6 +401,11 @@ mod test {
         let error = anyhow::Error::new(Error::CipherOutOfDate)
             .context("failed to edit");
         assert_eq!(code(&error), ErrorCode::Conflict);
+        let error = anyhow::Error::new(Error::ResponseAfterWrite {
+            source: Box::new(Error::RequestFailed { status: 500 }),
+        })
+        .context("failed to add");
+        assert_eq!(code(&error), ErrorCode::LocalState);
         let error = coded(ErrorCode::Locked, "the vault is locked")
             .context("rbw item list");
         assert_eq!(code(&error), ErrorCode::Locked);

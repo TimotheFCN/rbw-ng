@@ -764,12 +764,13 @@ fn main() {
         .with_context(|| format!("rbw {subcommand_name}"));
 
     if let Err(e) = res {
+        let status = commands::exit_status(&e);
         if json_errors() {
             print_json_error(rbw::error::code(&e), &format!("{e:#}"));
         } else {
             eprintln!("{e:#}");
         }
-        std::process::exit(1);
+        std::process::exit(status);
     }
 }
 

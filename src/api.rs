@@ -1880,7 +1880,12 @@ impl Client {
             .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
             reqwest::StatusCode::OK => {
-                Ok(SavedCipher::from_response(&res.json_with_path()?))
+                let json = res.json_with_path().map_err(|source| {
+                    Error::ResponseAfterWrite {
+                        source: Box::new(source),
+                    }
+                })?;
+                Ok(SavedCipher::from_response(&json))
             }
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
@@ -1986,7 +1991,12 @@ impl Client {
             .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
             reqwest::StatusCode::OK => {
-                Ok(SavedCipher::from_response(&res.json_with_path()?))
+                let json = res.json_with_path().map_err(|source| {
+                    Error::ResponseAfterWrite {
+                        source: Box::new(source),
+                    }
+                })?;
+                Ok(SavedCipher::from_response(&json))
             }
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
@@ -2207,7 +2217,11 @@ impl Client {
             .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
             reqwest::StatusCode::OK => {
-                let folders_res: FoldersResData = res.json_with_path()?;
+                let folders_res: FoldersResData = res
+                    .json_with_path()
+                    .map_err(|source| Error::ResponseAfterWrite {
+                        source: Box::new(source),
+                    })?;
                 Ok(folders_res.id)
             }
             reqwest::StatusCode::UNAUTHORIZED => {
