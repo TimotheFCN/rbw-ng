@@ -1409,6 +1409,7 @@ pub fn get(
     clipboard: bool,
     ignore_case: bool,
     list_fields: bool,
+    list_editable_fields: bool,
 ) -> anyhow::Result<()> {
     unlock()?;
 
@@ -1419,6 +1420,13 @@ pub fn get(
         user.map_or_else(String::new, |s| format!("{s}@")),
         needle
     );
+
+    if list_editable_fields {
+        let entry = find_db_entry(&db, needle, user, folder, ignore_case)
+            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+        print_editable_field_names(&entry)?;
+        return Ok(());
+    }
 
     let (_, decrypted) =
         find_entry(&db, needle, user, folder, ignore_case)
@@ -2007,18 +2015,25 @@ enum FieldTarget {
 }
 
 fn field_target(field: &str, data: &DecryptedData) -> FieldTarget {
-    match (field.parse::<Field>().ok(), data) {
-        (Some(f @ (Field::Name | Field::Notes)), _)
-        | (
-            Some(
-                f @ (Field::Username
-                | Field::Password
-                | Field::Totp
-                | Field::Uris),
-            ),
-            DecryptedData::Login { .. },
-        ) => FieldTarget::Builtin(f),
-        _ => FieldTarget::Custom,
+    builtin_field(field, matches!(data, DecryptedData::Login { .. }))
+        .map_or(FieldTarget::Custom, FieldTarget::Builtin)
+}
+
+// The built-in field that `edit --field` edits for this name, if any. A
+// custom field with such a name can't be reached. `rbw get
+// --list-editable-fields` uses the same rule to leave those names out.
+fn builtin_field(field: &str, is_login: bool) -> Option<Field> {
+    match field.parse::<Field>().ok()? {
+        f @ (Field::Name | Field::Notes) => Some(f),
+        f @ (Field::Username
+        | Field::Password
+        | Field::Totp
+        | Field::Uris)
+            if is_login =>
+        {
+            Some(f)
+        }
+        _ => None,
     }
 }
 
@@ -2679,17 +2694,133 @@ fn version_or_quit() -> anyhow::Result<u32> {
     })
 }
 
-fn find_entry(
+// Prints the field names `rbw edit --field` accepts for this entry. Field
+// values are deliberately not decrypted. Custom names are asked for in a
+// noninteractive request, so a closed reprompt entry leaves them out instead
+// of prompting; one opened with `rbw item unlock` lists them.
+fn print_editable_field_names(entry: &rbw::db::Entry) -> anyhow::Result<()> {
+    for name in editable_field_names(entry)? {
+        println!("{name}");
+    }
+    Ok(())
+}
+
+fn editable_field_names(
+    entry: &rbw::db::Entry,
+) -> anyhow::Result<Vec<String>> {
+    if matches!(entry.data, rbw::db::EntryData::SshKey { .. }) {
+        anyhow::bail!("SSH key entries have no editable fields");
+    }
+
+    let mut names: Vec<String> = editable_builtin_field_names(&entry.data)
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+
+    let fields: Vec<&rbw::db::Field> = entry
+        .fields
+        .iter()
+        .filter(|field| is_editable_custom_field(field))
+        .collect();
+    let items = fields
+        .iter()
+        .map(|field| rbw::protocol::DecryptItem {
+            cipherstring: field.name.clone().unwrap(),
+            entry_key: entry.key.clone(),
+            org_id: entry.org_id.clone(),
+        })
+        .collect();
+    let decrypted = crate::actions::decrypt_many_noninteractive(items)?;
+    if decrypted.len() != fields.len() {
+        anyhow::bail!(
+            "agent returned {} decryption results for {} field names",
+            decrypted.len(),
+            fields.len()
+        );
+    }
+    let mut custom_names = Vec::new();
+    for name in decrypted {
+        match name {
+            Ok(name) => custom_names.push(name),
+            // a name the agent won't decrypt without asking for the master
+            // password (the entry is closed) only removes that suggestion;
+            // the built-in names above are still useful to completion
+            Err(err)
+                if err.code
+                    == Some(rbw::protocol::ErrorCode::RepromptRequired) => {}
+            // any other failure only removes that suggestion too
+            Err(err) => {
+                eprintln!(
+                    "failed to decrypt a field name: {}",
+                    err.into_error()
+                );
+            }
+        }
+    }
+    names.extend(unique_editable_custom_names(custom_names, &entry.data));
+
+    Ok(names)
+}
+
+fn editable_builtin_field_names(
+    data: &rbw::db::EntryData,
+) -> &'static [&'static str] {
+    match data {
+        rbw::db::EntryData::Login { .. } => {
+            &["name", "notes", "username", "password", "totp", "uris"]
+        }
+        rbw::db::EntryData::Card { .. }
+        | rbw::db::EntryData::Identity { .. }
+        | rbw::db::EntryData::SecureNote => &["name", "notes"],
+        rbw::db::EntryData::SshKey { .. } => &[],
+    }
+}
+
+fn is_editable_custom_field(field: &rbw::db::Field) -> bool {
+    field.ty != Some(rbw::api::FieldType::Linked) && field.name.is_some()
+}
+
+// A name that parses as a built-in field is unreachable as a custom field,
+// and two custom fields with the same name are ambiguous, so neither is a
+// usable completion candidate.
+fn unique_editable_custom_names(
+    names: Vec<String>,
+    data: &rbw::db::EntryData,
+) -> Vec<String> {
+    let mut counts = std::collections::HashMap::new();
+    for name in &names {
+        *counts.entry(name.clone()).or_insert(0_usize) += 1;
+    }
+    names
+        .into_iter()
+        .filter(|name| {
+            counts.get(name).copied() == Some(1)
+                && !is_builtin_field_name(name, data)
+        })
+        .collect()
+}
+
+// Whether `edit --field` would treat this name as a built-in field of the
+// entry, which makes a custom field with the same name unreachable.
+fn is_builtin_field_name(name: &str, data: &rbw::db::EntryData) -> bool {
+    builtin_field(name, matches!(data, rbw::db::EntryData::Login { .. }))
+        .is_some()
+}
+
+// Finds an entry without decrypting its values. Used where only the
+// encrypted entry is needed, such as listing field names: decrypting hidden
+// values would trigger the master password reprompt.
+fn find_db_entry(
     db: &rbw::db::Db,
     mut needle: Needle,
     username: Option<&str>,
     folder: Option<&str>,
     ignore_case: bool,
-) -> anyhow::Result<(rbw::db::Entry, DecryptedCipher)> {
+) -> anyhow::Result<rbw::db::Entry> {
     if let Needle::Uuid(uuid, s) = needle {
         for cipher in &db.entries {
             if uuid::Uuid::parse_str(&cipher.id) == Ok(uuid) {
-                return Ok((cipher.clone(), decrypt_cipher_batched(cipher)?));
+                return Ok(cipher.clone());
             }
         }
         needle = Needle::Name(s);
@@ -2702,6 +2833,17 @@ fn find_entry(
         db.entries.iter().cloned().zip(decrypted).collect();
     let (entry, _) =
         find_entry_raw(&ciphers, &needle, username, folder, ignore_case)?;
+    Ok(entry)
+}
+
+fn find_entry(
+    db: &rbw::db::Db,
+    needle: Needle,
+    username: Option<&str>,
+    folder: Option<&str>,
+    ignore_case: bool,
+) -> anyhow::Result<(rbw::db::Entry, DecryptedCipher)> {
+    let entry = find_db_entry(db, needle, username, folder, ignore_case)?;
     let decrypted_entry = decrypt_cipher_batched(&entry)?;
     Ok((entry, decrypted_entry))
 }
@@ -5484,5 +5626,159 @@ mod test {
                 notes: None,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod test_editable_fields {
+    use super::*;
+
+    fn entry(
+        data: rbw::db::EntryData,
+        fields: Vec<rbw::db::Field>,
+    ) -> rbw::db::Entry {
+        rbw::db::Entry {
+            id: "id".to_string(),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            name: "name".to_string(),
+            data,
+            fields,
+            notes: None,
+            history: vec![],
+            key: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::None,
+            revision_date: None,
+            favorite: false,
+            archived: false,
+            read_only: false,
+        }
+    }
+
+    fn login() -> rbw::db::EntryData {
+        rbw::db::EntryData::Login {
+            username: None,
+            password: None,
+            totp: None,
+            uris: vec![],
+        }
+    }
+
+    fn field(ty: rbw::api::FieldType, name: Option<&str>) -> rbw::db::Field {
+        rbw::db::Field {
+            ty: Some(ty),
+            name: name.map(std::string::ToString::to_string),
+            value: None,
+            linked_id: None,
+        }
+    }
+
+    #[test]
+    fn test_editable_builtin_field_names() {
+        use rbw::db::EntryData;
+        assert_eq!(
+            editable_builtin_field_names(&login()),
+            &["name", "notes", "username", "password", "totp", "uris"][..]
+        );
+        assert_eq!(
+            editable_builtin_field_names(&EntryData::SecureNote),
+            &["name", "notes"][..]
+        );
+        let card = EntryData::Card {
+            cardholder_name: None,
+            number: None,
+            brand: None,
+            exp_month: None,
+            exp_year: None,
+            code: None,
+        };
+        assert_eq!(
+            editable_builtin_field_names(&card),
+            &["name", "notes"][..]
+        );
+        let ssh = EntryData::SshKey {
+            private_key: None,
+            public_key: None,
+            fingerprint: None,
+        };
+        assert_eq!(editable_builtin_field_names(&ssh), [""; 0]);
+    }
+
+    #[test]
+    fn test_is_editable_custom_field() {
+        use rbw::api::FieldType;
+        for ty in [FieldType::Text, FieldType::Hidden, FieldType::Boolean] {
+            assert!(is_editable_custom_field(&field(ty, Some("a"))));
+        }
+        // linked fields show another field and have no value to edit
+        assert!(!is_editable_custom_field(&field(
+            FieldType::Linked,
+            Some("a")
+        )));
+        assert!(!is_editable_custom_field(&field(FieldType::Text, None)));
+    }
+
+    #[test]
+    fn test_is_builtin_field_name() {
+        use rbw::db::EntryData;
+        for name in ["name", "notes", "password", "user", "code", "urls"] {
+            assert!(is_builtin_field_name(name, &login()), "{name}");
+        }
+        for name in ["number", "whatever"] {
+            assert!(!is_builtin_field_name(name, &login()), "{name}");
+        }
+        for name in ["name", "note", "notes"] {
+            assert!(
+                is_builtin_field_name(name, &EntryData::SecureNote),
+                "{name}"
+            );
+        }
+        for name in ["password", "user", "number"] {
+            assert!(
+                !is_builtin_field_name(name, &EntryData::SecureNote),
+                "{name}"
+            );
+        }
+        let card = EntryData::Card {
+            cardholder_name: None,
+            number: None,
+            brand: None,
+            exp_month: None,
+            exp_year: None,
+            code: None,
+        };
+        assert!(is_builtin_field_name("name", &card));
+        assert!(is_builtin_field_name("notes", &card));
+        assert!(!is_builtin_field_name("number", &card));
+        assert!(!is_builtin_field_name("card", &card));
+    }
+
+    #[test]
+    fn test_unique_editable_custom_names() {
+        let names = ["a", "a", "password", "b", "b", "c"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        assert_eq!(
+            unique_editable_custom_names(names, &login()),
+            vec!["c".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_editable_field_names() {
+        // a login with no custom fields still lists its builtin fields
+        assert_eq!(
+            editable_field_names(&entry(login(), vec![])).unwrap(),
+            vec!["name", "notes", "username", "password", "totp", "uris"]
+        );
+        // SSH key entries can't be edited at all
+        let ssh = rbw::db::EntryData::SshKey {
+            private_key: None,
+            public_key: None,
+            fingerprint: None,
+        };
+        assert!(editable_field_names(&entry(ssh, vec![])).is_err());
     }
 }

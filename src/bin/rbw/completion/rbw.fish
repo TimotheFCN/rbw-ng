@@ -2,7 +2,7 @@ function __fish_rbw_get_completion_name
     set -l cmd (commandline -xpc)
     set -e cmd[1] # rbw
 
-    argparse -i folder= f/field= full raw clipboard i/ignorecase h/help l/list-fields create -- $cmd
+    argparse -i folder= f/field= full raw clipboard i/ignorecase h/help l/list-fields list-editable-fields create -- $cmd
     set -e argv[1] # get or edit
 
     set -l candidates (command rbw list --fields name,folder,user)
@@ -62,11 +62,18 @@ function __fish_rbw_get_completion_fields
         set -a cmd $token
     end
 
-    argparse -i folder= f/field= full raw clipboard i/ignorecase h/help l/list-fields create -- $cmd
+    argparse -i folder= f/field= full raw clipboard i/ignorecase h/help l/list-fields list-editable-fields create -- $cmd
+    set -l subcommand $argv[1]
     set -e argv[1] # get or edit
 
     if test (count $argv) -gt 0
-        command rbw get "$argv[1]" --list-fields 2>/dev/null
+        # edit --field only takes the fields it can change; get --field
+        # also reads linked fields and the like
+        if test "$subcommand" = edit
+            command rbw get "$argv[1]" --list-editable-fields 2>/dev/null
+        else
+            command rbw get "$argv[1]" --list-fields 2>/dev/null
+        end
     end
 end
 
@@ -76,6 +83,7 @@ complete -f -c rbw -n '__fish_seen_subcommand_from get edit' -a '(__fish_rbw_get
 complete -f -c rbw -n '__fish_seen_subcommand_from get' -s i -l ignorecase -d 'Ignore case'
 complete -f -c rbw -n '__fish_seen_subcommand_from get' -s f -l field -r -d 'Field to get' -a '(__fish_rbw_get_completion_fields)'
 complete -f -c rbw -n '__fish_seen_subcommand_from get' -s l -l list-fields -r -d 'List fields in this entry'
+complete -f -c rbw -n '__fish_seen_subcommand_from get' -l list-editable-fields -d 'List fields that edit --field can change'
 complete -f -c rbw -n '__fish_seen_subcommand_from get' -l folder -r -d 'Folder name to search in' -a '(command rbw list --fields folder)'
 complete -f -c rbw -n '__fish_seen_subcommand_from get' -l full -d 'Display the notes in addition to the password'
 complete -f -c rbw -n '__fish_seen_subcommand_from get' -l raw -d 'Display output as JSON'
