@@ -51,6 +51,7 @@ The message is for people and can change. Some codes carry more:
 | `reprompt_required` | the entry asks for the master password again; open it with `rbw item unlock` |
 | `not_found` | no entry or folder with this id, or the entry has no such field |
 | `conflict` | the entry changed on the server since the last sync |
+| `local_state` | the server accepted the change, but the local copy couldn't be refreshed; run `rbw sync` and do not retry the write |
 | `forbidden` | the server refused, for example an entry in a read-only collection |
 | `unsupported` | `rbw` can't do this yet |
 | `invalid_input` | the input or the arguments are wrong |

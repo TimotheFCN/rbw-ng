@@ -756,12 +756,18 @@ fn main() {
         .with_context(|| format!("rbw {subcommand_name}"));
 
     if let Err(e) = res {
+        let status = commands::exit_status(&e);
         if json_errors() {
-            print_json_error(rbw::error::code(&e), &format!("{e:#}"));
+            let code = if commands::is_local_state_after_write(&e) {
+                rbw::protocol::ErrorCode::LocalState
+            } else {
+                rbw::error::code(&e)
+            };
+            print_json_error(code, &format!("{e:#}"));
         } else {
             eprintln!("{e:#}");
         }
-        std::process::exit(1);
+        std::process::exit(status);
     }
 }
 

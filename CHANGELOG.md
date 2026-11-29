@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+* `rbw edit` sends the entry's revision date, so the server refuses an edit
+  that would overwrite a change another client saved after this edit synced.
+  On a conflict, the editor reopens with the text that wasn't saved and a
+  line to delete; nothing is written unless that line is removed.
+* `rbw edit` refuses empty piped input instead of clearing the password and
+  notes, which is how a closed stdin lost an entry (doy/rbw#377). A single
+  newline still means an explicitly empty password.
+
+### Fixed
+
+* A write that the server accepted but whose following local sync failed now
+  exits with status 2 and says not to retry the write, so a script can tell
+  it apart from a write that didn't land. `RBW_ERROR_FORMAT=json` reports
+  the same case as `local_state`.
+
 ## [1.19.0] - 2026-11-26
 
 Programs can drive `rbw` without a terminal, the way they would drive

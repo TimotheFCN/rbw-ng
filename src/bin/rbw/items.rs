@@ -914,8 +914,11 @@ fn ssh_public_key(private_key: &str) -> anyhow::Result<(String, String)> {
 
 // After a change: the item as the server saved it, from a fresh sync,
 // without its secrets.
-fn print_saved(id: &str) -> anyhow::Result<()> {
-    crate::actions::sync()?;
+fn print_saved<T>(
+    written: (Option<rbw::actions::RefreshedTokens>, T),
+    id: &str,
+) -> anyhow::Result<()> {
+    crate::commands::after_server_write(written)?;
     let db = crate::commands::load_db()?;
     let entry = find(&db, id)?;
     print_json(&items_json(&[entry], false)?.remove(0))
@@ -969,7 +972,7 @@ pub fn create() -> anyhow::Result<()> {
     let notes = encrypt(item.notes.as_deref(), None)?;
     let fields = encrypt_fields(item.fields.as_deref().unwrap_or(&[]), None)?;
     let data = encrypt_data(&item, None, &mut vec![])?;
-    let (_, saved) = rbw::actions::add(
+    let written = rbw::actions::add(
         &access_token,
         &refresh_token,
         &user_id,
@@ -980,7 +983,8 @@ pub fn create() -> anyhow::Result<()> {
         item.folder_id.as_deref(),
         item.favorite.unwrap_or(false),
     )?;
-    print_saved(&saved.id)
+    let id = written.1.id.clone();
+    print_saved(written, &id)
 }
 
 pub fn edit(id: &str) -> anyhow::Result<()> {
@@ -1029,7 +1033,7 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
         encrypt_fields(item.fields.as_deref().unwrap_or(&[]), Some(entry))?;
     let mut history = entry.history.clone();
     let data = encrypt_data(&item, Some(entry), &mut history)?;
-    rbw::actions::edit(
+    let written = rbw::actions::edit(
         &access_token,
         &refresh_token,
         &user_id,
@@ -1047,7 +1051,7 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
             .or(entry.revision_date.as_deref()),
         item.favorite,
     )?;
-    print_saved(&entry.id)
+    print_saved(written, &entry.id)
 }
 
 pub fn delete(id: &str) -> anyhow::Result<()> {
@@ -1059,8 +1063,10 @@ pub fn delete(id: &str) -> anyhow::Result<()> {
     // again before they delete such an entry
     require_open(entry)?;
     let (access_token, refresh_token) = tokens(&db)?;
-    rbw::actions::trash(&access_token, &refresh_token, &entry.id)?;
-    crate::actions::sync()
+    let written =
+        rbw::actions::trash(&access_token, &refresh_token, &entry.id)?;
+    crate::commands::after_server_write(written)?;
+    Ok(())
 }
 
 // Sets what belongs to the account rather than to the entry, its folder
@@ -1075,8 +1081,13 @@ fn save_partial(
     let entry = find(&db, id)?;
     let change = change(&db)?;
     let (access_token, refresh_token) = tokens(&db)?;
-    rbw::actions::partial(&access_token, &refresh_token, &entry.id, &change)?;
-    print_saved(&entry.id)
+    let written = rbw::actions::partial(
+        &access_token,
+        &refresh_token,
+        &entry.id,
+        &change,
+    )?;
+    print_saved(written, &entry.id)
 }
 
 pub fn favorite(id: &str, favorite: bool) -> anyhow::Result<()> {
@@ -1150,12 +1161,12 @@ pub fn folder_create(name: &str) -> anyhow::Result<()> {
     let db = crate::commands::load_db()?;
     let (access_token, refresh_token) = tokens(&db)?;
     let encrypted = crate::actions::encrypt(name, None, None)?;
-    let (_, id) = rbw::actions::create_folder(
+    let written = rbw::actions::create_folder(
         &access_token,
         &refresh_token,
         &encrypted,
     )?;
-    crate::actions::sync()?;
+    let id = crate::commands::after_server_write(written)?;
     print_json(&folder_json(&id, name))
 }
 

@@ -334,6 +334,9 @@ pub enum ErrorCode {
     NotFound,
     // the entry changed on the server since the last sync
     Conflict,
+    // the server accepted the write, but the local copy couldn't be
+    // refreshed; run `rbw sync` and do not retry the write
+    LocalState,
     // the server refused the change, for example a read-only collection
     Forbidden,
     // rbw can't do this yet
