@@ -509,9 +509,17 @@ mod tests {
     #[tokio::test]
     async fn pinentry_timeout_is_reported() {
         let _guard = SPAWN_LOCK.lock().await;
+        // reads each command before it answers, as pinentry does: one that
+        // exits early can make the commands still being sent fail instead
         let program = fake_pinentry(
             "timeout",
-            "echo OK; echo 'ERR 83886142 Timeout <Pinentry>'",
+            "echo OK\n\
+             while IFS= read -r line; do\n\
+             case \"$line\" in\n\
+             GETPIN) echo 'ERR 83886142 Timeout <Pinentry>'; exit 0;;\n\
+             *) echo OK;;\n\
+             esac\n\
+             done",
         );
         assert!(matches!(ask(&program).await, Err(Error::PinentryTimedOut)));
     }
