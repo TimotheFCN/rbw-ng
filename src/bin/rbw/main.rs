@@ -185,6 +185,14 @@ enum Opt {
         clipboard: bool,
         #[structopt(short, long, help = "List fields in this entry")]
         list_fields: bool,
+        #[arg(
+            long,
+            conflicts_with = "list_fields",
+            help = "List the fields `rbw edit --field` can change; custom \
+                names need the entry opened if it asks for the master \
+                password again"
+        )]
+        list_editable_fields: bool,
     },
 
     #[command(about = "Search for entries")]
@@ -824,6 +832,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             #[cfg(feature = "clipboard")]
             clipboard,
             list_fields,
+            list_editable_fields,
         } => commands::get(
             find_args.needle.clone(),
             find_args.user.as_deref(),
@@ -837,6 +846,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             false,
             find_args.ignorecase,
             list_fields,
+            list_editable_fields,
         ),
         Opt::Search {
             term,

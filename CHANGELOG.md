@@ -16,6 +16,14 @@
 * `rbw edit` refuses empty piped input instead of clearing the password and
   notes, which is how a closed stdin lost an entry (doy/rbw#377). A single
   newline still means an explicitly empty password.
+* `rbw get --list-editable-fields` lists the fields `rbw edit --field`
+  accepts for an entry: the builtin fields for its type and its custom
+  fields, without linked fields, names that collide with a builtin one, or
+  names shared by two custom fields.
+  For an entry that asks for the master password again, custom field names
+  are listed only when the entry has already been opened in this agent
+  session; otherwise they are left out and completion doesn't prompt for
+  the password.
 
 ### Fixed
 
