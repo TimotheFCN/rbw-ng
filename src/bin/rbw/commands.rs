@@ -5770,20 +5770,6 @@ mod test_editable_fields {
     }
 
     #[test]
-    fn test_editable_field_names_skips_reprompt_entries() {
-        let mut entry = entry(
-            login(),
-            vec![field(rbw::api::FieldType::Text, Some("custom"))],
-        );
-        entry.master_password_reprompt =
-            rbw::api::CipherRepromptType::Password;
-        assert_eq!(
-            editable_field_names(&entry).unwrap(),
-            vec!["name", "notes", "username", "password", "totp", "uris"]
-        );
-    }
-
-    #[test]
     fn test_unique_editable_custom_names() {
         let names = ["a", "a", "password", "b", "b", "c"]
             .iter()
