@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+* `rbw get --list-editable-fields` lists the fields `rbw edit --field`
+  accepts for an entry: the builtin fields for its type and its custom
+  fields, without linked fields. It decrypts field names only, so shell
+  completion doesn't trigger the master password prompt for hidden values.
+
 ## [1.19.0] - 2026-11-26
 
 Programs can drive `rbw` without a terminal, the way they would drive

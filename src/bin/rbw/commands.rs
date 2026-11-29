@@ -1409,6 +1409,7 @@ pub fn get(
     clipboard: bool,
     ignore_case: bool,
     list_fields: bool,
+    list_editable_fields: bool,
 ) -> anyhow::Result<()> {
     unlock()?;
 
@@ -1419,6 +1420,13 @@ pub fn get(
         user.map_or_else(String::new, |s| format!("{s}@")),
         needle
     );
+
+    if list_editable_fields {
+        let entry = find_db_entry(&db, needle, user, folder, ignore_case)
+            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+        print_editable_field_names(&entry)?;
+        return Ok(());
+    }
 
     let (_, decrypted) =
         find_entry(&db, needle, user, folder, ignore_case)
@@ -2677,6 +2685,106 @@ fn version_or_quit() -> anyhow::Result<u32> {
     crate::actions::version().inspect_err(|_| {
         let _ = crate::actions::quit();
     })
+}
+
+// Prints the field names `rbw edit --field` accepts for this entry. Field
+// values are deliberately not decrypted: hidden values are what the master
+// password reprompt protects, and shell completion shouldn't ask for it.
+fn print_editable_field_names(entry: &rbw::db::Entry) -> anyhow::Result<()> {
+    for name in editable_field_names(entry)? {
+        println!("{name}");
+    }
+    Ok(())
+}
+
+fn editable_field_names(
+    entry: &rbw::db::Entry,
+) -> anyhow::Result<Vec<String>> {
+    if matches!(entry.data, rbw::db::EntryData::SshKey { .. }) {
+        anyhow::bail!("SSH key entries have no editable fields");
+    }
+
+    let mut names: Vec<String> = editable_builtin_field_names(&entry.data)
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+
+    let fields: Vec<&rbw::db::Field> = entry
+        .fields
+        .iter()
+        .filter(|field| is_editable_custom_field(field))
+        .collect();
+    let items = fields
+        .iter()
+        .map(|field| rbw::protocol::DecryptItem {
+            cipherstring: field.name.clone().unwrap(),
+            entry_key: entry.key.clone(),
+            org_id: entry.org_id.clone(),
+        })
+        .collect();
+    let decrypted = crate::actions::decrypt_many(items)?;
+    if decrypted.len() != fields.len() {
+        anyhow::bail!(
+            "agent returned {} decryption results for {} field names",
+            decrypted.len(),
+            fields.len()
+        );
+    }
+    for name in decrypted {
+        names.push(
+            name.map_err(rbw::protocol::DecryptError::into_error)
+                .context("failed to decrypt a field name")?,
+        );
+    }
+
+    Ok(names)
+}
+
+fn editable_builtin_field_names(
+    data: &rbw::db::EntryData,
+) -> &'static [&'static str] {
+    match data {
+        rbw::db::EntryData::Login { .. } => {
+            &["name", "notes", "username", "password", "totp", "uris"]
+        }
+        rbw::db::EntryData::Card { .. }
+        | rbw::db::EntryData::Identity { .. }
+        | rbw::db::EntryData::SecureNote => &["name", "notes"],
+        rbw::db::EntryData::SshKey { .. } => &[],
+    }
+}
+
+fn is_editable_custom_field(field: &rbw::db::Field) -> bool {
+    field.ty != Some(rbw::api::FieldType::Linked) && field.name.is_some()
+}
+
+// Finds an entry without decrypting its values. Used where only the
+// encrypted entry is needed, such as listing field names: decrypting hidden
+// values would trigger the master password reprompt.
+fn find_db_entry(
+    db: &rbw::db::Db,
+    mut needle: Needle,
+    username: Option<&str>,
+    folder: Option<&str>,
+    ignore_case: bool,
+) -> anyhow::Result<rbw::db::Entry> {
+    if let Needle::Uuid(uuid, s) = needle {
+        for cipher in &db.entries {
+            if uuid::Uuid::parse_str(&cipher.id) == Ok(uuid) {
+                return Ok(cipher.clone());
+            }
+        }
+        needle = Needle::Name(s);
+    }
+
+    let decrypted = batch_decrypt(&db.entries, |entry, decryptor| {
+        decrypt_search_cipher(entry, decryptor)
+    })?;
+    let ciphers: Vec<(rbw::db::Entry, DecryptedSearchCipher)> =
+        db.entries.iter().cloned().zip(decrypted).collect();
+    let (entry, _) =
+        find_entry_raw(&ciphers, &needle, username, folder, ignore_case)?;
+    Ok(entry)
 }
 
 fn find_entry(
@@ -5484,5 +5592,112 @@ mod test {
                 notes: None,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod test_editable_fields {
+    use super::*;
+
+    fn entry(
+        data: rbw::db::EntryData,
+        fields: Vec<rbw::db::Field>,
+    ) -> rbw::db::Entry {
+        rbw::db::Entry {
+            id: "id".to_string(),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            name: "name".to_string(),
+            data,
+            fields,
+            notes: None,
+            history: vec![],
+            key: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::None,
+            revision_date: None,
+            favorite: false,
+            archived: false,
+            read_only: false,
+        }
+    }
+
+    fn login() -> rbw::db::EntryData {
+        rbw::db::EntryData::Login {
+            username: None,
+            password: None,
+            totp: None,
+            uris: vec![],
+        }
+    }
+
+    fn field(ty: rbw::api::FieldType, name: Option<&str>) -> rbw::db::Field {
+        rbw::db::Field {
+            ty: Some(ty),
+            name: name.map(std::string::ToString::to_string),
+            value: None,
+            linked_id: None,
+        }
+    }
+
+    #[test]
+    fn test_editable_builtin_field_names() {
+        use rbw::db::EntryData;
+        assert_eq!(
+            editable_builtin_field_names(&login()),
+            &["name", "notes", "username", "password", "totp", "uris"][..]
+        );
+        assert_eq!(
+            editable_builtin_field_names(&EntryData::SecureNote),
+            &["name", "notes"][..]
+        );
+        let card = EntryData::Card {
+            cardholder_name: None,
+            number: None,
+            brand: None,
+            exp_month: None,
+            exp_year: None,
+            code: None,
+        };
+        assert_eq!(
+            editable_builtin_field_names(&card),
+            &["name", "notes"][..]
+        );
+        let ssh = EntryData::SshKey {
+            private_key: None,
+            public_key: None,
+            fingerprint: None,
+        };
+        assert!(editable_builtin_field_names(&ssh).is_empty());
+    }
+
+    #[test]
+    fn test_is_editable_custom_field() {
+        use rbw::api::FieldType;
+        for ty in [FieldType::Text, FieldType::Hidden, FieldType::Boolean] {
+            assert!(is_editable_custom_field(&field(ty, Some("a"))));
+        }
+        // linked fields show another field and have no value to edit
+        assert!(!is_editable_custom_field(&field(
+            FieldType::Linked,
+            Some("a")
+        )));
+        assert!(!is_editable_custom_field(&field(FieldType::Text, None)));
+    }
+
+    #[test]
+    fn test_editable_field_names() {
+        // a login with no custom fields still lists its builtin fields
+        assert_eq!(
+            editable_field_names(&entry(login(), vec![])).unwrap(),
+            vec!["name", "notes", "username", "password", "totp", "uris"]
+        );
+        // SSH key entries can't be edited at all
+        let ssh = rbw::db::EntryData::SshKey {
+            private_key: None,
+            public_key: None,
+            fingerprint: None,
+        };
+        assert!(editable_field_names(&entry(ssh, vec![])).is_err());
     }
 }
