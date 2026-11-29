@@ -720,9 +720,9 @@ pub async fn reload_config(
 }
 
 // The socket stays until the agent exits: then the service, which rbw
-// loads, binds the path again. A socket whose file was removed, by rbw
-// ssh-agent uninstall, or replaced, is bound again: ssh finds a listener by
-// its path only.
+// loads, binds the path again. A socket whose file was removed or replaced
+// by something other than rbw ssh-agent uninstall, which asks the agent to
+// stop, is bound again: ssh finds a listener by its path only.
 pub async fn serve_service_socket(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
@@ -765,6 +765,27 @@ pub async fn serve_service_socket(
         });
     }
     drop(locked);
+    respond_ack(sock).await
+}
+
+// rbw ssh-agent uninstall: the agent stops listening at the service's path
+// and removes the socket it made there. A file that took the path since
+// isn't the agent's, and stays.
+pub async fn stop_service_socket(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) -> anyhow::Result<()> {
+    let socket = state.lock().await.service_socket.take();
+    if let Some(socket) = socket {
+        let path = rbw::dirs::service_ssh_agent_socket_file();
+        if socket.is_at(&path) {
+            std::fs::remove_file(&path).with_context(|| {
+                format!("failed to remove {}", path.display())
+            })?;
+        }
+        // stops the listener
+        drop(socket);
+    }
     respond_ack(sock).await
 }
 

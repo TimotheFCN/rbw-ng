@@ -219,10 +219,10 @@ impl State {
     }
 }
 
-// A socket the agent bound at the service's path. rbw ssh-agent uninstall
-// removes the file while the agent goes on, and a later install asks the
-// agent to serve the path again: the file it bound tells whether it still
-// does.
+// A socket the agent bound at the service's path. Something else can remove
+// or replace the file while the agent goes on, as can an rbw ssh-agent
+// uninstall older than this agent: the file it bound tells whether it still
+// serves the path.
 pub struct ServiceSocket {
     // the file's device and inode
     pub file: (u64, u64),
