@@ -918,10 +918,11 @@ fn print_saved<T>(
     written: (Option<rbw::actions::RefreshedTokens>, T),
     id: &str,
 ) -> anyhow::Result<()> {
-    crate::commands::after_server_write(written)?;
-    let db = crate::commands::load_db()?;
-    let entry = find(&db, id)?;
-    print_json(&items_json(&[entry], false)?.remove(0))
+    crate::commands::after_server_write(written, |_saved| {
+        let db = crate::commands::load_db()?;
+        let entry = find(&db, id)?;
+        print_json(&items_json(&[entry], false)?.remove(0))
+    })
 }
 
 fn tokens(db: &rbw::db::Db) -> anyhow::Result<(String, String)> {
@@ -1033,6 +1034,17 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
         encrypt_fields(item.fields.as_deref().unwrap_or(&[]), Some(entry))?;
     let mut history = entry.history.clone();
     let data = encrypt_data(&item, Some(entry), &mut history)?;
+    let revision_date = item
+        .revision_date
+        .as_deref()
+        .or(entry.revision_date.as_deref())
+        .ok_or_else(|| {
+            coded(
+                ErrorCode::Conflict,
+                "the server did not return a revision date for this entry, \
+                 so rbw can't tell whether it changed; refusing to edit it",
+            )
+        })?;
     let written = rbw::actions::edit(
         &access_token,
         &refresh_token,
@@ -1046,9 +1058,7 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
         item.folder_id.as_deref(),
         &history,
         entry.key.as_deref(),
-        item.revision_date
-            .as_deref()
-            .or(entry.revision_date.as_deref()),
+        Some(revision_date),
         item.favorite,
     )?;
     print_saved(written, &entry.id)
@@ -1065,7 +1075,7 @@ pub fn delete(id: &str) -> anyhow::Result<()> {
     let (access_token, refresh_token) = tokens(&db)?;
     let written =
         rbw::actions::trash(&access_token, &refresh_token, &entry.id)?;
-    crate::commands::after_server_write(written)?;
+    crate::commands::after_server_write(written, |()| Ok(()))?;
     Ok(())
 }
 
@@ -1166,8 +1176,9 @@ pub fn folder_create(name: &str) -> anyhow::Result<()> {
         &refresh_token,
         &encrypted,
     )?;
-    let id = crate::commands::after_server_write(written)?;
-    print_json(&folder_json(&id, name))
+    crate::commands::after_server_write(written, |id| {
+        print_json(&folder_json(&id, name))
+    })
 }
 
 fn folder_json(id: &str, name: &str) -> Value {

@@ -1580,7 +1580,7 @@ struct LocalStateAfterWrite;
 impl std::fmt::Display for LocalStateAfterWrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "saved on the server, but refreshing the local copy failed; \
+            "saved on the server, but a local step after it failed; \
              run `rbw sync` and do not retry the write",
         )
     }
@@ -1588,18 +1588,20 @@ impl std::fmt::Display for LocalStateAfterWrite {
 
 impl std::error::Error for LocalStateAfterWrite {}
 
-/// Run the local half of a write after the server accepted it.
+/// Run everything left after the server accepted a write.
 ///
 /// It takes the value the write returned, so it can't be called before the
 /// server write succeeded. The refreshed tokens are already persisted by
-/// `exchange_refresh_token`; what remains is the full sync that brings the
-/// local copy up to date.
+/// `exchange_refresh_token`; `local` covers the sync and whatever the caller
+/// does with the saved value, such as reading it back to print. Any failure
+/// in here means the write landed, so it must not be retried.
 pub fn after_server_write<T>(
     written: (Option<rbw::actions::RefreshedTokens>, T),
-) -> anyhow::Result<T> {
+    local: impl FnOnce(T) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let (_tokens, value) = written;
     crate::actions::sync().context(LocalStateAfterWrite)?;
-    Ok(value)
+    local(value).context(LocalStateAfterWrite)
 }
 
 pub fn is_local_state_after_write(err: &anyhow::Error) -> bool {
@@ -1608,7 +1610,8 @@ pub fn is_local_state_after_write(err: &anyhow::Error) -> bool {
 
 pub fn exit_status(err: &anyhow::Error) -> i32 {
     if is_local_state_after_write(err) {
-        2
+        // not 2: clap uses 2 for a command line that never ran a write
+        3
     } else {
         1
     }
@@ -1726,7 +1729,7 @@ pub fn add(
         folder_id.as_deref(),
         false,
     )?;
-    let _ = after_server_write(written)?;
+    after_server_write(written, |_| Ok(()))?;
 
     Ok(())
 }
@@ -1849,7 +1852,7 @@ pub fn generate(
             folder_id.as_deref(),
             false,
         )?;
-        let _ = after_server_write(written)?;
+        after_server_write(written, |_| Ok(()))?;
     }
 
     Ok(())
@@ -1883,10 +1886,12 @@ pub fn edit(
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
 
     let (edited, buffer) = if let Some(field) = field {
-        (edit_field(&entry, &decrypted, field, create)?, None)
+        let (edited, buffer) =
+            edit_field(&entry, &decrypted, field, create, FieldInput::Read)?;
+        (edited, buffer.map(EditBuffer::Field))
     } else {
         let (edited, buffer) = edit_default(&entry, &decrypted)?;
-        (Some(edited), Some(buffer))
+        (Some(edited), Some(EditBuffer::Default(buffer)))
     };
     let Some((name, data, fields, notes, history)) = edited else {
         eprintln!("'{}' is unchanged, nothing to save", field.unwrap_or(""));
@@ -1904,22 +1909,18 @@ pub fn edit(
         &history,
     ) {
         Ok(written) => {
-            let _ = after_server_write(written)?;
+            after_server_write(written, |_| Ok(()))?;
             Ok(())
         }
-        Err(err) if is_conflict(&err) => {
-            match buffer {
-                Some(buffer) => {
-                    retry_after_conflict(&user_id, &entry.id, &buffer, err)
-                }
-                // a single field was piped in; this process can't replay
-                // that input, and the value may already be gone
-                None => Err(err.context(
-                    "the entry changed on the server since this edit \
+        Err(err) if is_conflict(&err) => match buffer {
+            Some(buffer) => retry_after_conflict(
+                &user_id, &entry.id, field, create, &buffer, err,
+            ),
+            None => Err(err.context(
+                "the entry changed on the server since this edit \
                      started; nothing was saved, re-run the command",
-                )),
-            }
-        }
+            )),
+        },
         Err(err) => Err(err),
     }
 }
@@ -1954,9 +1955,20 @@ fn write_edit(
         entry.key.as_deref(),
         // the server refuses the edit if the entry changed since this
         // snapshot, instead of silently overwriting the other change
-        entry.revision_date.as_deref(),
+        Some(require_revision_date(entry)?),
         None,
     )?)
+}
+
+// Without a revision date the server can't detect a concurrent change, so
+// an edit would silently overwrite one. Refuse instead of sending it.
+fn require_revision_date(entry: &rbw::db::Entry) -> anyhow::Result<&str> {
+    entry.revision_date.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "the server did not return a revision date for this entry, so \
+             rbw can't tell whether it changed; refusing to edit it"
+        )
+    })
 }
 
 fn is_conflict(err: &anyhow::Error) -> bool {
@@ -1966,10 +1978,26 @@ fn is_conflict(err: &anyhow::Error) -> bool {
     )
 }
 
-// the text an edit was made from, kept so a conflict can show it again
-struct EditBuffer {
+// what an edit was made from, kept so a conflict can show it again
+enum EditBuffer {
+    Default(DefaultEditBuffer),
+    Field(FieldEditBuffer),
+}
+
+struct DefaultEditBuffer {
     contents: String,
     source: rbw::edit::Source,
+}
+
+struct FieldEditBuffer {
+    value: Option<String>,
+    source: rbw::edit::Source,
+}
+
+#[derive(Clone, Copy)]
+enum FieldInput<'a> {
+    Read,
+    Supplied(Option<&'a str>),
 }
 
 // The editor is reopened with the person's text after the server refused
@@ -1985,6 +2013,14 @@ const CONFLICT_HELP: &str = r"
 # KEEP-SERVER-VERSION
 ";
 
+const CONFLICT_FIELD_HELP: &str = r"
+# The entry changed on the server after you started editing.
+# Nothing has been saved. Saving replaces this field with the text above.
+# To overwrite the server's change, delete the line below and save. To
+# keep the server's change, close without changing anything.
+# KEEP-SERVER-VERSION
+";
+
 fn overwrite_confirmed(replayed: &str) -> bool {
     !replayed
         .lines()
@@ -1994,7 +2030,28 @@ fn overwrite_confirmed(replayed: &str) -> bool {
 fn retry_after_conflict(
     user_id: &str,
     entry_id: &str,
+    field: Option<&str>,
+    create: bool,
     buffer: &EditBuffer,
+    conflict: anyhow::Error,
+) -> anyhow::Result<()> {
+    match buffer {
+        EditBuffer::Default(buffer) => {
+            retry_default_after_conflict(user_id, entry_id, buffer, conflict)
+        }
+        EditBuffer::Field(buffer) => {
+            let field = field.expect("a field edit has a field name");
+            retry_field_after_conflict(
+                user_id, entry_id, field, create, buffer, conflict,
+            )
+        }
+    }
+}
+
+fn retry_default_after_conflict(
+    user_id: &str,
+    entry_id: &str,
+    buffer: &DefaultEditBuffer,
     conflict: anyhow::Error,
 ) -> anyhow::Result<()> {
     if buffer.source != rbw::edit::Source::Editor {
@@ -2040,7 +2097,72 @@ fn retry_after_conflict(
         notes.as_deref(),
         &history,
     )?;
-    let _ = after_server_write(written)?;
+    after_server_write(written, |_| Ok(()))?;
+    Ok(())
+}
+
+fn retry_field_after_conflict(
+    user_id: &str,
+    entry_id: &str,
+    field: &str,
+    create: bool,
+    buffer: &FieldEditBuffer,
+    conflict: anyhow::Error,
+) -> anyhow::Result<()> {
+    if buffer.source != rbw::edit::Source::Editor {
+        return Err(conflict.context(
+            "the entry changed on the server since this edit started; \
+             nothing was saved, re-run the command",
+        ));
+    }
+
+    crate::actions::sync()
+        .context("failed to sync after the entry changed on the server")?;
+    let db = load_db()?;
+    let entry = db
+        .entries
+        .iter()
+        .find(|entry| entry.id == entry_id)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the entry disappeared after it changed on the server"
+            )
+        })?;
+    let decrypted = decrypt_cipher_batched(&entry)?;
+
+    let (replayed, source) = rbw::edit::edit_from(
+        buffer.value.as_deref().unwrap_or(""),
+        CONFLICT_FIELD_HELP,
+    )?;
+    if source != rbw::edit::Source::Editor || !overwrite_confirmed(&replayed)
+    {
+        return Err(conflict
+            .context("nothing was saved; the server's version was kept"));
+    }
+
+    let new_value = parse_field_value(&replayed, CONFLICT_FIELD_HELP);
+    let (edited, _) = edit_field(
+        &entry,
+        &decrypted,
+        field,
+        create,
+        FieldInput::Supplied(new_value.as_deref()),
+    )?;
+    let Some((name, data, fields, notes, history)) = edited else {
+        return Ok(());
+    };
+    let written = write_edit(
+        &db,
+        user_id,
+        &entry,
+        &name,
+        &data,
+        &fields,
+        notes.as_deref(),
+        &history,
+    )?;
+    after_server_write(written, |_| Ok(()))?;
     Ok(())
 }
 
@@ -2118,7 +2240,7 @@ fn check_piped_edit(
 fn edit_default(
     entry: &rbw::db::Entry,
     decrypted: &DecryptedCipher,
-) -> anyhow::Result<(EditedEntry, EditBuffer)> {
+) -> anyhow::Result<(EditedEntry, DefaultEditBuffer)> {
     ensure_edit_decrypted(entry, decrypted)?;
     let (template, help) = match &decrypted.data {
         DecryptedData::Login { password, .. } => {
@@ -2146,7 +2268,7 @@ fn edit_default(
     let (contents, source) = rbw::edit::edit_from(&template, help)?;
     check_piped_edit(&contents, source)?;
     let edited = build_edit_default(entry, decrypted, &contents)?;
-    Ok((edited, EditBuffer { contents, source }))
+    Ok((edited, DefaultEditBuffer { contents, source }))
 }
 
 // Parses an editor buffer and encrypts what it changes. Kept separate from
@@ -2289,11 +2411,14 @@ fn find_custom_field(
 fn read_field_value(
     current: Option<&str>,
     help: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<(Option<String>, FieldEditBuffer)> {
     if std::io::stdin().is_terminal() {
-        let contents =
-            rbw::edit::edit(&format!("{}\n", current.unwrap_or("")), help)?;
-        Ok(parse_field_value(&contents, help))
+        let (contents, source) = rbw::edit::edit_from(
+            &format!("{}\n", current.unwrap_or("")),
+            help,
+        )?;
+        let value = parse_field_value(&contents, help);
+        Ok((value.clone(), FieldEditBuffer { value, source }))
     } else {
         // taken verbatim on purpose, not run through the editor parser
         let input = std::io::read_to_string(std::io::stdin())
@@ -2307,7 +2432,14 @@ fn read_field_value(
                  a terminal and save an empty value"
             );
         }
-        Ok(parse_piped_field_value(&input))
+        let value = parse_piped_field_value(&input);
+        Ok((
+            value.clone(),
+            FieldEditBuffer {
+                value,
+                source: rbw::edit::Source::Pipe,
+            },
+        ))
     }
 }
 
@@ -2419,7 +2551,8 @@ fn edit_field(
     decrypted: &DecryptedCipher,
     field: &str,
     create: bool,
-) -> anyhow::Result<Option<EditedEntry>> {
+    input: FieldInput<'_>,
+) -> anyhow::Result<(Option<EditedEntry>, Option<FieldEditBuffer>)> {
     if field.is_empty() {
         anyhow::bail!("the field name can't be empty");
     }
@@ -2471,10 +2604,19 @@ fn edit_field(
                     &format!("field '{field}'"),
                 )?;
             }
-            let new_value = read_field_value(current, HELP_FIELD)?;
+            let (new_value, buffer) = match input {
+                FieldInput::Supplied(value) => {
+                    (value.map(std::string::ToString::to_string), None)
+                }
+                FieldInput::Read => {
+                    let (value, buffer) =
+                        read_field_value(current, HELP_FIELD)?;
+                    (value, Some(buffer))
+                }
+            };
             check_custom_field_value(field, ty, new_value.as_deref())?;
             if idx.is_some() && new_value.as_deref() == current {
-                return Ok(None);
+                return Ok((None, buffer));
             }
             let value = new_value.as_deref().map(encrypt).transpose()?;
 
@@ -2495,13 +2637,16 @@ fn edit_field(
                     linked_id: None,
                 });
             }
-            return Ok(Some((
-                entry.name.clone(),
-                entry.data.clone(),
-                fields,
-                entry.notes.clone(),
-                entry.history.clone(),
-            )));
+            return Ok((
+                Some((
+                    entry.name.clone(),
+                    entry.data.clone(),
+                    fields,
+                    entry.notes.clone(),
+                    entry.history.clone(),
+                )),
+                buffer,
+            ));
         }
     };
 
@@ -2561,7 +2706,15 @@ fn edit_field(
     } else {
         HELP_FIELD
     };
-    let new_value = read_field_value(current.as_deref(), help)?;
+    let (new_value, buffer) = match input {
+        FieldInput::Supplied(value) => {
+            (value.map(std::string::ToString::to_string), None)
+        }
+        FieldInput::Read => {
+            let (value, buffer) = read_field_value(current.as_deref(), help)?;
+            (value, Some(buffer))
+        }
+    };
     if parsed == Field::Name && new_value.is_none() {
         anyhow::bail!("the entry name can't be empty");
     }
@@ -2572,7 +2725,7 @@ fn edit_field(
         new_value == current
     };
     if unchanged {
-        return Ok(None);
+        return Ok((None, buffer));
     }
 
     let mut name = entry.name.clone();
@@ -2645,7 +2798,10 @@ fn edit_field(
         _ => unreachable!("field_target only returns editable built-ins"),
     }
 
-    Ok(Some((name, data, entry.fields.clone(), notes, history)))
+    Ok((
+        Some((name, data, entry.fields.clone(), notes, history)),
+        buffer,
+    ))
 }
 
 // removes the help text the editor was given, and nothing else: a value can
@@ -2704,7 +2860,7 @@ pub fn remove(
 
     let written =
         rbw::actions::remove(access_token, refresh_token, &entry.id)?;
-    after_server_write(written)?;
+    after_server_write(written, |()| Ok(()))?;
 
     Ok(())
 }
@@ -5741,9 +5897,9 @@ mod test_writes {
     #[test]
     fn test_exit_status() {
         let err = anyhow::Error::new(LocalStateAfterWrite);
-        assert_eq!(exit_status(&err), 2);
+        assert_eq!(exit_status(&err), 3);
         let err = err.context("rbw add");
-        assert_eq!(exit_status(&err), 2);
+        assert_eq!(exit_status(&err), 3);
         assert_eq!(exit_status(&anyhow::anyhow!("other")), 1);
     }
 
@@ -5754,5 +5910,51 @@ mod test_writes {
         let err = err.context("rbw edit");
         assert!(is_conflict(&err));
         assert!(!is_conflict(&anyhow::anyhow!("other")));
+    }
+
+    fn entry(revision_date: Option<&str>) -> rbw::db::Entry {
+        rbw::db::Entry {
+            id: "id".to_string(),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            name: "name".to_string(),
+            data: rbw::db::EntryData::SecureNote,
+            fields: vec![],
+            notes: None,
+            history: vec![],
+            key: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::None,
+            revision_date: revision_date
+                .map(std::string::ToString::to_string),
+            favorite: false,
+            archived: false,
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn test_conflict_field_value() {
+        let help_without_marker =
+            CONFLICT_FIELD_HELP.replace("# KEEP-SERVER-VERSION\n", "");
+        let unchanged = format!("new value\n{help_without_marker}");
+        assert!(overwrite_confirmed(&unchanged));
+        assert_eq!(
+            parse_field_value(&unchanged, CONFLICT_FIELD_HELP).as_deref(),
+            Some("new value")
+        );
+
+        let still_marked = format!("new value\n{CONFLICT_FIELD_HELP}");
+        assert!(!overwrite_confirmed(&still_marked));
+    }
+
+    #[test]
+    fn test_require_revision_date() {
+        assert!(require_revision_date(&entry(None)).is_err());
+        assert_eq!(
+            require_revision_date(&entry(Some("2026-11-29T00:00:00Z")))
+                .unwrap(),
+            "2026-11-29T00:00:00Z"
+        );
     }
 }
