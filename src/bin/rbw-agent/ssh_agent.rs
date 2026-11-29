@@ -141,15 +141,68 @@ impl SshSession {
 
 #[ssh_agent_lib::async_trait]
 impl ssh_agent_lib::agent::Session for SshSession {
+    // Lists keys and signs; the keys come from the vault, so adding,
+    // removing and locking them through SSH doesn't apply. Anything else
+    // gets SSH_AGENT_FAILURE, as the protocol asks of an extension the
+    // agent doesn't know, such as session-bind@openssh.com, which ssh sends
+    // before every authentication: an error in the log for each would hide
+    // the real ones.
+    async fn handle(
+        &mut self,
+        message: ssh_agent_lib::proto::Request,
+    ) -> Result<
+        ssh_agent_lib::proto::Response,
+        ssh_agent_lib::error::AgentError,
+    > {
+        use ssh_agent_lib::proto::{Request, Response};
+
+        match message {
+            Request::RequestIdentities => Ok(Response::IdentitiesAnswer(
+                self.request_identities().await?,
+            )),
+            Request::SignRequest(request) => {
+                Ok(Response::SignResponse(self.sign(request).await?))
+            }
+            Request::Extension(extension) => {
+                log::debug!(
+                    "unsupported SSH agent extension {}",
+                    extension.name
+                );
+                Ok(Response::Failure)
+            }
+            other => {
+                log::debug!(
+                    "unsupported SSH agent request {}",
+                    other.message_id()
+                );
+                Ok(Response::Failure)
+            }
+        }
+    }
+
     async fn request_identities(
         &mut self,
     ) -> Result<
         Vec<ssh_agent_lib::proto::Identity>,
         ssh_agent_lib::error::AgentError,
     > {
-        crate::actions::get_ssh_public_keys(self.state.clone())
-            .await
-            .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))
+        match crate::actions::get_ssh_public_keys(self.state.clone()).await {
+            Ok(identities) => Ok(identities),
+            Err(e) => {
+                // ssh only says "agent refused operation", so say here why.
+                // A vault still locked after the request failed is one
+                // that couldn't be unlocked; anything else failed after.
+                if self.state.lock().await.needs_unlock() {
+                    log::warn!(
+                        "{} asked for SSH keys while the vault was locked, \
+                         and it couldn't be unlocked: {e:#}. Unlock the \
+                         vault (rbw unlock) and try again",
+                        self.peer
+                    );
+                }
+                Err(ssh_agent_lib::error::AgentError::Other(e.into()))
+            }
+        }
     }
 
     async fn sign(
