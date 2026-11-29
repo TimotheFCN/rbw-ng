@@ -266,8 +266,17 @@ impl Config {
                 || "https://notifications.bitwarden.com".to_string(),
                 |url| {
                     let clean_url = url.trim_end_matches('/');
-                    if clean_url == "https://api.bitwarden.eu" {
+                    // Bitwarden's cloud servers have no /notifications
+                    // behind the web vault's address, which people often
+                    // give as base_url
+                    if clean_url == "https://api.bitwarden.eu"
+                        || clean_url == "https://vault.bitwarden.eu"
+                    {
                         "https://notifications.bitwarden.eu".to_string()
+                    } else if clean_url == "https://api.bitwarden.com"
+                        || clean_url == "https://vault.bitwarden.com"
+                    {
+                        "https://notifications.bitwarden.com".to_string()
                     } else {
                         format!("{clean_url}/notifications")
                     }
@@ -414,6 +423,43 @@ mod tests {
         assert_eq!(config.icons_url(), "https://icons.bitwarden.eu");
         config.base_url = Some("https://vault.example.com/".to_string());
         assert_eq!(config.icons_url(), "https://vault.example.com/icons");
+    }
+
+    #[test]
+    fn notifications_come_from_the_cloud_servers_hub() {
+        let mut config = Config::new();
+        assert_eq!(
+            config.notifications_url(),
+            "https://notifications.bitwarden.com"
+        );
+        for (base_url, notifications) in [
+            (
+                "https://api.bitwarden.eu/",
+                "https://notifications.bitwarden.eu",
+            ),
+            (
+                "https://vault.bitwarden.eu",
+                "https://notifications.bitwarden.eu",
+            ),
+            (
+                "https://vault.bitwarden.com/",
+                "https://notifications.bitwarden.com",
+            ),
+            (
+                "https://vault.example.com/",
+                "https://vault.example.com/notifications",
+            ),
+        ] {
+            config.base_url = Some(base_url.to_string());
+            assert_eq!(
+                config.notifications_url(),
+                notifications,
+                "{base_url}"
+            );
+        }
+        config.notifications_url =
+            Some("https://hub.example.com".to_string());
+        assert_eq!(config.notifications_url(), "https://hub.example.com");
     }
 
     #[test]
