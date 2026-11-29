@@ -171,6 +171,21 @@ impl Environment {
         }
     }
 
+    // The same environment with RBW_NONINTERACTIVE set and no terminal, so
+    // a request that would ask for the master password fails instead of
+    // opening pinentry.
+    #[must_use]
+    pub fn noninteractive(mut self) -> Self {
+        self.tty = None;
+        self.env_vars.push((
+            SerializableOsString(std::ffi::OsString::from(
+                "RBW_NONINTERACTIVE",
+            )),
+            SerializableOsString(std::ffi::OsString::from("1")),
+        ));
+        self
+    }
+
     // Whether the caller set RBW_NONINTERACTIVE: a program that drives rbw
     // and can't answer a prompt.
     pub fn is_noninteractive(&self) -> bool {
@@ -412,5 +427,12 @@ mod test {
             serde_json::to_string(&res).unwrap(),
             r#"{"type":"Session","session":"key"}"#
         );
+    }
+
+    #[test]
+    fn environment_can_be_made_noninteractive() {
+        let environment = Environment::new(None, vec![]).noninteractive();
+        assert!(environment.is_noninteractive());
+        assert!(environment.tty().is_none());
     }
 }

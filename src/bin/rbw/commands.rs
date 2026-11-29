@@ -2710,13 +2710,6 @@ fn editable_field_names(
         .map(|name| (*name).to_string())
         .collect();
 
-    // field names are protected values of a reprompt entry: asking the agent
-    // to decrypt them would open pinentry, which is what completion must not
-    // do. The built-in names above need no decryption.
-    if entry.master_password_reprompt() {
-        return Ok(names);
-    }
-
     let fields: Vec<&rbw::db::Field> = entry
         .fields
         .iter()
@@ -2730,7 +2723,7 @@ fn editable_field_names(
             org_id: entry.org_id.clone(),
         })
         .collect();
-    let decrypted = crate::actions::decrypt_many(items)?;
+    let decrypted = crate::actions::decrypt_many_noninteractive(items)?;
     if decrypted.len() != fields.len() {
         anyhow::bail!(
             "agent returned {} decryption results for {} field names",
@@ -2738,18 +2731,27 @@ fn editable_field_names(
             fields.len()
         );
     }
+    let mut seen = std::collections::HashSet::new();
     for name in decrypted {
         match name {
             // `edit --field` reads a name that parses as a built-in field as
             // that built-in, so a custom field with the same name can't be
-            // edited and must not be offered.
-            Ok(name) if !is_builtin_field_name(&name, &entry.data) => {
+            // edited and must not be offered. Two custom fields with the
+            // same name are ambiguous, so only offer the name once.
+            Ok(name)
+                if !is_builtin_field_name(&name, &entry.data)
+                    && seen.insert(name.clone()) =>
+            {
                 names.push(name);
             }
             Ok(_) => {}
-            // a name the agent won't decrypt (for example because an earlier
-            // reprompt was canceled) only removes that suggestion; the
-            // built-in names above are still useful to completion
+            // a name the agent won't decrypt without asking for the master
+            // password (the entry is closed) only removes that suggestion;
+            // the built-in names above are still useful to completion
+            Err(err)
+                if err.code
+                    == Some(rbw::protocol::ErrorCode::RepromptRequired) => {}
+            // any other failure only removes that suggestion too
             Err(err) => {
                 eprintln!(
                     "failed to decrypt a field name: {}",

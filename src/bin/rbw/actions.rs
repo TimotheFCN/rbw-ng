@@ -83,12 +83,29 @@ pub fn quit() -> anyhow::Result<()> {
 pub fn decrypt_many(
     items: Vec<rbw::protocol::DecryptItem>,
 ) -> anyhow::Result<Vec<Result<String, rbw::protocol::DecryptError>>> {
+    let environment = get_environment();
+    decrypt_many_with(items, &environment)
+}
+
+// like decrypt_many, but an item that would ask for the master password
+// fails with RepromptRequired instead of opening pinentry
+pub fn decrypt_many_noninteractive(
+    items: Vec<rbw::protocol::DecryptItem>,
+) -> anyhow::Result<Vec<Result<String, rbw::protocol::DecryptError>>> {
+    let environment = get_environment().noninteractive();
+    decrypt_many_with(items, &environment)
+}
+
+fn decrypt_many_with(
+    items: Vec<rbw::protocol::DecryptItem>,
+    environment: &rbw::protocol::Environment,
+) -> anyhow::Result<Vec<Result<String, rbw::protocol::DecryptError>>> {
     if items.is_empty() {
         return Ok(vec![]);
     }
 
     let req = rbw::protocol::Request::new(
-        get_environment(),
+        environment.clone(),
         rbw::protocol::Action::DecryptMany { items },
     );
     let mut sock = connect()?;
@@ -113,7 +130,10 @@ pub fn decrypt_many(
             else {
                 unreachable!()
             };
-            items.iter().map(decrypt_one).collect()
+            items
+                .iter()
+                .map(|item| decrypt_one(item, environment))
+                .collect()
         }
         rbw::protocol::Response::Error { error, code } => {
             Err(agent_error(error, code).context("failed to decrypt"))
@@ -127,10 +147,11 @@ pub fn decrypt_many(
 // inner Err, matching one item of decrypt_many.
 fn decrypt_one(
     item: &rbw::protocol::DecryptItem,
+    environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<Result<String, rbw::protocol::DecryptError>> {
     let mut sock = connect()?;
     sock.send(&rbw::protocol::Request::new(
-        get_environment(),
+        environment.clone(),
         rbw::protocol::Action::Decrypt {
             cipherstring: item.cipherstring.clone(),
             entry_key: item.entry_key.clone(),

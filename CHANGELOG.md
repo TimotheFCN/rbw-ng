@@ -8,8 +8,9 @@
   accepts for an entry: the builtin fields for its type and its custom
   fields, without linked fields or names that collide with a builtin one.
   For an entry that asks for the master password again, custom field names
-  are left out because the agent protects them too; completion doesn't
-  prompt for the password.
+  are listed only when the entry has already been opened in this agent
+  session; otherwise they are left out and completion doesn't prompt for
+  the password.
 
 ## [1.19.0] - 2026-11-26
 
