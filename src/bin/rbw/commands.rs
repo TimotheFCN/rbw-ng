@@ -2015,18 +2015,25 @@ enum FieldTarget {
 }
 
 fn field_target(field: &str, data: &DecryptedData) -> FieldTarget {
-    match (field.parse::<Field>().ok(), data) {
-        (Some(f @ (Field::Name | Field::Notes)), _)
-        | (
-            Some(
-                f @ (Field::Username
-                | Field::Password
-                | Field::Totp
-                | Field::Uris),
-            ),
-            DecryptedData::Login { .. },
-        ) => FieldTarget::Builtin(f),
-        _ => FieldTarget::Custom,
+    builtin_field(field, matches!(data, DecryptedData::Login { .. }))
+        .map_or(FieldTarget::Custom, FieldTarget::Builtin)
+}
+
+// The built-in field that `edit --field` edits for this name, if any. A
+// custom field with such a name can't be reached. `rbw get
+// --list-editable-fields` uses the same rule to leave those names out.
+fn builtin_field(field: &str, is_login: bool) -> Option<Field> {
+    match field.parse::<Field>().ok()? {
+        f @ (Field::Name | Field::Notes) => Some(f),
+        f @ (Field::Username
+        | Field::Password
+        | Field::Totp
+        | Field::Uris)
+            if is_login =>
+        {
+            Some(f)
+        }
+        _ => None,
     }
 }
 
@@ -2773,8 +2780,6 @@ fn is_editable_custom_field(field: &rbw::db::Field) -> bool {
     field.ty != Some(rbw::api::FieldType::Linked) && field.name.is_some()
 }
 
-// Whether `edit --field` would treat this name as a built-in field of the
-// entry, which makes a custom field with the same name unreachable.
 // A name that parses as a built-in field is unreachable as a custom field,
 // and two custom fields with the same name are ambiguous, so neither is a
 // usable completion candidate.
@@ -2795,16 +2800,11 @@ fn unique_editable_custom_names(
         .collect()
 }
 
+// Whether `edit --field` would treat this name as a built-in field of the
+// entry, which makes a custom field with the same name unreachable.
 fn is_builtin_field_name(name: &str, data: &rbw::db::EntryData) -> bool {
-    let Ok(field) = name.parse::<Field>() else {
-        return false;
-    };
-    matches!(field, Field::Name | Field::Notes)
-        || (matches!(data, rbw::db::EntryData::Login { .. })
-            && matches!(
-                field,
-                Field::Username | Field::Password | Field::Totp | Field::Uris
-            ))
+    builtin_field(name, matches!(data, rbw::db::EntryData::Login { .. }))
+        .is_some()
 }
 
 // Finds an entry without decrypting its values. Used where only the
@@ -2838,27 +2838,12 @@ fn find_db_entry(
 
 fn find_entry(
     db: &rbw::db::Db,
-    mut needle: Needle,
+    needle: Needle,
     username: Option<&str>,
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<(rbw::db::Entry, DecryptedCipher)> {
-    if let Needle::Uuid(uuid, s) = needle {
-        for cipher in &db.entries {
-            if uuid::Uuid::parse_str(&cipher.id) == Ok(uuid) {
-                return Ok((cipher.clone(), decrypt_cipher_batched(cipher)?));
-            }
-        }
-        needle = Needle::Name(s);
-    }
-
-    let decrypted = batch_decrypt(&db.entries, |entry, decryptor| {
-        decrypt_search_cipher(entry, decryptor)
-    })?;
-    let ciphers: Vec<(rbw::db::Entry, DecryptedSearchCipher)> =
-        db.entries.iter().cloned().zip(decrypted).collect();
-    let (entry, _) =
-        find_entry_raw(&ciphers, &needle, username, folder, ignore_case)?;
+    let entry = find_db_entry(db, needle, username, folder, ignore_case)?;
     let decrypted_entry = decrypt_cipher_batched(&entry)?;
     Ok((entry, decrypted_entry))
 }
@@ -5717,7 +5702,7 @@ mod test_editable_fields {
             public_key: None,
             fingerprint: None,
         };
-        assert!(editable_builtin_field_names(&ssh).is_empty());
+        assert_eq!(editable_builtin_field_names(&ssh), [""; 0]);
     }
 
     #[test]
