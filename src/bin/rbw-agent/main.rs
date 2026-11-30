@@ -58,6 +58,7 @@ async fn tokio_main(
             notifications_handler,
             master_password_reprompt: None,
             unlocked_entries: std::collections::HashMap::new(),
+            ssh_approvals: crate::state::SshApprovals::default(),
             unlock_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             sync_flight: std::sync::Arc::default(),
             #[cfg(target_os = "macos")]

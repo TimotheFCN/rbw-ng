@@ -707,6 +707,11 @@ pub async fn reload_config(
     } else {
         state.sync_timeout.clear();
     }
+    if state.ssh_confirm && !config.confirms_ssh_signatures() {
+        // asking again from now on says nothing about the approvals given
+        // while the prompt was on
+        state.ssh_approvals.clear();
+    }
     state.ssh_confirm = config.confirms_ssh_signatures();
     #[cfg(target_os = "macos")]
     {

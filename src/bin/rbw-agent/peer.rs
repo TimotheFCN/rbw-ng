@@ -1,5 +1,6 @@
 // Names the program on the other end of an ssh agent connection, for the
-// prompt that approves a signature.
+// prompt that approves a signature, and identifies the programs behind it
+// for keeping an approval.
 //
 // A program can give itself any name, so the description is a hint for the
 // person approving, not proof of who is asking. It is cleaned up before it
@@ -10,32 +11,94 @@
 // longer did not come from the kernel.
 const MAX_NAME_CHARS: usize = 64;
 
+// The most steps back from the asking program that an approval covers.
+const MAX_CHAIN_LEN: usize = 16;
+
 // For example "ssh (pid 4242), started by git".
 pub fn describe(socket: &tokio::net::UnixStream) -> String {
-    let Some(pid) = socket.peer_cred().ok().and_then(|cred| cred.pid())
-    else {
+    let Some(pid) = peer_pid(socket) else {
         return "an unknown program".to_string();
     };
     describe_pid(pid)
 }
 
+fn peer_pid(socket: &tokio::net::UnixStream) -> Option<libc::pid_t> {
+    socket.peer_cred().ok().and_then(|cred| cred.pid())
+}
+
 fn describe_pid(pid: libc::pid_t) -> String {
-    let Some((name, parent)) = process_info(pid) else {
+    let Some(info) = process_info(pid) else {
         return format!("process {pid}");
     };
-    let name = printable(&name, MAX_NAME_CHARS);
-    parent.and_then(process_info).map_or_else(
+    let name = printable(&info.name, MAX_NAME_CHARS);
+    info.parent.and_then(process_info).map_or_else(
         || format!("{name} (pid {pid})"),
-        |(parent_name, _)| {
-            let parent_name = printable(&parent_name, MAX_NAME_CHARS);
+        |parent| {
+            let parent_name = printable(&parent.name, MAX_NAME_CHARS);
             format!("{name} (pid {pid}), started by {parent_name}")
         },
     )
 }
 
+// Identifies a running process beyond the kernel reusing its pid, by the
+// pid together with when the process started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Id {
+    pid: libc::pid_t,
+    started: u64,
+}
+
+#[cfg(test)]
+impl Id {
+    pub fn new(pid: libc::pid_t, started: u64) -> Self {
+        Self { pid, started }
+    }
+}
+
+// The programs that asked for a signature: the one that connected, then its
+// parent, grandparent and so on back to the program that started the line.
+//
+// An approval covers the whole chain, because the program that makes the
+// request is an `ssh` that runs once per connection: approving it alone
+// would leave a program that runs one ssh after another, such as git inside
+// an agent, asking every time.
+pub fn chain(socket: &tokio::net::UnixStream) -> Vec<Id> {
+    peer_pid(socket).map_or_else(Vec::new, chain_from)
+}
+
+// Walks up while it can still read each parent. It stops at a process of
+// another user, which the kernel doesn't report to a process without an
+// entitlement -- the root-owned /usr/bin/login that a terminal keeps
+// between itself and the shell is one, so a chain from a terminal session
+// stays with that session rather than reaching the terminal -- and at one
+// that has exited. So an approval covers the programs that asked and not
+// the programs that started them.
+fn chain_from(pid: libc::pid_t) -> Vec<Id> {
+    let mut chain = Vec::new();
+    let mut next = Some(pid);
+    while let Some(pid) = next {
+        // a line of parents this long did not come from one person's session
+        if chain.len() == MAX_CHAIN_LEN {
+            break;
+        }
+        let Some(info) = process_info(pid) else {
+            break;
+        };
+        next = info.parent;
+        chain.push(info.id);
+    }
+    chain
+}
+
 // The name of a running process, as the kernel has it.
 pub fn process_name(pid: libc::pid_t) -> Option<String> {
-    process_info(pid).map(|(name, _)| name)
+    process_info(pid).map(|info| info.name)
+}
+
+struct Info {
+    id: Id,
+    name: String,
+    parent: Option<libc::pid_t>,
 }
 
 // Text from outside rbw (a process or entry name) made safe to show in a
@@ -72,9 +135,9 @@ fn is_invisible(c: char) -> bool {
     )
 }
 
-// Returns the process name and its parent pid.
+// Returns the process's identity and name, and its parent pid.
 #[cfg(target_os = "macos")]
-fn process_info(pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
+fn process_info(pid: libc::pid_t) -> Option<Info> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size =
         libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
@@ -101,7 +164,14 @@ fn process_info(pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
     let parent = libc::pid_t::try_from(info.pbi_ppid)
         .ok()
         .filter(|&ppid| ppid > 1);
-    Some((name, parent))
+    let id = Id {
+        pid,
+        started: info
+            .pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+    };
+    Some(Info { id, name, parent })
 }
 
 #[cfg(target_os = "macos")]
@@ -114,19 +184,26 @@ fn c_chars_to_string(chars: &[libc::c_char]) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-// Returns the process name and its parent pid.
+// Returns the process's identity and name, and its parent pid.
 #[cfg(target_os = "linux")]
-fn process_info(pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
-    // the name and the parent come from one read of one file, so they
-    // describe the same process even if the pid is reused meanwhile
+fn process_info(pid: libc::pid_t) -> Option<Info> {
+    // everything comes from one read of one file, so it describes the same
+    // process even if the pid is reused meanwhile
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_proc_stat(&String::from_utf8_lossy(&stat))
+    let (name, parent, started) =
+        parse_proc_stat(&String::from_utf8_lossy(&stat))?;
+    Some(Info {
+        id: Id { pid, started },
+        name,
+        parent,
+    })
 }
 
-// Parses /proc/<pid>/stat: "<pid> (<comm>) <state> <ppid> ...". The name
-// can itself hold spaces and parentheses, so it ends at the last ')'.
+// Parses /proc/<pid>/stat: "<pid> (<comm>) <state> <ppid> ... <starttime>
+// ...", the last two being the fields this wants. The name can itself hold
+// spaces and parentheses, so it ends at the last ')'.
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat(stat: &str) -> Option<(String, Option<libc::pid_t>)> {
+fn parse_proc_stat(stat: &str) -> Option<(String, Option<libc::pid_t>, u64)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let name = stat.get(open + 1..close)?.to_string();
@@ -139,11 +216,13 @@ fn parse_proc_stat(stat: &str) -> Option<(String, Option<libc::pid_t>)> {
         .parse::<libc::pid_t>()
         .ok()
         .filter(|&ppid| ppid > 1);
-    Some((name, parent))
+    // starttime is the 20th field after the name, counting from 0
+    let started = fields.nth(17)?.parse().ok()?;
+    Some((name, parent, started))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn process_info(_pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
+fn process_info(_pid: libc::pid_t) -> Option<Info> {
     None
 }
 
@@ -165,16 +244,50 @@ mod tests {
         let pid = libc::pid_t::try_from(std::process::id()).unwrap();
         // the parent isn't checked: it is left out for pid 1, which the
         // tests can be in a container
-        let (name, _) = super::process_info(pid).unwrap();
-        assert_ne!(name, "");
+        let info = super::process_info(pid).unwrap();
+        assert_ne!(info.name, "");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_chain_of_a_process_starts_with_it_and_walks_up() {
+        // a child of this test, so that there is a parent to walk to
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = libc::pid_t::try_from(child.id()).unwrap();
+        let own_pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        let chain = super::chain_from(child_pid);
+        let child_id = super::process_info(child_pid).map(|info| info.id);
+        let own_id = super::process_info(own_pid).map(|info| info.id);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(chain.first().copied(), child_id);
+        assert!(chain.contains(&own_id.unwrap()), "{chain:?}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_socket_knows_the_programs_that_asked() {
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        let own_id = super::process_info(pid).unwrap().id;
+        assert_eq!(super::chain(&a).first().copied(), Some(own_id));
+    }
+
+    #[test]
+    fn a_process_that_is_not_running_has_no_chain() {
+        assert!(super::chain_from(libc::pid_t::MAX).is_empty());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn own_process_description_names_the_parent() {
         let pid = libc::pid_t::try_from(std::process::id()).unwrap();
-        let (name, parent) = super::process_info(pid).unwrap();
-        if parent.is_none() {
+        let info = super::process_info(pid).unwrap();
+        if info.parent.is_none() {
             // run directly under pid 1, so there is no parent to name
             return;
         }
@@ -182,7 +295,7 @@ mod tests {
         assert!(
             description.starts_with(&format!(
                 "{} (pid {pid}), started by ",
-                super::printable(&name, super::MAX_NAME_CHARS)
+                super::printable(&info.name, super::MAX_NAME_CHARS)
             )),
             "{description}"
         );
@@ -196,44 +309,50 @@ mod tests {
         assert!(super::describe(&a).contains(&format!("(pid {pid})")));
     }
 
+    // A /proc/<pid>/stat line from the fields this reads, with filler for
+    // the ones it skips and a start time.
+    fn stat_line(fields: &str, started: u64) -> String {
+        let filler = ["0"; 17].join(" ");
+        format!("{fields} {filler} {started} 0")
+    }
+
     #[test]
     fn proc_stat_is_parsed() {
         assert_eq!(
-            super::parse_proc_stat("4242 (ssh) S 4200 4242 4200 0 -1 0"),
-            Some(("ssh".to_string(), Some(4200)))
+            super::parse_proc_stat(&stat_line("4242 (ssh) S 4200", 77)),
+            Some(("ssh".to_string(), Some(4200), 77))
         );
         // names with spaces and parentheses
         assert_eq!(
-            super::parse_proc_stat("7 (a) b (c) R 1234 7 7"),
-            Some(("a) b (c".to_string(), Some(1234)))
+            super::parse_proc_stat(&stat_line("7 (a) b (c) R 1234", 78)),
+            Some(("a) b (c".to_string(), Some(1234), 78))
         );
         assert_eq!(
-            super::parse_proc_stat("7 () R 1234 7 7"),
-            Some((String::new(), Some(1234)))
+            super::parse_proc_stat(&stat_line("7 () R 1234", 79)),
+            Some((String::new(), Some(1234), 79))
         );
         // a name that looks like more fields
         assert_eq!(
-            super::parse_proc_stat("7 (x) S 1 ) Z 666) S 99 7 7"),
-            Some(("x) S 1 ) Z 666".to_string(), Some(99)))
+            super::parse_proc_stat(&stat_line("7 (x) S 1 ) Z 666) S 99", 80)),
+            Some(("x) S 1 ) Z 666".to_string(), Some(99), 80))
         );
         // started by init or the kernel: no parent worth naming
         assert_eq!(
-            super::parse_proc_stat("7 (sshd) S 1 7 7"),
-            Some(("sshd".to_string(), None))
+            super::parse_proc_stat(&stat_line("7 (sshd) S 1", 81)),
+            Some(("sshd".to_string(), None, 81))
         );
         assert_eq!(
-            super::parse_proc_stat("2 (kthreadd) S 0 0 0"),
-            Some(("kthreadd".to_string(), None))
+            super::parse_proc_stat(&stat_line("2 (kthreadd) S 0", 82)),
+            Some(("kthreadd".to_string(), None, 82))
         );
         // malformed
         assert_eq!(super::parse_proc_stat(""), None);
         assert_eq!(super::parse_proc_stat("7 (ssh"), None);
         assert_eq!(super::parse_proc_stat("7 ssh) S 3"), None);
         assert_eq!(super::parse_proc_stat("7 (ssh) S"), None);
-        assert_eq!(
-            super::parse_proc_stat("7 (ssh) S nope"),
-            Some(("ssh".to_string(), None))
-        );
+        // a parent that isn't a number, and no start time
+        assert_eq!(super::parse_proc_stat("7 (ssh) S nope"), None);
+        assert_eq!(super::parse_proc_stat("7 (ssh) S 3 0 0 0"), None);
     }
 
     #[test]

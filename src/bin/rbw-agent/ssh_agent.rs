@@ -57,6 +57,7 @@ impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
         SshSession {
             state: self.state.clone(),
             peer: crate::peer::describe(socket),
+            programs: crate::peer::chain(socket),
         }
     }
 }
@@ -74,12 +75,19 @@ pub struct SshSession {
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     // Who is asking, for the confirmation prompt.
     peer: String,
+    // The programs behind the request, for keeping an approval: this ssh
+    // and the ones that started it (see peer::chain).
+    programs: Vec<crate::peer::Id>,
 }
 
 impl SshSession {
     // With ssh_confirm on, asks the person to approve the signature: Touch
     // ID, an Apple Watch or the login password on macOS, a pinentry dialog
     // elsewhere. Anything but an approval refuses the signature.
+    //
+    // An approval holds for the programs that asked and that key for a
+    // while (see state::SshApprovals), so an agent that signs over and over
+    // doesn't keep the person at the prompt.
     async fn confirm_sign(
         &self,
         key_name: &str,
@@ -87,11 +95,30 @@ impl SshSession {
         if !self.state.lock().await.ssh_confirm {
             return Ok(());
         }
-        let key_name = crate::peer::printable(key_name, MAX_KEY_NAME_CHARS);
+        let description =
+            crate::peer::printable(key_name, MAX_KEY_NAME_CHARS);
+        if self.approved(key_name).await {
+            log::info!(
+                "signing with \"{description}\" for {} without asking: \
+                 approved earlier",
+                self.peer
+            );
+            return Ok(());
+        }
 
         let _guard = PROMPT_LOCK.lock().await;
-        self.ask(&key_name).await.map_err(|e| {
-            log::warn!("refused to sign with \"{key_name}\": {e:#}");
+        // a request from the same programs may have been approved while
+        // this one waited for the prompt
+        if self.approved(key_name).await {
+            log::info!(
+                "signing with \"{description}\" for {} without asking: \
+                 approved while it waited",
+                self.peer
+            );
+            return Ok(());
+        }
+        self.ask(&description).await.map_err(|e| {
+            log::warn!("refused to sign with \"{description}\": {e:#}");
             ssh_agent_lib::error::AgentError::Other(e.into())
         })?;
 
@@ -102,7 +129,7 @@ impl SshSession {
         state.lock_if_expired();
         if state.needs_unlock() {
             log::warn!(
-                "refused to sign with \"{key_name}\": the agent locked \
+                "refused to sign with \"{description}\": the agent locked \
                  while waiting for approval"
             );
             return Err(ssh_agent_lib::error::AgentError::Other(
@@ -112,7 +139,17 @@ impl SshSession {
                 .into(),
             ));
         }
+        state.ssh_approvals.add(key_name, &self.programs);
         Ok(())
+    }
+
+    // Whether the person already approved this key for these programs.
+    async fn approved(&self, key_name: &str) -> bool {
+        self.state
+            .lock()
+            .await
+            .ssh_approvals
+            .allows(key_name, &self.programs)
     }
 
     #[cfg(target_os = "macos")]
