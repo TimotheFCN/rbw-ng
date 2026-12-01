@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # The actions are pinned to commit hashes, with the version in a comment;
+  # this keeps both up to date. It covers the workflows and the local
+  # composite actions.
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]

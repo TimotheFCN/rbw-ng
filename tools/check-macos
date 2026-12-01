@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Lints the macOS build from Linux: everything behind cfg(target_os = "macos")
+# is type-checked against the real objc2 and security-framework bindings, but
+# nothing is linked or run. Warnings are errors.
+#
+#     tools/check-macos [TARGET] [-- MORE CLIPPY ARGS]
+#
+# TARGET defaults to aarch64-apple-darwin. ring compiles C with cc-rs, which
+# needs Apple's compiler and SDK; clippy never links, so a stand-in compiler
+# that only writes empty object files is enough. The build goes to
+# target/check-macos so that it doesn't mix with real builds.
+set -euo pipefail
+
+target=aarch64-apple-darwin
+if [[ $# -gt 0 && $1 != -- ]]; then
+	target=$1
+	shift
+fi
+[[ ${1:-} == -- ]] && shift
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+export PATH="$HOME/.cargo/bin:$PATH"
+rustup target list --installed | grep -qx "$target" || rustup target add "$target"
+
+stub=$(mktemp -d)
+trap 'rm -rf "$stub"' EXIT
+cat >"$stub/cc" <<'EOF'
+#!/bin/sh
+# Writes an empty file where cc-rs expects each object file. Its probe
+# output is empty, so cc-rs takes it for MSVC and names the output with -Fo.
+while [ $# -gt 0 ]; do
+	case $1 in
+	-o) : >"$2"; shift ;;
+	-Fo*) : >"${1#-Fo}" ;;
+	esac
+	shift
+done
+EOF
+chmod +x "$stub/cc"
+
+var=${target//-/_}
+export "CC_$var=$stub/cc" "AR_$var=ar"
+cargo clippy --manifest-path "$root/Cargo.toml" --target-dir "$root/target/check-macos" \
+	--target "$target" --all-targets --all-features --locked -- -D warnings "$@"

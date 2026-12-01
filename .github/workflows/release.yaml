@@ -1,165 +1,440 @@
 name: release
 
-# Pushing a version tag (such as 1.18.1) builds the release archives and .deb
-# packages, attaches them to the GitHub release, and publishes the version to
-# crates.io, the Homebrew tap and the AUR. Running the workflow by hand with an
-# existing tag does the same for that tag; steps that already happened (an
-# uploaded asset, a published crate) are replaced or skipped.
+# Pushing a version tag (such as 1.20.0; tools/release prepares one) tests
+# the tagged commit, builds the release archives and .deb packages, checks
+# them, and attaches them to a draft GitHub release. The publish job then
+# waits for approval in the `release` environment before it publishes the
+# release, the crate on crates.io, the Homebrew formula and the AUR package.
 #
-# Secrets, each optional: the step that needs a missing one is skipped.
-#   CARGO_REGISTRY_TOKEN  crates.io API token with the publish-update scope
-#   HOMEBREW_TAP_TOKEN    token that can push to TimotheFCN/homebrew-tap
-#   AUR_SSH_PRIVATE_KEY   SSH key of the AUR account that maintains rbw-ng-bin
+# To run it again for an existing tag: gh workflow run release.yaml --ref TAG
+# Steps that already happened are skipped: a published release keeps its
+# assets, and a version already on crates.io isn't sent again.
+#
+# Each channel is on unless its repository variable is "false":
+#   ENABLE_CRATES_IO  crates.io, by trusted publishing, or else with the
+#                     CARGO_REGISTRY_TOKEN secret (publish-update scope)
+#   ENABLE_HOMEBREW   the TimotheFCN/homebrew-tap formula; needs the
+#                     HOMEBREW_TAP_TOKEN secret, a token that can push there
+#   ENABLE_AUR        rbw-ng-bin; needs the AUR_SSH_PRIVATE_KEY secret, the
+#                     SSH key of the AUR account that maintains it
+# The publish job checks all of them before it publishes anything.
 
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing tag to release, such as 1.18.0
-        required: true
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  TAG: ${{ inputs.tag || github.ref_name }}
+  TAG: ${{ github.ref_name }}
+  CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-            deb: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-            deb: true
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-          - target: aarch64-apple-darwin
-            os: macos-15
-    runs-on: ${{ matrix.os }}
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
-      - name: Check that the tag matches the crate version
+      - name: The run is for a version tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          version="$(cargo pkgid | sed 's/.*[#@]//')"
+          if [ "$REF_TYPE" != tag ]; then
+            echo "::error::Run this workflow on a tag: gh workflow run release.yaml --ref X.Y.Z"
+            exit 1
+          fi
+          if ! printf '%s\n' "$TAG" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::$TAG isn't a version tag such as 1.20.0"
+            exit 1
+          fi
+      # The commit the run started for, not whatever the tag names now.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: The tag matches Cargo.toml and CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' Cargo.toml)
           if [ "$version" != "$TAG" ]; then
             echo "::error::Tag $TAG doesn't match version $version in Cargo.toml"
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@stable
+          if [ -z "$(packaging/release-notes.sh "$TAG")" ]; then
+            echo "::error::CHANGELOG.md has no section for $TAG"
+            exit 1
+          fi
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag $TAG now names $tagged, but this run is for $GITHUB_SHA"
+            exit 1
+          fi
+
+  # The whole test suite on the tagged commit, macOS included.
+  tests:
+    needs: preflight
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/tests.yaml
+
+  # Clean builds: release builds never use the CI cache.
+  build-linux:
+    needs: [preflight, tests]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            elf: x86-64
+            deb: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            elf: ARM aarch64
+            deb: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+      TARGET_CC: clang-18
+      TARGET_AR: llvm-ar-18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -y -q clang-18 llvm-18
+      - uses: ./.github/actions/rust
         with:
           targets: ${{ matrix.target }}
-      - if: runner.os == 'Linux'
-        run: sudo apt-get install -y clang-18 llvm-18
-      - name: Build
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            export TARGET_CC=clang-18 TARGET_AR=llvm-ar-18
-          fi
-          cargo build --release --locked --target ${{ matrix.target }}
-      - name: Archive
-        run: packaging/archive.sh ${{ matrix.target }}
+          cache: "false"
+      - run: cargo build --release --locked --target "$TARGET"
+      - run: packaging/archive.sh "$TARGET"
       - if: matrix.deb
-        uses: cargo-bins/cargo-binstall@v1.28.0
+        uses: cargo-bins/cargo-binstall@4b6fa09d0d1ef9740a0c332e31b9ae336f97efa0 # v1.28.0
+        with:
+          version: 1.28.0
       - name: Debian package
         if: matrix.deb
         run: |
-          cargo binstall -y cargo-deb
-          cargo deb --no-build --target ${{ matrix.target }} --output dist/
-          cd dist && for deb in *.deb; do shasum -a 256 "$deb" > "$deb.sha256"; done
-      - uses: actions/upload-artifact@v7
+          cargo binstall -y --locked cargo-deb@3.8.0
+          cargo deb --no-build --target "$TARGET" --output dist/
+          cd dist && for deb in *.deb; do sha256sum "$deb" >"$deb.sha256"; done
+      - name: Check the archive
+        env:
+          ELF: ${{ matrix.elf }}
+        run: |
+          (cd dist && sha256sum -c ./*.sha256)
+          dir=$(mktemp -d)
+          tar -xzf "dist/rbw-ng-$TAG-$TARGET.tar.gz" -C "$dir"
+          root=$dir/rbw-ng-$TAG-$TARGET
+          ls "$root/completion/bash" "$root/completion/zsh" "$root/completion/fish" "$root/LICENSE"
+          for bin in rbw rbw-agent; do
+            file -b "$root/$bin" | tee /dev/stderr | grep -F "$ELF" | grep -Eq 'static(ally|-pie) linked'
+          done
+          # rbw-agent has no --version: run without arguments, it starts an agent.
+          version=$("$root/rbw" --version)
+          if [ "$version" != "rbw-ng $TAG" ]; then
+            echo "::error::rbw --version printed '$version'"
+            exit 1
+          fi
+      - name: Install the .deb on Debian and Ubuntu
+        if: matrix.deb
+        run: |
+          for image in debian:13 ubuntu:24.04; do
+            echo "::group::$image"
+            docker run --rm -e TAG -v "$PWD/dist:/dist:ro" "$image" sh -euc '
+              apt-get update -q
+              apt-get install -y -q /dist/*.deb
+              test -x /usr/bin/rbw-agent
+              test -f /usr/share/bash-completion/completions/rbw
+              test "$(rbw --version)" = "rbw-ng $TAG"
+            '
+            echo "::endgroup::"
+          done
+      - id: vaultwarden
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        uses: ./.github/actions/vaultwarden
+      - name: Scripting check of the release build
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        env:
+          SERVER: ${{ steps.vaultwarden.outputs.url }}
+          PYTHONDONTWRITEBYTECODE: 1
+        run: tools/scripting-check --server "$SERVER" --bin "target/$TARGET/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
 
-  github-release:
-    needs: build
+  # Both Mac targets from one arm64 runner.
+  build-macos:
+    needs: [preflight, tests]
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          cache: "false"
+      - run: sw_vers && uname -m
+      - name: Build
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target"
+          done
+      - name: Check the binaries
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            case $target in aarch64-*) arch=arm64 ;; *) arch=x86_64 ;; esac
+            for bin in rbw rbw-agent; do
+              path=target/$target/release/$bin
+              archs=$(lipo -archs "$path")
+              minos=$(otool -l "$path" | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')
+              echo "$path: $archs, macOS $minos or later"
+              if [ "$archs" != "$arch" ] || [ "$minos" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+                echo "::error::$path should be $arch for macOS $MACOSX_DEPLOYMENT_TARGET"
+                exit 1
+              fi
+            done
+          done
+          # rbw-agent has no --version: run without arguments, it starts an agent.
+          check() {
+            version=$("$@" --version)
+            if [ "$version" != "rbw-ng $TAG" ]; then
+              echo "::error::$* --version printed '$version'"
+              exit 1
+            fi
+          }
+          check target/aarch64-apple-darwin/release/rbw
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            check arch -x86_64 target/x86_64-apple-darwin/release/rbw
+          else
+            echo "::warning::Rosetta isn't installed on this runner, so the x86_64 build was checked for its architecture and minimum macOS but not run"
+          fi
+      - name: Archive
+        run: |
+          packaging/archive.sh aarch64-apple-darwin
+          # The same completions, from the build that runs here.
+          COMPLETIONS_RBW=target/aarch64-apple-darwin/release/rbw packaging/archive.sh x86_64-apple-darwin
+          (cd dist && shasum -a 256 -c ./*.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-macos
+          path: dist/
+          if-no-files-found: error
+
+  # A draft release with every asset. A release that is already published
+  # keeps the assets it has.
+  draft-release:
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.TAG }}
-      - uses: actions/download-artifact@v8
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: Create the release or update its assets
+      - name: Every asset is there
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            test -f "dist/rbw-ng-$TAG-$target.tar.gz.sha256"
+          done
+          test "$(find dist -name '*.deb' | wc -l)" = 2
+          (cd dist && sha256sum -c ./*.sha256)
+      - name: Create the draft or update its assets
+        run: |
+          packaging/release-notes.sh "$TAG" >notes.md
+          if ! state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>err); then
+            if grep -q 'release not found' err; then
+              state=missing
+            else
+              cat err >&2
+              exit 1
+            fi
+          fi
+          case $state in
+          missing)
+            gh release create "$TAG" --draft --verify-tag --title "rbw-ng $TAG" --notes-file notes.md dist/*
+            ;;
+          true)
             gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "rbw-ng $TAG" --notes-file notes.md
+            ;;
+          false)
+            echo "::notice::rbw-ng $TAG is already published; its assets stay as they are"
+            ;;
+          esac
+
+  # One approval publishes everything. Each step can run again: what was
+  # already done is skipped.
+  publish:
+    needs: draft-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ENABLE_CRATES_IO: ${{ vars.ENABLE_CRATES_IO }}
+      ENABLE_HOMEBREW: ${{ vars.ENABLE_HOMEBREW }}
+      ENABLE_AUR: ${{ vars.ENABLE_AUR }}
+      TAP: TimotheFCN/homebrew-tap
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # Checks, before anything is published.
+      - name: Is the version on crates.io yet
+        id: crate
+        run: |
+          if [ "$ENABLE_CRATES_IO" = false ]; then
+            echo "publish=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          status=$(curl -s -o /dev/null -w '%{http_code}' -A 'rbw-ng release workflow' \
+            "https://crates.io/api/v1/crates/rbw-ng/$TAG")
+          case $status in
+          200) echo "::notice::rbw-ng $TAG is already on crates.io"; echo "publish=false" >>"$GITHUB_OUTPUT" ;;
+          404) echo "publish=true" >>"$GITHUB_OUTPUT" ;;
+          *) echo "::error::crates.io answered $status"; exit 1 ;;
+          esac
+      # Trusted publishing, when crates.io has it set up for this workflow;
+      # otherwise the CARGO_REGISTRY_TOKEN secret has to be there.
+      - name: crates.io trusted publishing
+        id: crates-io-auth
+        if: steps.crate.outputs.publish == 'true'
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Every enabled channel can publish
+        env:
+          PUBLISH_CRATE: ${{ steps.crate.outputs.publish }}
+          HAS_CRATES_IO_OIDC: ${{ steps.crates-io-auth.outputs.token != '' }}
+          HAS_CARGO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HAS_AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
+        run: |
+          failed=0
+          fail() {
+            echo "::error::$*"
+            failed=1
+          }
+
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          [ "$tagged" = "$GITHUB_SHA" ] || fail "Tag $TAG now names $tagged, but this run is for $GITHUB_SHA"
+          gh release view "$TAG" --json isDraft >/dev/null || fail "No release for $TAG"
+
+          if [ "$PUBLISH_CRATE" = true ]; then
+            if [ "$HAS_CRATES_IO_OIDC" = true ]; then
+              echo "crates.io: trusted publishing"
+            elif [ "$HAS_CARGO_TOKEN" = true ]; then
+              echo "crates.io: CARGO_REGISTRY_TOKEN (trusted publishing isn't set up)"
+            else
+              fail "crates.io: trusted publishing isn't set up and CARGO_REGISTRY_TOKEN is empty (or set ENABLE_CRATES_IO to false)"
+            fi
+          fi
+
+          if [ "$ENABLE_HOMEBREW" != false ]; then
+            if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+              fail "Homebrew: HOMEBREW_TAP_TOKEN is empty (or set ENABLE_HOMEBREW to false)"
+            else
+              auth=$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 -w0)
+              echo "::add-mask::$auth"
+              tap() { git -c "http.https://github.com/.extraHeader=Authorization: Basic $auth" "$@"; }
+              if ! tap ls-remote "https://github.com/$TAP.git" HEAD >/dev/null; then
+                fail "Homebrew: HOMEBREW_TAP_TOKEN can't read $TAP"
+              else
+                # The push side asks for write access before it compares
+                # anything, so a dry run tells whether the push would be let in.
+                tap clone -q --depth 1 "https://github.com/$TAP.git" "$RUNNER_TEMP/tap-check"
+                tap -C "$RUNNER_TEMP/tap-check" push -q --dry-run origin HEAD ||
+                  fail "Homebrew: HOMEBREW_TAP_TOKEN can't push to $TAP"
+                rm -rf "$RUNNER_TEMP/tap-check"
+              fi
+            fi
+          fi
+
+          if [ "$ENABLE_AUR" != false ] && [ "$HAS_AUR_KEY" != true ]; then
+            fail "AUR: AUR_SSH_PRIVATE_KEY is empty (or set ENABLE_AUR to false)"
+          fi
+          exit "$failed"
+      # The formula and PKGBUILD use the checksums of the assets on the
+      # release, which a published release keeps from its first run.
+      - name: Homebrew formula and PKGBUILD
+        run: |
+          gh release download "$TAG" --pattern '*.tar.gz.sha256' --dir sums
+          packaging/homebrew/formula.sh "$TAG" sums >rbw-ng.rb
+          packaging/aur/pkgbuild.sh "$TAG" sums >PKGBUILD
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-manager-files
+          path: |
+            rbw-ng.rb
+            PKGBUILD
+          if-no-files-found: error
+
+      # 1. The GitHub release.
+      - name: Publish the GitHub release
+        run: |
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+            gh release edit "$TAG" --draft=false
           else
-            packaging/release-notes.sh "$TAG" > notes.md
-            gh release create "$TAG" --verify-tag --title "rbw-ng $TAG" --notes-file notes.md dist/*
+            echo "::notice::rbw-ng $TAG was already published on GitHub"
           fi
 
-  crates-io:
-    needs: build
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    steps:
-      - uses: actions/checkout@v7
+      # 2. crates.io.
+      - if: steps.crate.outputs.publish == 'true'
+        uses: ./.github/actions/rust
         with:
-          ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Publish
-        run: |
-          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "::notice::CARGO_REGISTRY_TOKEN isn't set, skipping crates.io"
-            exit 0
-          fi
-          status="$(curl -s -o /dev/null -w '%{http_code}' -A 'rbw-ng release workflow' \
-            "https://crates.io/api/v1/crates/rbw-ng/$TAG")"
-          if [ "$status" = 200 ]; then
-            echo "::notice::rbw-ng $TAG is already on crates.io"
-            exit 0
-          fi
-          cargo publish --locked
+          cache: "false"
+      - name: Publish to crates.io
+        if: steps.crate.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked
 
-  homebrew:
-    needs: github-release
-    runs-on: ubuntu-24.04
-    env:
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: dist-*
-          path: dist
-          merge-multiple: true
-      - run: packaging/homebrew/formula.sh "$TAG" dist > rbw-ng.rb
-      - uses: actions/upload-artifact@v7
-        with:
-          name: homebrew-formula
-          path: rbw-ng.rb
-      - name: Push to the tap
+      # 3. Homebrew.
+      - name: Push the formula to the tap
+        if: env.ENABLE_HOMEBREW != 'false'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN isn't set, skipping the Homebrew tap"
-            exit 0
-          fi
-          git clone "https://x-access-token:$HOMEBREW_TAP_TOKEN@github.com/TimotheFCN/homebrew-tap.git" tap
-          mkdir -p tap/Formula
-          cp rbw-ng.rb tap/Formula/rbw-ng.rb
-          cd tap
+          auth=$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          tap() { git -c "http.https://github.com/.extraHeader=Authorization: Basic $auth" "$@"; }
+          tap clone -q "https://github.com/$TAP.git" "$RUNNER_TEMP/tap"
+          cd "$RUNNER_TEMP/tap"
+          mkdir -p Formula
+          cp "$GITHUB_WORKSPACE/rbw-ng.rb" Formula/rbw-ng.rb
           git add Formula/rbw-ng.rb
           if git diff --cached --quiet; then
             echo "::notice::The tap already has rbw-ng $TAG"
@@ -167,32 +442,13 @@ jobs:
           fi
           git -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -m "rbw-ng $TAG"
-          git push
+            commit -q -m "rbw-ng $TAG"
+          tap push -q origin HEAD
 
-  aur:
-    needs: github-release
-    runs-on: ubuntu-24.04
-    env:
-      HAS_AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: dist-*
-          path: dist
-          merge-multiple: true
-      - run: packaging/aur/pkgbuild.sh "$TAG" dist > PKGBUILD
-      - uses: actions/upload-artifact@v7
-        with:
-          name: aur-pkgbuild
-          path: PKGBUILD
-      - if: env.HAS_AUR_KEY != 'true'
-        run: echo "::notice::AUR_SSH_PRIVATE_KEY isn't set, skipping the AUR"
-      - if: env.HAS_AUR_KEY == 'true'
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+      # 4. AUR (the action commits only when the PKGBUILD changed).
+      - name: Push rbw-ng-bin to the AUR
+        if: env.ENABLE_AUR != 'false'
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: rbw-ng-bin
           pkgbuild: PKGBUILD

@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Prepares a release: sets the version in Cargo.toml and Cargo.lock, and moves
+# the [Unreleased] part of CHANGELOG.md under a heading for the version and
+# today's date. It changes files only; it prints the commands that commit,
+# tag and push, for you to run after reading the diff.
+#
+#     tools/release X.Y.Z
+#
+# Pushing the tag starts .github/workflows/release.yaml.
+set -euo pipefail
+
+usage() {
+	if [[ ${1:-2} == 0 ]]; then
+		echo "usage: tools/release X.Y.Z"
+	else
+		echo "usage: tools/release X.Y.Z" >&2
+	fi
+	exit "${1:-2}"
+}
+die() {
+	echo "tools/release: $*" >&2
+	exit 1
+}
+
+case ${1:-} in
+-h | --help) usage 0 ;;
+'') usage ;;
+esac
+[[ $# -eq 1 ]] || usage
+version=$1
+[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+	die "$version isn't a version such as 1.20.0"
+
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.cargo/bin:$PATH"
+
+[[ -z $(git status --porcelain) ]] || die "the working tree has changes; commit or stash them first"
+if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
+	die "tag $version already exists"
+fi
+
+current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+[[ -n $current ]] || die "no version in Cargo.toml"
+[[ $version != "$current" ]] || die "Cargo.toml already has $version"
+[[ $(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1) == "$version" ]] ||
+	die "$version comes before the current version, $current"
+
+grep -qx '## \[Unreleased\]' CHANGELOG.md || die "CHANGELOG.md has no '## [Unreleased]' heading"
+unreleased=$(awk '
+	$0 == "## [Unreleased]" { found = 1; next }
+	found && /^## \[/ { exit }
+	found && NF { print }
+' CHANGELOG.md)
+[[ -n $unreleased ]] || die "the [Unreleased] part of CHANGELOG.md is empty"
+if grep -q "^## \[$version\]" CHANGELOG.md; then
+	die "CHANGELOG.md already has a section for $version"
+fi
+
+# The first version line is the [package] one.
+awk -v version="$version" '
+	!done && /^version = "/ { print "version = \"" version "\""; done = 1; next }
+	{ print }
+' Cargo.toml >Cargo.toml.new
+mv Cargo.toml.new Cargo.toml
+cargo update --workspace --quiet
+
+date=$(date -u +%Y-%m-%d)
+awk -v heading="## [$version] - $date" '
+	$0 == "## [Unreleased]" { print; print ""; print heading; next }
+	{ print }
+' CHANGELOG.md >CHANGELOG.md.new
+mv CHANGELOG.md.new CHANGELOG.md
+
+[[ -n $(packaging/release-notes.sh "$version") ]] ||
+	die "CHANGELOG.md didn't come out as expected; check git diff"
+
+repo=$(sed -n 's|^repository = "https://github.com/\(.*\)"$|\1|p' Cargo.toml)
+cat <<EOF
+Cargo.toml, Cargo.lock and CHANGELOG.md now say $version ($date).
+main takes changes only through pull requests, so:
+
+  git diff
+  git switch -c release-$version
+  git commit -am "Release $version"
+  git push -u origin release-$version
+  gh pr create --repo $repo --title "Release $version" --body "Release $version."
+
+Once the pull request is merged:
+
+  git switch main && git pull --ff-only
+  git tag $version
+  git push origin $version
+
+The tag starts the release workflow, which waits for approval in the
+release environment before it publishes anything.
+EOF

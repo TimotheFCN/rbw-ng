@@ -147,16 +147,22 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -Dwarnings
 cargo test --all-features
 cargo deny check   # needs cargo-deny
+tools/check-macos  # the macOS code, linted from Linux
 ```
+
+[AGENTS.md](AGENTS.md) lists the other checks, among them
+`tools/scripting-check` against a real server, and what rbw-desktop relies
+on.
 
 Add a line under the next version in [CHANGELOG.md](CHANGELOG.md) for
 anything a user would notice. Pull requests first opened against `rbw` are
 welcome too, and keep their author.
 
-Releases are built and published by
-[.github/workflows/release.yaml](.github/workflows/release.yaml) when a version
-tag is pushed. The [Releasing](https://github.com/TimotheFCN/rbw-ng/wiki/Releasing)
-page lists the steps.
+`tools/release X.Y.Z` prepares a release. Pushing its tag runs
+[.github/workflows/release.yaml](.github/workflows/release.yaml), which tests,
+builds and drafts the release, then publishes it once approved. The
+[Releasing](https://github.com/TimotheFCN/rbw-ng/wiki/Releasing) page lists the
+steps.
 
 ## License
 

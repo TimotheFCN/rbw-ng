@@ -1,92 +1,184 @@
 name: tests
+
+# Every pull request and push to main, and every release before it builds
+# anything (release.yaml calls this workflow). The ci-ok job sums the others
+# up and is the one check the main ruleset requires.
+
 on:
   push:
     branches: [main]
   pull_request: {}
+  workflow_dispatch: {}
+  workflow_call: {}
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces. Pushes to main
+# and release runs each get a group of their own, so that none of them is
+# cancelled or left pending behind another.
+concurrency:
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
+  CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  # Formatting, lints (the macOS code too, checked from Linux), dependency
+  # policy, build, tests, docs, the crate package and the scripts.
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --all-targets --all-features
-  build-musl:
-    runs-on: ubuntu-latest
-    steps:
-      - run: sudo apt-get install clang-18
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          targets: x86_64-unknown-linux-musl
-      - run: TARGET_CC=clang-18 TARGET_AR=llvm-ar-18 cargo build --all-targets --all-features --target x86_64-unknown-linux-musl
-  build-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --all-targets --all-features
-  build-android:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: cargo-bins/cargo-binstall@main
-      - run: cargo binstall cross
-      - run: cross check --all-targets --target aarch64-linux-android --no-default-features
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all-features
-  test-musl:
-    runs-on: ubuntu-latest
-    steps:
-      - run: sudo apt-get install clang-18
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: ./.github/actions/rust
         with:
-          targets: x86_64-unknown-linux-musl
-      - run: TARGET_CC=clang-18 TARGET_AR=llvm-ar-18 cargo test --all-features --target x86_64-unknown-linux-musl
-  test-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all-features
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+          components: clippy,rustfmt
+          targets: aarch64-apple-darwin
+      - uses: cargo-bins/cargo-binstall@4b6fa09d0d1ef9740a0c332e31b9ae336f97efa0 # v1.28.0
         with:
-          components: clippy, rustfmt
-      - uses: cargo-bins/cargo-binstall@main
-      - run: cargo binstall cargo-deny
-      - run: cargo clippy --all-targets --all-features -- -Dwarnings
+          version: 1.28.0
+      - run: cargo binstall -y --locked cargo-deny@0.22.0
       - run: cargo fmt --check
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: The macOS code, checked from Linux
+        run: tools/check-macos aarch64-apple-darwin
       - run: cargo deny check
-  lint-macos:
-    runs-on: macos-latest
+      - run: cargo build --all-targets --all-features --locked
+      # also runs the doc tests
+      - run: cargo test --all-features --locked
+      - run: cargo doc --no-deps --all-features --locked
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+      - run: cargo publish --dry-run --locked
+      - name: Scripts
+        run: |
+          shellcheck packaging/*.sh packaging/*/*.sh \
+            tools/check-macos tools/generate_wordlist tools/release
+          python3 -I -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' \
+            tools/scripting-check
+
+  # rbw driven the way a program drives it, against a real Vaultwarden.
+  scripting-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - run: cargo build --bins --locked
+      - id: vaultwarden
+        uses: ./.github/actions/vaultwarden
+      - run: tools/scripting-check --server "$SERVER"
+        env:
+          SERVER: ${{ steps.vaultwarden.outputs.url }}
+          PYTHONDONTWRITEBYTECODE: 1
+      - if: failure()
+        run: docker logs vaultwarden 2>&1 | tail -100
+
+  linux-musl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TARGET_CC: clang-18
+      TARGET_AR: llvm-ar-18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -y -q clang-18 llvm-18
+      - uses: ./.github/actions/rust
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: cargo build --all-targets --all-features --locked --target x86_64-unknown-linux-musl
+      - run: cargo test --all-features --locked --target x86_64-unknown-linux-musl
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - uses: cargo-bins/cargo-binstall@4b6fa09d0d1ef9740a0c332e31b9ae336f97efa0 # v1.28.0
+        with:
+          version: 1.28.0
+      - run: cargo binstall -y --locked cross@0.2.5
+      - run: cross check --all-targets --target aarch64-linux-android --no-default-features --locked
+
+  # The only place the macOS code links and runs before a release.
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
         with:
           components: clippy
-      - run: cargo clippy --all-targets --all-features -- -Dwarnings
-  doc:
-    runs-on: ubuntu-latest
+      - run: sw_vers
+      - run: cargo build --all-targets --all-features --locked
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --all-features --locked
+
+  # The required check. Every Linux job must pass. macOS must pass too,
+  # except on a pull request whose macOS job was cancelled before any runner
+  # took it (no runner, no steps): macOS runners are scarce, and that says
+  # nothing about the code. Pushes to main and releases always need macOS.
+  ci-ok:
+    if: always()
+    needs: [linux, scripting-check, linux-musl, android, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: RUSTDOCFLAGS="-Dwarnings" cargo doc --all-features
-      - run: cargo test --doc --all-features
-  package:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo publish --dry-run --locked
-      - run: for f in packaging/*.sh packaging/*/*.sh; do sh -n "$f"; done
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          failed=0
+          for job in linux scripting-check linux-musl android; do
+            result=$(jq -r --arg job "$job" '.[$job].result' <<<"$NEEDS")
+            echo "$job: $result"
+            if [ "$result" != success ]; then
+              echo "::error::$job: $result"
+              failed=1
+            fi
+          done
+
+          macos=$(jq -r '.macos.result' <<<"$NEEDS")
+          echo "macos: $macos"
+          # An unacquired job reports "abandoned" in needs.<job>.result
+          # (and "cancelled" in the Jobs API), with no runner and zero steps.
+          if { [ "$macos" = cancelled ] || [ "$macos" = abandoned ]; } && [ "$EVENT" = pull_request ]; then
+            # The job of this run's latest attempt; called from another
+            # workflow, its name has a "caller / " prefix.
+            job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
+              --jq '[.jobs[] | select(.name == "macos" or (.name | endswith(" / macos")))] | last')
+            runner=$(jq -r '.runner_name // ""' <<<"$job")
+            steps=$(jq '.steps // [] | length' <<<"$job")
+            echo "macos job: runner '${runner}', $steps steps"
+            if [ -n "$job" ] && [ "$job" != null ] && [ -z "$runner" ] && [ "$steps" -eq 0 ]; then
+              message="No macOS runner took the macos job before it was cancelled, so macOS was not tested. Re-run the workflow once to test it."
+              echo "::warning::$message"
+              printf '## macOS was not tested\n\n%s\n' "$message" >>"$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::macos was cancelled after a runner took it, or its job wasn't found"
+              failed=1
+            fi
+          elif [ "$macos" != success ]; then
+            echo "::error::macos: $macos"
+            failed=1
+          fi
+          exit "$failed"

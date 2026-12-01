@@ -1,0 +1,38 @@
+name: vaultwarden
+description: >
+  A throwaway Vaultwarden in Docker on 127.0.0.1 that allows sign-ups, for
+  tools/scripting-check, and the Python package the check needs.
+
+outputs:
+  url:
+    description: The server's URL
+    value: ${{ steps.start.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - id: start
+      shell: bash
+      env:
+        IMAGE: vaultwarden/server:1.37.5@sha256:4fe17f415f90087377d37c755e0ea3cf189dcc6794e49cdd2a9adbb4937d9e1f
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends python3-cryptography
+        # Volatile storage: the container keeps nothing. The check logs in
+        # many times, so the rate limits are lifted.
+        docker run -d --name vaultwarden -p 127.0.0.1:8080:80 \
+          -e SIGNUPS_ALLOWED=true -e I_REALLY_WANT_VOLATILE_STORAGE=true \
+          -e LOGIN_RATELIMIT_MAX_BURST=1000 -e LOGIN_RATELIMIT_SECONDS=1 \
+          -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+          "$IMAGE" >/dev/null
+        url=http://127.0.0.1:8080
+        for try in $(seq 60); do
+          if curl -sf "$url/alive" >/dev/null; then break; fi
+          if [ "$try" = 60 ]; then
+            docker logs vaultwarden
+            echo "::error::Vaultwarden didn't start"
+            exit 1
+          fi
+          sleep 1
+        done
+        echo "url=$url" >>"$GITHUB_OUTPUT"
