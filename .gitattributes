@@ -1,0 +1,2 @@
+# Pull requests each add lines under [Unreleased]; keep both sides.
+CHANGELOG.md merge=union

@@ -9,6 +9,9 @@ and editing entries, and refusing to prompt. Each step is checked.
 
     tools/scripting-check --server http://localhost:8080
 
+It runs the debug build in target/debug; `--bin DIR` runs the `rbw` and
+`rbw-agent` in DIR instead, such as a release build.
+
 The server must allow sign-ups (Vaultwarden with SIGNUPS_ALLOWED=true): the
 check creates throwaway accounts. Needs Python 3.10+ and the `cryptography`
 package.
@@ -974,10 +977,18 @@ def wrong_server(server, password):
 
 
 def main():
+    global BIN
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--server", required=True)
     parser.add_argument("--password", default="correct horse battery staple")
+    parser.add_argument("--bin", default=BIN,
+                        help="directory of the rbw and rbw-agent to run "
+                             "(default: target/debug)")
     args = parser.parse_args()
+    BIN = os.path.abspath(args.bin)
+    for name in ("rbw", "rbw-agent"):
+        if not os.access(os.path.join(BIN, name), os.X_OK):
+            parser.error(f"no {name} in {BIN}")
     try:
         scenario(args.server, args.password)
         two_step(args.server, args.password)

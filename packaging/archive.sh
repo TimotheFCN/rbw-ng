@@ -4,17 +4,21 @@
 #
 # usage: packaging/archive.sh TARGET
 # Run from the repository root after `cargo build --release --target TARGET`.
+# The packed rbw prints the completions, so it has to run on this machine;
+# when it can't (an x86_64 Mac build on an arm64 Mac without Rosetta), set
+# COMPLETIONS_RBW to another build of the same version that can.
 set -eu
 
 target="$1"
 version="$(cargo pkgid | sed 's/.*[#@]//')"
 name="rbw-ng-$version-$target"
 release="target/$target/release"
+completions_rbw="${COMPLETIONS_RBW:-$release/rbw}"
 
 # The completion files also go where the cargo-deb assets expect them.
 mkdir -p "$release/completion"
 for shell in bash zsh fish; do
-    "$release/rbw" gen-completions "$shell" > "$release/completion/$shell"
+    "$completions_rbw" gen-completions "$shell" > "$release/completion/$shell"
 done
 
 stage="$(mktemp -d)"

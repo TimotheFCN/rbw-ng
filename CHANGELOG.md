@@ -25,6 +25,12 @@
   session; otherwise they are left out and completion doesn't prompt for
   the password.
 
+### Changed
+
+* The macOS release archives need macOS 12 or later. Both are now built on
+  one Apple Silicon runner; until now the Intel build ran on macOS 10.12 and
+  later, the Apple Silicon one on macOS 11 and later.
+
 ### Fixed
 
 * A write that the server accepted but whose following local work failed now
