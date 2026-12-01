@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-01
+
 ### Added
 
 * `rbw edit` no longer overwrites a change that another client saved while
@@ -61,6 +63,11 @@
 * `base_url` set to `https://api.bitwarden.com` leads to Bitwarden's US
   servers, as `https://api.bitwarden.eu` does to the EU ones; login failed
   with it.
+
+### Contributors
+
+Thanks to @m11y for contributing `rbw edit` write safety and conflict
+handling (#10) and `rbw get --list-editable-fields` (#11).
 
 ## [1.19.0] - 2026-11-26
 
