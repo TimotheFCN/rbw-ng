@@ -1,0 +1,54 @@
+name: retry-macos
+
+# Re-runs failed jobs automatically when a workflow fails only because
+# GitHub never gave a macOS job a runner (cancelled with no runner and
+# zero steps). Capped at five attempts.
+
+on:
+  workflow_run:
+    workflows: [tests, release]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Re-run if only unacquired macOS jobs failed
+        run: |
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate)
+          decision=$(jq -sr '
+            def is_macos:
+              ((.labels // []) | any(startswith("macos"))) or (.name | test("macos"));
+            def is_unacquired_macos:
+              is_macos and .conclusion == "cancelled" and ((.runner_name // "") == "") and ((.steps // []) | length == 0);
+            def is_ci_ok:
+              .name == "ci-ok" or (.name | endswith(" / ci-ok"));
+            [.[].jobs // [] | .[]] as $all
+            | ($all | map(select(.conclusion != "success" and .conclusion != "skipped"))) as $bad
+            | if ($bad | length) == 0 then
+                "skip:no-failed-jobs"
+              elif ($bad | any(is_unacquired_macos)) and ($bad | all(is_unacquired_macos or is_ci_ok)) then
+                "retry"
+              else
+                "skip:" + ($bad | map("\(.name)=\(.conclusion)(runner=\(.runner_name // ""),steps=\((.steps // []) | length))") | join(","))
+              end
+          ' <<<"$jobs")
+          echo "Run $RUN_ID attempt $ATTEMPT: $decision"
+          if [[ $decision == retry ]]; then
+            gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
+            echo "Queued re-run of failed jobs for run $RUN_ID (attempt $((ATTEMPT + 1)))."
+          fi
