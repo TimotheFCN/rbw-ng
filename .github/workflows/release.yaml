@@ -40,6 +40,11 @@ jobs:
   preflight:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tests_passed: ${{ steps.ci-check.outputs.passed }}
     steps:
       - name: The run is for a version tag
         env:
@@ -76,10 +81,35 @@ jobs:
             echo "::error::Tag $TAG now names $tagged, but this run is for $GITHUB_SHA"
             exit 1
           fi
+      - name: Check whether tests already passed on this commit
+        id: ci-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=false
+          run_ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yaml/runs?head_sha=$GITHUB_SHA&status=completed&per_page=20" \
+            --jq '.workflow_runs[] | select(.conclusion == "success") | .id')
+          for run_id in $run_ids; do
+            ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?filter=latest&per_page=100" --paginate | jq -sr '
+              [.[].jobs // [] | .[]] as $jobs
+              | ($jobs | length > 0)
+                and ($jobs | all(.conclusion == "success"))
+                and ($jobs | any(.name == "macos"))
+                and ($jobs | any(.name == "ci-ok"))
+            ')
+            if [ "$ok" = true ]; then
+              echo "::notice::tests.yaml run $run_id already passed (including macos) on $GITHUB_SHA; skipping duplicate tests"
+              passed=true
+              break
+            fi
+          done
+          echo "passed=$passed" >>"$GITHUB_OUTPUT"
 
-  # The whole test suite on the tagged commit, macOS included.
+  # The whole test suite on the tagged commit, macOS included, unless it
+  # already passed in full on this exact commit.
   tests:
     needs: preflight
+    if: needs.preflight.outputs.tests_passed != 'true'
     permissions:
       contents: read
       actions: read
@@ -88,6 +118,10 @@ jobs:
   # Clean builds: release builds never use the CI cache.
   build-linux:
     needs: [preflight, tests]
+    if: >-
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      (needs.tests.result == 'success' || needs.tests.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -178,7 +212,11 @@ jobs:
   # Both Mac targets from one arm64 runner.
   build-macos:
     needs: [preflight, tests]
-    runs-on: macos-26
+    if: >-
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      (needs.tests.result == 'success' || needs.tests.result == 'skipped')
+    runs-on: macos-15
     timeout-minutes: 35
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"

@@ -17,6 +17,22 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Xcode 26
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        # Select the newest pre-installed Xcode 26 so macos-15 builds link
+        # against the macOS 26 SDK without waiting in the congested macos-26 pool.
+        if ! xcodebuild -version | head -1 | grep -q '^Xcode 26\.'; then
+          xcode=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)
+          if [[ -z $xcode ]]; then
+            echo "::error::No Xcode 26 found on this runner"
+            ls -d /Applications/Xcode*.app >&2 || true
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+        fi
+        xcodebuild -version
     - name: Rust
       shell: bash
       env:
