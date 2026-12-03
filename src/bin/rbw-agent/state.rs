@@ -18,6 +18,11 @@ const ENTRY_UNLOCK_IDLE: std::time::Duration =
 const SSH_APPROVAL_TTL: std::time::Duration =
     std::time::Duration::from_secs(8 * 60 * 60);
 
+// How long an approval lasts, for the prompt that asks for one.
+pub const fn ssh_approval_ttl() -> std::time::Duration {
+    SSH_APPROVAL_TTL
+}
+
 // A moment measured on both clocks, so that neither a sleep (which the
 // monotonic clock skips) nor a clock change (which the wall clock follows)
 // keeps an approval longer than asked.

@@ -14,6 +14,9 @@ const MAX_NAME_CHARS: usize = 64;
 // The most steps back from the asking program that an approval covers.
 const MAX_CHAIN_LEN: usize = 16;
 
+// The most programs the prompt shows, and so the most an approval covers.
+const MAX_COVERED_STEPS: usize = 12;
+
 fn peer_pid(socket: &tokio::net::UnixStream) -> Option<libc::pid_t> {
     socket.peer_cred().ok().and_then(|cred| cred.pid())
 }
@@ -103,10 +106,13 @@ pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
     // before handing over to the session's.
     while covered_len > 1 {
         match steps.get(covered_len - 1) {
-            Some(step) if is_shell(&step.name) => covered_len -= 1,
+            Some(step) if runs_a_session(&step.name) => covered_len -= 1,
             _ => break,
         }
     }
+    // the prompt can only show so much, and what it can't show is not
+    // covered either: what the person approves is what they see
+    covered_len = covered_len.min(MAX_COVERED_STEPS);
     // the programs above them started the line: name the one at the top,
     // which is the program the person started
     let started_from = steps
@@ -118,6 +124,14 @@ pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
         covered: steps,
         started_from,
     }
+}
+
+// Whether a program is one a session runs under rather than in: a shell, or
+// a multiplexer that keeps several of them. They outlive every command run
+// in them, and more than one session can share one, so an approval covers
+// the programs that ran under them and not them.
+fn runs_a_session(name: &str) -> bool {
+    is_shell(name) || is_multiplexer(name)
 }
 
 // The shells a session runs in.
@@ -139,6 +153,13 @@ fn is_shell(name: &str) -> bool {
             | "xonsh"
             | "yash"
             | "zsh"
+    )
+}
+
+fn is_multiplexer(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('-'),
+        "abduco" | "dtach" | "dvtm" | "screen" | "tmux" | "zellij"
     )
 }
 
@@ -268,13 +289,18 @@ fn c_chars_to_string(chars: &[libc::c_char]) -> Option<String> {
 fn program_name(pid: libc::pid_t) -> Option<String> {
     let args = arguments(pid);
     let mut args = args.iter();
-    let name = file_name(args.next()?)?;
+    // a first entry that reads as an environment assignment means the
+    // arguments came back one place off, and the kernel's own name for the
+    // program is better than a name taken from the environment
+    let first = args.next().filter(|arg| !arg.contains('='))?;
+    let name = file_name(first)?;
     if !is_interpreter(&name) {
         return Some(name);
     }
-    // the script the interpreter was given, if it was given one rather than
-    // its code on the command line
-    args.find(|arg| !arg.starts_with('-'))
+    // the script the interpreter was run with, when its first argument is
+    // one: after `-c` or `-e` comes code, not a name
+    args.next()
+        .filter(|arg| !arg.starts_with('-'))
         .and_then(|arg| file_name(arg))
         .or(Some(name))
 }
@@ -378,13 +404,14 @@ fn parse_procargs(buf: &[u8]) -> Vec<String> {
     let Ok(count) = usize::try_from(count) else {
         return Vec::new();
     };
-    // the path first, then the padding that takes it to a word boundary
+    // the path first, then the padding that takes it to a multiple of eight
+    // bytes. Only that much: an empty argument is one more NUL, and skipping
+    // every NUL would lose it and read the environment as an argument.
     let Some(exec_path) = rest.iter().position(|&byte| byte == 0) else {
         return Vec::new();
     };
-    let rest = rest.get(exec_path..).unwrap_or_default();
-    let padding = rest.iter().take_while(|&&byte| byte == 0).count();
-    rest.get(padding..)
+    let padding = (8 - (exec_path + 1) % 8) % 8;
+    rest.get(exec_path + 1 + padding..)
         .unwrap_or_default()
         .split(|&byte| byte == 0)
         .take(count)
@@ -603,12 +630,15 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_is_not_a_program_to_approve() {
-        for shell in ["sh", "bash", "fish", "zsh", "-fish", "-bash"] {
-            assert!(super::is_shell(shell), "{shell}");
+    fn a_session_container_is_not_a_program_to_approve() {
+        for container in [
+            "sh", "bash", "fish", "zsh", "-fish", "-bash", "tmux", "screen",
+            "zellij",
+        ] {
+            assert!(super::runs_a_session(container), "{container}");
         }
         for program in ["ssh", "git", "codex", "pi", "python3.14"] {
-            assert!(!super::is_shell(program), "{program}");
+            assert!(!super::runs_a_session(program), "{program}");
         }
     }
 
@@ -637,25 +667,28 @@ mod tests {
     #[cfg(any(target_os = "macos", test))]
     #[test]
     fn the_arguments_are_read_up_to_the_environment() {
+        // a path of seven bytes takes no padding: 7 + 1 is a multiple of 8
         let mut buf = Vec::new();
         buf.extend_from_slice(&2i32.to_ne_bytes());
-        buf.extend_from_slice(b"/bin/sh\0\0\0\0");
+        buf.extend_from_slice(b"/bin/sh\0");
         buf.extend_from_slice(b"sh\0-c\0SECRET=leak\0");
         assert_eq!(
             super::parse_procargs(&buf),
             vec!["sh".to_string(), "-c".to_string()]
         );
 
-        // an empty argument is one, so the environment after it must not be
-        // read as the last one
+        // ten bytes of path take five bytes of padding, and an empty
+        // argument after them is still an argument, not padding: the
+        // environment must not be read as the second one
         let mut buf = Vec::new();
         buf.extend_from_slice(&2i32.to_ne_bytes());
-        buf.extend_from_slice(b"/bin/sh\0\0\0\0");
-        buf.extend_from_slice(b"sh\0\0SECRET=leak\0");
+        buf.extend_from_slice(b"/bin/sleep\0\0\0\0\0\0");
+        buf.extend_from_slice(b"\0\0AWS_SECRET_ACCESS_KEY=leak\0");
         assert_eq!(
             super::parse_procargs(&buf),
-            vec!["sh".to_string(), String::new()]
+            vec![String::new(), String::new()]
         );
+
         // nothing to read
         assert!(super::parse_procargs(b"").is_empty());
         assert!(super::parse_procargs(&1i32.to_ne_bytes()).is_empty());

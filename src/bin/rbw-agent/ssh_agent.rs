@@ -71,10 +71,6 @@ static PROMPT_LOCK: tokio::sync::Mutex<()> =
 // Entry names come from the vault, which can be shared with others.
 const MAX_KEY_NAME_CHARS: usize = 100;
 
-// The prompt is a small dialog, so a longer chain than this is cut: the
-// programs near the request are the ones worth showing.
-const MAX_PROMPT_STEPS: usize = 12;
-
 // A step is short enough for the dialog to keep it on one line.
 const MAX_PROMPT_NAME_CHARS: usize = 32;
 
@@ -99,13 +95,14 @@ impl SshSession {
     async fn confirm_sign(
         &self,
         key_name: &str,
+        key: &str,
     ) -> Result<(), ssh_agent_lib::error::AgentError> {
         if !self.state.lock().await.ssh_confirm {
             return Ok(());
         }
         let description =
             crate::peer::printable(key_name, MAX_KEY_NAME_CHARS);
-        if self.approved(key_name).await {
+        if self.approved(key).await {
             log::info!(
                 "signing with \"{description}\" for {} without asking: \
                  approved earlier",
@@ -117,7 +114,7 @@ impl SshSession {
         let _guard = PROMPT_LOCK.lock().await;
         // a request from the same programs may have been approved while
         // this one waited for the prompt
-        if self.approved(key_name).await {
+        if self.approved(key).await {
             log::info!(
                 "signing with \"{description}\" for {} without asking: \
                  approved while it waited",
@@ -152,17 +149,21 @@ impl SshSession {
                 .into(),
             ));
         }
-        state.ssh_approvals.add(key_name, &self.programs);
+        // asking again from now on says nothing about an approval the person
+        // gave while the prompt was on
+        if state.ssh_confirm {
+            state.ssh_approvals.add(key, &self.programs);
+        }
         Ok(())
     }
 
     // Whether the person already approved this key for these programs.
-    async fn approved(&self, key_name: &str) -> bool {
+    async fn approved(&self, key: &str) -> bool {
         self.state
             .lock()
             .await
             .ssh_approvals
-            .allows(key_name, &self.programs)
+            .allows(key, &self.programs)
     }
 
     #[cfg(target_os = "macos")]
@@ -185,6 +186,17 @@ impl SshSession {
     }
 }
 
+// How long an approval lasts, in the words of the prompt.
+fn approval_window() -> String {
+    let seconds = crate::state::ssh_approval_ttl().as_secs();
+    let hours = seconds / 3600;
+    if hours > 0 {
+        format!("{hours} hours")
+    } else {
+        format!("{} minutes", seconds / 60)
+    }
+}
+
 // What the prompt shows: the programs behind the request, one under the
 // one that started it, since a line of text is all the system dialog takes.
 // The dialog shows the text as it is, newlines and all.
@@ -199,20 +211,21 @@ fn prompt_text(chain: &crate::peer::Chain, key_name: &str) -> String {
     let mut lines = vec![format!(
         "sign with the SSH key \"{key_name}\" for these programs:"
     )];
-    for (i, step) in steps.iter().take(MAX_PROMPT_STEPS).enumerate() {
+    for (i, step) in steps.iter().enumerate() {
         let indent = " ".repeat(2 + 3 * i);
         let name = crate::peer::printable(&step.name, MAX_PROMPT_NAME_CHARS);
         let branch = if i == 0 { "" } else { "└─ " };
         lines.push(format!("{indent}{branch}{name} (pid {})", step.pid));
-    }
-    if steps.len() > MAX_PROMPT_STEPS {
-        lines.push("  …".to_string());
     }
     if let Some(started_from) = chain.started_from() {
         let started_from =
             crate::peer::printable(started_from, MAX_PROMPT_NAME_CHARS);
         lines.push(format!("(inside {started_from})"));
     }
+    lines.push(format!(
+        "(then no prompt for {}, or until the vault locks)",
+        approval_window()
+    ));
     lines.join("\n")
 }
 
@@ -299,7 +312,13 @@ impl ssh_agent_lib::agent::Session for SshSession {
                     ssh_agent_lib::error::AgentError::Other(e.into())
                 })?;
 
-        self.confirm_sign(&key_name).await?;
+        // the name of the entry is for the person reading the prompt; what
+        // an approval is for has to be the key itself, since two entries can
+        // have one name
+        let key = private_key
+            .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+            .to_string();
+        self.confirm_sign(&key_name, &key).await?;
 
         match private_key.key_data() {
             ssh_agent_lib::ssh_key::private::KeypairData::Ed25519(key) => key

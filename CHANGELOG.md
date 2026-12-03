@@ -2,8 +2,6 @@
 
 ## [Unreleased]
 
-## [1.20.0] - 2026-12-01
-
 ### Added
 
 * The `ssh_confirm` prompt lists the programs behind a signature request,
@@ -25,6 +23,11 @@
   once per command. Each program is identified by its pid and the time it
   started, so a pid the kernel reuses does not inherit an approval. The eight
   hours are fixed for now.
+
+## [1.20.0] - 2026-12-01
+
+### Added
+
 * `rbw edit` no longer overwrites a change that another client saved while
   the editor was open. The server refuses the edit, and the editor opens
   again with the text that wasn't saved (for `--field`, the field value) and
