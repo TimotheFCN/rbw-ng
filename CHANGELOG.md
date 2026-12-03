@@ -22,8 +22,9 @@
   nothing at or above that shell. Neither the shell itself, which outlives
   every command run in it, nor a multiplexer (tmux, screen, zellij, dtach,
   abduco, dvtm) that keeps several sessions under it can then hand one
-  approval to another session. What the agent cannot recognize as either is
-  left out as well when it sits at the top of the chain. A program that runs one
+  approval to another session. When the chain names neither a shell nor one
+  of those multiplexers, the program at its top is left out as well, unless
+  it is the only one there is. A program that runs one
   `ssh` per command therefore asks once, not once per command. Each program
   is identified by its pid and the time it started, so a pid the kernel
   reuses does not inherit an approval, and the key by its fingerprint, so
