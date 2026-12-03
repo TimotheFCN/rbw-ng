@@ -710,6 +710,12 @@ pub async fn reload_config(
     if state.ssh_confirm && !config.confirms_ssh_signatures() {
         // asking again from now on says nothing about the approvals given
         // while the prompt was on
+        if !state.ssh_approvals.is_empty() {
+            log::info!(
+                "dropped the approvals to sign with ssh keys: ssh_confirm \
+                 is off"
+            );
+        }
         state.ssh_approvals.clear();
     }
     state.ssh_confirm = config.confirms_ssh_signatures();

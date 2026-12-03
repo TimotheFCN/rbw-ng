@@ -106,6 +106,10 @@ impl SshApprovals {
     pub fn clear(&mut self) {
         self.given.clear();
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.given.is_empty()
+    }
 }
 
 // A use measured on both clocks, so that neither a sleep (which the
@@ -242,6 +246,14 @@ impl State {
         self.priv_key = None;
         self.org_keys = None;
         self.unlocked_entries.clear();
+        if !self.ssh_approvals.is_empty() {
+            // otherwise the next signature looks like one that was never
+            // approved, rather than one whose approval the lock took
+            log::info!(
+                "dropped the approvals to sign with ssh keys: the vault \
+                 locked"
+            );
+        }
         self.ssh_approvals.clear();
         self.timeout.clear();
     }
