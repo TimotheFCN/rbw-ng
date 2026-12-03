@@ -12,9 +12,12 @@ const ENTRY_UNLOCK_IDLE: std::time::Duration =
 // one ssh after another, such as git inside an agent, asking every time.
 //
 // This is how much the person is asked, not how approvals are kept:
-// changing it is a policy change, not a refactor.
+// changing it is a policy change, not a refactor. A working day was too
+// long to leave a program able to sign without being asked, and an hour
+// had people approving the same agent session again in the middle of a
+// task.
 const SSH_APPROVAL_TTL: std::time::Duration =
-    std::time::Duration::from_secs(60 * 60);
+    std::time::Duration::from_secs(4 * 60 * 60);
 
 // A moment measured on both clocks, so that neither a sleep (which the
 // monotonic clock skips) nor a clock change (which the wall clock follows)

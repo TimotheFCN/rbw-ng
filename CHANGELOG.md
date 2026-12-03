@@ -8,7 +8,10 @@
 
 * The `ssh_confirm` prompt lists the programs behind a signature request,
   one per line under the program that asked, instead of naming only the
-  parent of the `ssh` that connected. The list follows the parents of that
+  parent of the `ssh` that connected. Each is named by what it was run as
+  rather than by its executable, so a CLI that runs on node or Python is
+  named after its script instead of `node` or `Python`. The list follows the
+  parents of that
   `ssh` through the root-owned `login` that a terminal keeps between itself
   and the shell -- the kernel answers the short form of the process info
   for any process, and the long form, which carries the start time an
@@ -16,11 +19,12 @@
   with the terminal the session runs in.
 * `ssh_confirm` no longer asks for every signature. An approval holds for
   the key it was for and for the programs that led to the request -- the
-  `ssh` that connected, then the `git`, shell or agent that started it --
-  for an hour, or until the vault locks. A program that runs one `ssh` per
-  command therefore asks once, not once per command. Each program is
-  identified by its pid and the time it started, so a pid the kernel reuses
-  does not inherit an approval. The hour is fixed for now.
+  `ssh` that connected, then the `git`, shell or agent that started it, but
+  not the shell a session runs in -- for four hours, or until the vault
+  locks. A program that runs one `ssh` per command therefore asks once, not
+  once per command. Each program is identified by its pid and the time it
+  started, so a pid the kernel reuses does not inherit an approval. The four
+  hours are fixed for now.
 * `rbw edit` no longer overwrites a change that another client saved while
   the editor was open. The server refuses the edit, and the editor opens
   again with the text that wasn't saved (for `--field`, the field value) and

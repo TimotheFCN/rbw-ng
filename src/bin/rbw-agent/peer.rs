@@ -73,7 +73,7 @@ pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
     // what an approval would cover, and how many of the named programs that
     // is: the two walks start with the same programs and end together
     // wherever the kernel stops answering for an approval's identity
-    let covered_len = chain_from(pid).len();
+    let covered_len = covered_ids(pid).len();
     let named = named_chain_from(pid);
     let steps = |slice: &[(String, libc::pid_t)]| -> Vec<Step> {
         slice
@@ -120,31 +120,55 @@ impl Id {
 // would leave a program that runs one ssh after another, such as git inside
 // an agent, asking every time.
 pub fn chain(socket: &tokio::net::UnixStream) -> Vec<Id> {
-    peer_pid(socket).map_or_else(Vec::new, chain_from)
+    peer_pid(socket).map_or_else(Vec::new, covered_ids)
+}
+
+// The programs an approval covers: the ones that asked, but not the program
+// that an unreadable ancestor started. A terminal keeps a root-owned
+// process between itself and the shell, and what an approval is for is the
+// programs that ran under that shell, not the shell that ran them: a shell
+// outlives every command in it, so covering it would cover all of them.
+fn covered_ids(pid: libc::pid_t) -> Vec<Id> {
+    let walk = chain_from(pid);
+    let mut ids = walk.ids;
+    // a request made straight from the shell still has one program to name
+    if walk.crossed_user && ids.len() > 1 {
+        ids.pop();
+    }
+    ids
+}
+
+// A walk back from a process, with why it stopped.
+struct Walk {
+    ids: Vec<Id>,
+    // it stopped at a process it could not read, so the last program is the
+    // one the process it stopped at started
+    crossed_user: bool,
 }
 
 // Walks up while it can still read each parent. It stops at a process of
 // another user, which the kernel doesn't report to a process without an
 // entitlement -- the root-owned /usr/bin/login that a terminal keeps
-// between itself and the shell is one, so a chain from a terminal session
-// stays with that session rather than reaching the terminal -- and at one
-// that has exited. So an approval covers the programs that asked and not
-// the programs that started them.
-fn chain_from(pid: libc::pid_t) -> Vec<Id> {
-    let mut chain = Vec::new();
+// between itself and the shell is one -- and at one that has exited.
+fn chain_from(pid: libc::pid_t) -> Walk {
+    let mut ids = Vec::new();
     let mut next = Some(pid);
+    let mut crossed_user = false;
     while let Some(pid) = next {
         // a line of parents this long did not come from one person's session
-        if chain.len() == MAX_CHAIN_LEN {
+        if ids.len() == MAX_CHAIN_LEN {
             break;
         }
         let Some(info) = process_info(pid) else {
+            // the parent was there for the kernel to name a pid, but not to
+            // describe: it belongs to another user
+            crossed_user = !ids.is_empty();
             break;
         };
         next = info.parent;
-        chain.push(info.id);
+        ids.push(info.id);
     }
-    chain
+    Walk { ids, crossed_user }
 }
 
 // The name of a running process, as the kernel has it.
@@ -258,9 +282,138 @@ fn named_chain_from(pid: libc::pid_t) -> Vec<(String, libc::pid_t)> {
             break;
         };
         next = parent;
-        named.push((name, pid));
+        // the kernel's name is the executable, which says little about a
+        // program that runs on an interpreter
+        named.push((program_name(pid).unwrap_or(name), pid));
     }
     named
+}
+
+// What the program was run as, which is what a person recognises, and the
+// script when it was run through an interpreter: a CLI that is JavaScript
+// and one that is Python are both named after their interpreter otherwise.
+fn program_name(pid: libc::pid_t) -> Option<String> {
+    let args = arguments(pid);
+    let mut args = args.iter();
+    let name = file_name(args.next()?)?;
+    if !is_interpreter(&name) {
+        return Some(name);
+    }
+    // the script the interpreter was given, if it was given one rather than
+    // its code on the command line
+    args.find(|arg| !arg.starts_with('-'))
+        .and_then(|arg| file_name(arg))
+        .or(Some(name))
+}
+
+// Programs that run a script named on the command line.
+fn is_interpreter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("python")
+        || matches!(
+            lower.as_str(),
+            "bun"
+                | "deno"
+                | "java"
+                | "node"
+                | "osascript"
+                | "perl"
+                | "php"
+                | "ruby"
+        )
+}
+
+fn file_name(arg: &str) -> Option<String> {
+    let name = std::path::Path::new(arg).file_name()?;
+    let name = name.to_string_lossy();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+// The arguments a process was started with. The kernel answers only for a
+// process of the agent's own user, which is every program an approval
+// covers.
+#[cfg(target_os = "macos")]
+fn arguments(pid: libc::pid_t) -> Vec<String> {
+    const KERN_PROCARGS2: libc::c_int = 49;
+
+    let Some(arg_max) = arg_max() else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; arg_max];
+    let mut size = arg_max;
+    let mut mib = [libc::CTL_KERN, KERN_PROCARGS2, pid];
+    // SAFETY: mib holds three names, and buf is arg_max bytes, the largest
+    // set of arguments and environment the kernel keeps for a process.
+    let written = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if written != 0 {
+        return Vec::new();
+    }
+    buf.truncate(size);
+    parse_procargs(&buf)
+}
+
+#[cfg(target_os = "macos")]
+fn arg_max() -> Option<usize> {
+    const KERN_ARGMAX: libc::c_int = 8;
+
+    static ARG_MAX: std::sync::OnceLock<Option<usize>> =
+        std::sync::OnceLock::new();
+    *ARG_MAX.get_or_init(|| {
+        let mut arg_max: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        let mut mib = [libc::CTL_KERN, KERN_ARGMAX];
+        // SAFETY: mib holds two names, and arg_max is one c_int, as size
+        // says.
+        let read = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&raw mut arg_max).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if read != 0 {
+            return None;
+        }
+        usize::try_from(arg_max).ok()
+    })
+}
+
+// The arguments out of what KERN_PROCARGS2 returns: a count, the path the
+// program was executed from, then that many arguments, each ending in a NUL.
+// What follows is the environment, which this leaves alone.
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs(buf: &[u8]) -> Vec<String> {
+    let Some((count, rest)) = buf.split_at_checked(4) else {
+        return Vec::new();
+    };
+    let count = i32::from_ne_bytes(count.try_into().unwrap_or_default());
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    // the path first, then the padding that takes it to a word boundary
+    let Some(exec_path) = rest.iter().position(|&byte| byte == 0) else {
+        return Vec::new();
+    };
+    rest.get(exec_path..)
+        .unwrap_or_default()
+        .split(|&byte| byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .take(count)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
 }
 
 // The process's name and its parent pid, for a process of any user.
@@ -344,9 +497,27 @@ fn named_chain_from(pid: libc::pid_t) -> Vec<(String, libc::pid_t)> {
             break;
         };
         next = info.parent;
-        named.push((info.name, pid));
+        named.push((program_name(pid).unwrap_or(info.name), pid));
     }
     named
+}
+
+// The arguments a process was started with, from /proc/<pid>/cmdline, which
+// holds them NUL separated.
+#[cfg(target_os = "linux")]
+fn arguments(pid: libc::pid_t) -> Vec<String> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"));
+    cmdline
+        .unwrap_or_default()
+        .split(|&byte| byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn arguments(_pid: libc::pid_t) -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -391,7 +562,7 @@ mod tests {
             .unwrap();
         let child_pid = libc::pid_t::try_from(child.id()).unwrap();
         let own_pid = libc::pid_t::try_from(std::process::id()).unwrap();
-        let chain = super::chain_from(child_pid);
+        let chain = super::chain_from(child_pid).ids;
         let child_id = super::process_info(child_pid).map(|info| info.id);
         let own_id = super::process_info(own_pid).map(|info| info.id);
         let _ = child.kill();
@@ -412,7 +583,7 @@ mod tests {
 
     #[test]
     fn a_process_that_is_not_running_has_no_chain() {
-        assert!(super::chain_from(libc::pid_t::MAX).is_empty());
+        assert!(super::chain_from(libc::pid_t::MAX).ids.is_empty());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -437,6 +608,44 @@ mod tests {
         let one_line = chain.one_line();
         let asking = one_line.split(" <- ").next().unwrap();
         assert!(asking.ends_with(&format!("({pid})")), "{one_line}");
+    }
+
+    #[test]
+    fn a_program_that_runs_a_script_is_named_after_the_script() {
+        assert!(super::is_interpreter("node"));
+        assert!(super::is_interpreter("python3.14"));
+        assert!(super::is_interpreter("Python"));
+        assert!(!super::is_interpreter("bash"));
+        assert!(!super::is_interpreter("codex"));
+        assert_eq!(super::file_name("/a/b/codex").as_deref(), Some("codex"));
+        assert_eq!(super::file_name("pi").as_deref(), Some("pi"));
+        assert_eq!(super::file_name("").as_deref(), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_program_is_named_as_it_was_run() {
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        // the test binary's own arguments, whatever they are
+        let name = super::program_name(pid).unwrap();
+        assert!(!name.is_empty(), "{name}");
+        assert!(!name.contains('/'), "{name}");
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[test]
+    fn the_arguments_are_read_up_to_the_environment() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(b"/bin/sh\0\0\0\0");
+        buf.extend_from_slice(b"sh\0-c\0SECRET=leak\0");
+        assert_eq!(
+            super::parse_procargs(&buf),
+            vec!["sh".to_string(), "-c".to_string()]
+        );
+        // nothing to read
+        assert!(super::parse_procargs(b"").is_empty());
+        assert!(super::parse_procargs(&1i32.to_ne_bytes()).is_empty());
     }
 
     // A /proc/<pid>/stat line from the fields this reads, with filler for
