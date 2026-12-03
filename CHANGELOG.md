@@ -20,10 +20,10 @@
 * `ssh_confirm` no longer asks for every signature. An approval holds for
   the key it was for and for the programs that led to the request -- the
   `ssh` that connected, then the `git`, shell or agent that started it, but
-  not the shell a session runs in -- for four hours, or until the vault
+  not the shell a session runs in -- for eight hours, or until the vault
   locks. A program that runs one `ssh` per command therefore asks once, not
   once per command. Each program is identified by its pid and the time it
-  started, so a pid the kernel reuses does not inherit an approval. The four
+  started, so a pid the kernel reuses does not inherit an approval. The eight
   hours are fixed for now.
 * `rbw edit` no longer overwrites a change that another client saved while
   the editor was open. The server refuses the edit, and the editor opens
