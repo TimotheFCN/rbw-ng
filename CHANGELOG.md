@@ -20,8 +20,10 @@
   programs that led to the request: the `ssh` that connected and the `git`,
   shell or agent that started it, up to the shell the session runs in, and
   nothing at or above that shell. Neither the shell itself, which outlives
-  every command run in it, nor the terminal, multiplexer or service that
-  keeps several sessions can then hand one approval to another session. A program that runs one
+  every command run in it, nor a multiplexer (tmux, screen, zellij, dtach,
+  abduco, dvtm) that keeps several sessions under it can then hand one
+  approval to another session. What the agent cannot recognize as either is
+  left out as well when it sits at the top of the chain. A program that runs one
   `ssh` per command therefore asks once, not once per command. Each program
   is identified by its pid and the time it started, so a pid the kernel
   reuses does not inherit an approval, and the key by its fingerprint, so

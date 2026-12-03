@@ -133,22 +133,23 @@ fn covered_len(steps: &[Step], identifiable: usize) -> usize {
     let hosting = steps[..identifiable]
         .iter()
         .position(|step| is_multiplexer(&step.name));
-    let session_shell = hosting.map_or_else(
-        || {
-            steps[..identifiable]
-                .iter()
-                .rposition(|step| is_shell(&step.name))
-        },
-        |host| steps[..host].iter().rposition(|step| is_shell(&step.name)),
-    );
-    session_shell.unwrap_or_else(|| {
-        // a chain of one has no program above the request to leave out
-        if identifiable > 1 {
-            identifiable - 1
-        } else {
-            identifiable
-        }
-    })
+    if let Some(host) = hosting {
+        // the multiplexer itself is not covered either, since the other
+        // sessions it keeps would then share the approval
+        return steps[..host]
+            .iter()
+            .rposition(|step| is_shell(&step.name))
+            .unwrap_or(host);
+    }
+    // nothing in the chain says where the session starts, so the program at
+    // the top -- the one other sessions could share -- is left out too,
+    // unless it is the only one there is
+    steps[..identifiable]
+        .iter()
+        .rposition(|step| is_shell(&step.name))
+        .unwrap_or_else(|| {
+            identifiable.saturating_sub(1).max(identifiable.min(1))
+        })
 }
 
 // The shells a session runs in.
@@ -692,6 +693,14 @@ mod tests {
         // a request made straight from the session's shell has nothing long
         // lived under it to approve
         assert_eq!(covered(&["ssh", "fish", "tmux", "bash"]), ["ssh"]);
+    }
+
+    #[test]
+    fn an_approval_leaves_out_a_multiplexer_with_no_shell_under_it() {
+        // a request made by a program the multiplexer started itself: the
+        // multiplexer is what the other sessions share, so it is not covered
+        assert_eq!(covered(&["ssh", "git", "tmux", "bash"]), ["ssh", "git"]);
+        assert_eq!(covered(&["ssh", "tmux", "bash"]), ["ssh"]);
     }
 
     #[test]
