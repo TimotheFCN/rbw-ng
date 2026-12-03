@@ -18,10 +18,10 @@
 * `ssh_confirm` no longer asks for every signature. An approval holds for
   eight hours, or until the vault locks, for the key it was for and for the
   programs that led to the request: the `ssh` that connected and the `git`,
-  shell or agent that started it, up to the session's own shell. Nothing at
-  or above that shell is covered, since what keeps several sessions -- a
-  terminal, a multiplexer, a service -- is started by something above it,
-  and the shell itself outlives every command run in it. A program that runs one
+  shell or agent that started it, up to the shell the session runs in, and
+  nothing at or above that shell. Neither the shell itself, which outlives
+  every command run in it, nor the terminal, multiplexer or service that
+  keeps several sessions can then hand one approval to another session. A program that runs one
   `ssh` per command therefore asks once, not once per command. Each program
   is identified by its pid and the time it started, so a pid the kernel
   reuses does not inherit an approval, and the key by its fingerprint, so
