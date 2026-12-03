@@ -366,7 +366,9 @@ fn arg_max() -> Option<usize> {
 
 // The arguments out of what KERN_PROCARGS2 returns: a count, the path the
 // program was executed from, then that many arguments, each ending in a NUL.
-// What follows is the environment, which this leaves alone.
+// What follows is the environment, which this leaves alone. That is why the
+// count is taken as it is: an empty argument is an argument, and skipping it
+// would read an environment entry as the last one.
 #[cfg(any(target_os = "macos", test))]
 fn parse_procargs(buf: &[u8]) -> Vec<String> {
     let Some((count, rest)) = buf.split_at_checked(4) else {
@@ -380,10 +382,11 @@ fn parse_procargs(buf: &[u8]) -> Vec<String> {
     let Some(exec_path) = rest.iter().position(|&byte| byte == 0) else {
         return Vec::new();
     };
-    rest.get(exec_path..)
+    let rest = rest.get(exec_path..).unwrap_or_default();
+    let padding = rest.iter().take_while(|&&byte| byte == 0).count();
+    rest.get(padding..)
         .unwrap_or_default()
         .split(|&byte| byte == 0)
-        .filter(|arg| !arg.is_empty())
         .take(count)
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect()
@@ -641,6 +644,17 @@ mod tests {
         assert_eq!(
             super::parse_procargs(&buf),
             vec!["sh".to_string(), "-c".to_string()]
+        );
+
+        // an empty argument is one, so the environment after it must not be
+        // read as the last one
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(b"/bin/sh\0\0\0\0");
+        buf.extend_from_slice(b"sh\0\0SECRET=leak\0");
+        assert_eq!(
+            super::parse_procargs(&buf),
+            vec!["sh".to_string(), String::new()]
         );
         // nothing to read
         assert!(super::parse_procargs(b"").is_empty());
