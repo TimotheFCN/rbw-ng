@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### Added
+
+* The `ssh_confirm` prompt lists the programs behind a signature request,
+  one per line under the program that asked, instead of naming only the
+  parent of the `ssh` that connected. Each is named by what it was run as
+  rather than by its executable, so a CLI that runs on node or Python is
+  named after its script instead of `node` or `Python`. The list follows the
+  parents of that
+  `ssh` through the root-owned `login` that a terminal keeps between itself
+  and the shell -- the kernel answers the short form of the process info
+  for any process, and the long form, which carries the start time an
+  approval needs, only for one of the agent's own user -- so the prompt ends
+  with the terminal the session runs in.
+* `ssh_confirm` no longer asks for every signature. An approval holds for
+  eight hours, or until the vault locks, for the key it was for and for the
+  programs that led to the request: the `ssh` that connected and the `git`,
+  shell or agent that started it, up to the shell the session runs in, and
+  nothing at or above that shell. Neither the shell itself, which outlives
+  every command run in it, nor a multiplexer (tmux, screen, zellij, dtach,
+  abduco, dvtm) that keeps several sessions under it can then hand one
+  approval to another session. When the chain names neither a shell nor one
+  of those multiplexers, the program at its top is left out as well, unless
+  it is the only one there is. A program that runs one
+  `ssh` per command therefore asks once, not once per command. Each program
+  is identified by its pid and the time it started, so a pid the kernel
+  reuses does not inherit an approval, and the key by its fingerprint, so
+  two entries with one name don't share one. The eight hours are fixed for
+  now.
+
 ## [1.20.0] - 2026-12-01
 
 ### Added
