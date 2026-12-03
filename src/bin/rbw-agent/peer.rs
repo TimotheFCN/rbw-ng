@@ -1,11 +1,11 @@
-// Names the program on the other end of an ssh agent connection, for the
-// prompt that approves a signature, and identifies the programs behind it
-// for keeping an approval.
+// Names the programs on the other end of an ssh agent connection, for the
+// prompt that approves a signature, and identifies the ones an approval
+// covers.
 //
-// A program can give itself any name, so the description is a hint for the
-// person approving, not proof of who is asking. It is cleaned up before it
-// is shown: control and invisible formatting characters are replaced, and
-// names are cut to a bounded length.
+// A program can give itself any name, so the names are a hint for the
+// person approving, not proof of who is asking. They are cleaned up before
+// they are shown: control and invisible formatting characters are replaced,
+// and names are cut to a bounded length.
 
 // Process names are at most 15 bytes on Linux and 32 on macOS. Anything
 // longer did not come from the kernel.
@@ -14,30 +14,87 @@ const MAX_NAME_CHARS: usize = 64;
 // The most steps back from the asking program that an approval covers.
 const MAX_CHAIN_LEN: usize = 16;
 
-// For example "ssh (pid 4242), started by git".
-pub fn describe(socket: &tokio::net::UnixStream) -> String {
-    let Some(pid) = peer_pid(socket) else {
-        return "an unknown program".to_string();
-    };
-    describe_pid(pid)
-}
-
 fn peer_pid(socket: &tokio::net::UnixStream) -> Option<libc::pid_t> {
     socket.peer_cred().ok().and_then(|cred| cred.pid())
 }
 
-fn describe_pid(pid: libc::pid_t) -> String {
-    let Some(info) = process_info(pid) else {
-        return format!("process {pid}");
+// A program in a chain, as the prompt names it.
+pub struct Step {
+    pub name: String,
+    pub pid: libc::pid_t,
+}
+
+// The programs behind a sign request: the ones an approval covers (see
+// chain), and where the request came from when the kernel lets the agent
+// name a program above them, such as the terminal that started the session.
+pub struct Chain {
+    covered: Vec<Step>,
+    started_from: Option<String>,
+}
+
+impl Chain {
+    pub fn covered(&self) -> &[Step] {
+        &self.covered
+    }
+
+    pub fn started_from(&self) -> Option<&str> {
+        self.started_from.as_deref()
+    }
+
+    // For the log: the same chain on one line.
+    pub fn one_line(&self) -> String {
+        let mut out = self
+            .covered
+            .iter()
+            .map(|step| format!("{} ({})", step.name, step.pid))
+            .collect::<Vec<_>>()
+            .join(" <- ");
+        if let Some(started_from) = &self.started_from {
+            if !out.is_empty() {
+                out.push_str(", inside ");
+            }
+            out.push_str(started_from);
+        }
+        if out.is_empty() {
+            out.push_str("an unknown program");
+        }
+        out
+    }
+}
+
+// The chain a prompt shows, for the processes behind a request.
+pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
+    let Some(pid) = peer_pid(socket) else {
+        return Chain {
+            covered: Vec::new(),
+            started_from: None,
+        };
     };
-    let name = printable(&info.name, MAX_NAME_CHARS);
-    info.parent.and_then(process_info).map_or_else(
-        || format!("{name} (pid {pid})"),
-        |parent| {
-            let parent_name = printable(&parent.name, MAX_NAME_CHARS);
-            format!("{name} (pid {pid}), started by {parent_name}")
-        },
-    )
+    // what an approval would cover, and how many of the named programs that
+    // is: the two walks start with the same programs and end together
+    // wherever the kernel stops answering for an approval's identity
+    let covered_len = chain_from(pid).len();
+    let named = named_chain_from(pid);
+    let steps = |slice: &[(String, libc::pid_t)]| -> Vec<Step> {
+        slice
+            .iter()
+            .map(|(name, pid)| Step {
+                name: printable(name, MAX_NAME_CHARS),
+                pid: *pid,
+            })
+            .collect()
+    };
+    // a request the agent can't pin down any program for is still worth
+    // showing, though an approval of it cannot last
+    let (covered, rest) = named.split_at(covered_len.min(named.len()));
+    Chain {
+        covered: steps(covered),
+        // the programs above the covered ones started the line: name the one
+        // at the top, which is the program the person started
+        started_from: rest
+            .last()
+            .map(|(name, _)| printable(name, MAX_NAME_CHARS)),
+    }
 }
 
 // Identifies a running process beyond the kernel reusing its pid, by the
@@ -184,6 +241,60 @@ fn c_chars_to_string(chars: &[libc::c_char]) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+// Walks the parents of a process, naming every one it can, including the
+// ones of another user: the kernel answers the short form of the process
+// info for any process, and the long form only for one of the agent's own
+// user (see chain_from). The names are the ones the kernel keeps, which are
+// what a person recognises.
+#[cfg(target_os = "macos")]
+fn named_chain_from(pid: libc::pid_t) -> Vec<(String, libc::pid_t)> {
+    let mut named = Vec::new();
+    let mut next = Some(pid);
+    while let Some(pid) = next {
+        if named.len() == MAX_CHAIN_LEN {
+            break;
+        }
+        let Some((name, parent)) = short_info(pid) else {
+            break;
+        };
+        next = parent;
+        named.push((name, pid));
+    }
+    named
+}
+
+// The process's name and its parent pid, for a process of any user.
+#[cfg(target_os = "macos")]
+fn short_info(pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let size =
+        libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>())
+            .ok()?;
+    // SAFETY: the buffer is exactly one proc_bsdshortinfo, which is the size
+    // proc_pidinfo checks before it fills the struct.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo filled the whole struct.
+    let info = unsafe { info.assume_init() };
+
+    let name =
+        c_chars_to_string(&info.pbsi_comm).filter(|name| !name.is_empty())?;
+    let parent = libc::pid_t::try_from(info.pbsi_ppid)
+        .ok()
+        .filter(|&ppid| ppid > 1);
+    Some((name, parent))
+}
+
 // Returns the process's identity and name, and its parent pid.
 #[cfg(target_os = "linux")]
 fn process_info(pid: libc::pid_t) -> Option<Info> {
@@ -219,6 +330,28 @@ fn parse_proc_stat(stat: &str) -> Option<(String, Option<libc::pid_t>, u64)> {
     // starttime is the 20th field after the name, counting from 0
     let started = fields.nth(17)?.parse().ok()?;
     Some((name, parent, started))
+}
+
+#[cfg(target_os = "linux")]
+fn named_chain_from(pid: libc::pid_t) -> Vec<(String, libc::pid_t)> {
+    let mut named = Vec::new();
+    let mut next = Some(pid);
+    while let Some(pid) = next {
+        if named.len() == MAX_CHAIN_LEN {
+            break;
+        }
+        let Some(info) = process_info(pid) else {
+            break;
+        };
+        next = info.parent;
+        named.push((info.name, pid));
+    }
+    named
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn named_chain_from(_pid: libc::pid_t) -> Vec<(String, libc::pid_t)> {
+    Vec::new()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -282,31 +415,28 @@ mod tests {
         assert!(super::chain_from(libc::pid_t::MAX).is_empty());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn own_process_description_names_the_parent() {
         let pid = libc::pid_t::try_from(std::process::id()).unwrap();
-        let info = super::process_info(pid).unwrap();
-        if info.parent.is_none() {
+        let named = super::named_chain_from(pid);
+        assert_eq!(named.first().map(|(_, pid)| *pid), Some(pid));
+        if super::process_info(pid).unwrap().parent.is_none() {
             // run directly under pid 1, so there is no parent to name
             return;
         }
-        let description = super::describe_pid(pid);
-        assert!(
-            description.starts_with(&format!(
-                "{} (pid {pid}), started by ",
-                super::printable(&info.name, super::MAX_NAME_CHARS)
-            )),
-            "{description}"
-        );
+        assert!(named.len() > 1, "{named:?}");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
-    async fn socket_peer_is_described() {
+    async fn a_socket_names_the_programs_that_asked() {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
         let pid = std::process::id();
-        assert!(super::describe(&a).contains(&format!("(pid {pid})")));
+        let chain = super::describe_chain(&a);
+        let one_line = chain.one_line();
+        let asking = one_line.split(" <- ").next().unwrap();
+        assert!(asking.ends_with(&format!("({pid})")), "{one_line}");
     }
 
     // A /proc/<pid>/stat line from the fields this reads, with filler for

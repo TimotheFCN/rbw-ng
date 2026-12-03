@@ -6,6 +6,14 @@
 
 ### Added
 
+* The `ssh_confirm` prompt lists the programs behind a signature request,
+  one per line under the program that asked, instead of naming only the
+  parent of the `ssh` that connected. The list follows the parents of that
+  `ssh` through the root-owned `login` that a terminal keeps between itself
+  and the shell -- the kernel answers the short form of the process info
+  for any process, and the long form, which carries the start time an
+  approval needs, only for one of the agent's own user -- so the prompt ends
+  with the terminal the session runs in.
 * `ssh_confirm` no longer asks for every signature. An approval holds for
   the key it was for and for the programs that led to the request -- the
   `ssh` that connected, then the `git`, shell or agent that started it --

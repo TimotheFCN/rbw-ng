@@ -56,7 +56,7 @@ impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
     ) -> impl ssh_agent_lib::agent::Session {
         SshSession {
             state: self.state.clone(),
-            peer: crate::peer::describe(socket),
+            chain: crate::peer::describe_chain(socket),
             programs: crate::peer::chain(socket),
         }
     }
@@ -70,11 +70,18 @@ static PROMPT_LOCK: tokio::sync::Mutex<()> =
 // Entry names come from the vault, which can be shared with others.
 const MAX_KEY_NAME_CHARS: usize = 100;
 
+// The prompt is a small dialog, so a longer chain than this is cut: the
+// programs near the request are the ones worth showing.
+const MAX_PROMPT_STEPS: usize = 12;
+
+// A step is short enough for the dialog to keep it on one line.
+const MAX_PROMPT_NAME_CHARS: usize = 32;
+
 // One connection from an ssh client.
 pub struct SshSession {
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     // Who is asking, for the confirmation prompt.
-    peer: String,
+    chain: crate::peer::Chain,
     // The programs behind the request, for keeping an approval: this ssh
     // and the ones that started it (see peer::chain).
     programs: Vec<crate::peer::Id>,
@@ -101,7 +108,7 @@ impl SshSession {
             log::info!(
                 "signing with \"{description}\" for {} without asking: \
                  approved earlier",
-                self.peer
+                self.chain.one_line()
             );
             return Ok(());
         }
@@ -113,7 +120,7 @@ impl SshSession {
             log::info!(
                 "signing with \"{description}\" for {} without asking: \
                  approved while it waited",
-                self.peer
+                self.chain.one_line()
             );
             return Ok(());
         }
@@ -155,8 +162,7 @@ impl SshSession {
     #[cfg(target_os = "macos")]
     async fn ask(&self, key_name: &str) -> anyhow::Result<()> {
         // macOS shows this as "rbw-agent is trying to <reason>."
-        let reason =
-            format!("sign with the SSH key \"{key_name}\" for {}", self.peer);
+        let reason = prompt_text(&self.chain, key_name);
         crate::presence::confirm(&reason).await?;
         Ok(())
     }
@@ -167,13 +173,41 @@ impl SshSession {
         // ssh requests carry no environment, so use the last one an rbw
         // command sent, like the unlock prompt does
         let environment = self.state.lock().await.last_environment().clone();
-        let desc = format!(
-            "Allow {} to sign with the SSH key \"{key_name}\"?",
-            self.peer
-        );
+        let desc = prompt_text(&self.chain, key_name);
         rbw::pinentry::confirm(&pinentry, &desc, &environment).await?;
         Ok(())
     }
+}
+
+// What the prompt shows: the programs behind the request, one under the
+// one that started it, since a line of text is all the system dialog takes.
+// The dialog shows the text as it is, newlines and all.
+fn prompt_text(chain: &crate::peer::Chain, key_name: &str) -> String {
+    let steps = chain.covered();
+    if steps.is_empty() {
+        return format!(
+            "sign with the SSH key \"{key_name}\" for a program it cannot \
+             name"
+        );
+    }
+    let mut lines = vec![format!(
+        "sign with the SSH key \"{key_name}\" for these programs:"
+    )];
+    for (i, step) in steps.iter().take(MAX_PROMPT_STEPS).enumerate() {
+        let indent = " ".repeat(2 + 3 * i);
+        let name = crate::peer::printable(&step.name, MAX_PROMPT_NAME_CHARS);
+        let branch = if i == 0 { "" } else { "└─ " };
+        lines.push(format!("{indent}{branch}{name} (pid {})", step.pid));
+    }
+    if steps.len() > MAX_PROMPT_STEPS {
+        lines.push("  …".to_string());
+    }
+    if let Some(started_from) = chain.started_from() {
+        let started_from =
+            crate::peer::printable(started_from, MAX_PROMPT_NAME_CHARS);
+        lines.push(format!("(inside {started_from})"));
+    }
+    lines.join("\n")
 }
 
 #[ssh_agent_lib::async_trait]
@@ -234,7 +268,7 @@ impl ssh_agent_lib::agent::Session for SshSession {
                         "{} asked for SSH keys while the vault was locked, \
                          and it couldn't be unlocked: {e:#}. Unlock the \
                          vault (rbw unlock) and try again",
-                        self.peer
+                        self.chain.one_line()
                     );
                 }
                 Err(ssh_agent_lib::error::AgentError::Other(e.into()))
@@ -319,6 +353,30 @@ impl ssh_agent_lib::agent::Session for SshSession {
             other => Err(ssh_agent_lib::error::AgentError::Other(
                 format!("Unsupported key type: {other:?}").into(),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // The prompt is one line of text in the system dialog, so the chain has
+    // to be one program per line.
+    #[tokio::test]
+    async fn the_prompt_lists_the_programs_one_under_another() {
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        let chain = crate::peer::describe_chain(&a);
+        let text = super::prompt_text(&chain, "yzd-first");
+        let pid = std::process::id();
+
+        assert_eq!(
+            text.lines().next(),
+            Some("sign with the SSH key \"yzd-first\" for these programs:")
+        );
+        let first = text.lines().nth(1).unwrap();
+        assert!(first.starts_with("  "), "{first}");
+        assert!(first.ends_with(&format!("(pid {pid})")), "{first}");
+        if let Some(second) = text.lines().nth(2) {
+            assert!(second.starts_with("     └─ "), "{second}");
         }
     }
 }
