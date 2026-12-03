@@ -245,6 +245,12 @@ fn prompt_text(
             approval_window()
         ),
     ];
+    let inside = chain.started_from().map(|started_from| {
+        format!(
+            "(inside {})",
+            crate::peer::printable(started_from, MAX_PROMPT_NAME_CHARS)
+        )
+    });
     let mut shown = 0;
     for (i, step) in steps.iter().enumerate() {
         let indent = " ".repeat(2 + 3 * i);
@@ -252,22 +258,26 @@ fn prompt_text(
         let branch = if i == 0 { "" } else { "└─ " };
         let line = format!("{indent}{branch}{name} (pid {})", step.pid);
         // only what fits is covered, so that the person sees every program
-        // their approval will sign for
+        // their approval will sign for. Measured before the escaping would
+        // cut the text, and with the last line counted, since that is where
+        // a cut would land.
         if let Some(budget) = budget {
             let mut whole = lines.join("\n");
             whole.push('\n');
             whole.push_str(&line);
-            if rbw::pinentry::assuan_escape(&whole).len() > budget {
+            if let Some(inside) = &inside {
+                whole.push('\n');
+                whole.push_str(inside);
+            }
+            if rbw::pinentry::assuan_escaped_len(&whole) > budget {
                 break;
             }
         }
         lines.push(line);
         shown += 1;
     }
-    if let Some(started_from) = chain.started_from() {
-        let started_from =
-            crate::peer::printable(started_from, MAX_PROMPT_NAME_CHARS);
-        lines.push(format!("(inside {started_from})"));
+    if let Some(inside) = inside {
+        lines.push(inside);
     }
     (lines.join("\n"), shown)
 }

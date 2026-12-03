@@ -213,15 +213,16 @@ async fn with_timeout<T>(
 // the newline.
 pub const MAX_ASSUAN_ARGUMENT: usize = 900;
 
-// Escapes text for an Assuan command line. A newline would end the command
-// and let the rest of the text run as another command, and pinentry decodes
-// %XX sequences, so '%', CR, LF and the other ASCII control characters are
-// sent as %XX. Text that would make the line too long is cut, without
-// splitting a character or a %XX sequence, and ends with "...".
-pub fn assuan_escape(text: &str) -> String {
-    use std::fmt::Write as _;
+const ELLIPSIS: &str = "...";
 
-    const ELLIPSIS: &str = "...";
+// How long the escaped form of `text` is, before it is cut to
+// MAX_ASSUAN_ARGUMENT: a caller that has to fit one line decides with this.
+pub fn assuan_escaped_len(text: &str) -> usize {
+    escape_all(text).len()
+}
+
+fn escape_all(text: &str) -> String {
+    use std::fmt::Write as _;
 
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
@@ -232,6 +233,16 @@ pub fn assuan_escape(text: &str) -> String {
             escaped.push(c);
         }
     }
+    escaped
+}
+
+// Escapes text for an Assuan command line. A newline would end the command
+// and let the rest of the text run as another command, and pinentry decodes
+// %XX sequences, so '%', CR, LF and the other ASCII control characters are
+// sent as %XX. Text that would make the line too long is cut, without
+// splitting a character or a %XX sequence, and ends with "...".
+pub fn assuan_escape(text: &str) -> String {
+    let mut escaped = escape_all(text);
     if escaped.len() <= MAX_ASSUAN_ARGUMENT {
         return escaped;
     }

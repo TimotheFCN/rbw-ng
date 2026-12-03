@@ -98,21 +98,9 @@ pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
     };
     let mut steps = walk(pid);
     // what the agent can identify is what an approval can cover
-    let mut covered_len =
+    let identifiable =
         steps.iter().take_while(|step| step.id.is_some()).count();
-    // a session's shell outlives every command run in it, and whatever
-    // started that shell -- a terminal, a multiplexer, a service -- keeps
-    // more than one session: an approval covers the programs that ran under
-    // the shell and stops there. Cutting at the highest shell rather than at
-    // one at the end is what keeps a multiplexer out when the shell under it
-    // is not the one that started this request, as with a shell that a
-    // program runs a command through.
-    if let Some(shell) = steps[..covered_len]
-        .iter()
-        .rposition(|step| is_shell(&step.name))
-    {
-        covered_len = shell;
-    }
+    let mut covered_len = covered_len(&steps, identifiable);
     // the prompt can only show so much, and what it can't show is not
     // covered either: what the person approves is what they see
     covered_len = covered_len.min(MAX_COVERED_STEPS);
@@ -127,6 +115,40 @@ pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
         covered: steps,
         started_from,
     }
+}
+
+// Where an approval stops: how many of the first `identifiable` programs it
+// covers. A session's shell outlives every command run in it, and whatever
+// started it -- a terminal, a multiplexer, a service -- keeps more than one
+// session, so an approval covers the programs that ran under that shell and
+// stops at it. Which shell that is: the nearest one below the multiplexer
+// that keeps the sessions, when there is one, since a multiplexer is often
+// started by a shell of its own, and otherwise the highest shell, since a
+// shell that a program runs a command through is below that program and the
+// session's own is above it. When nothing in the chain says where the
+// session starts, the program at the top is left out too: it may be one that
+// other sessions share.
+fn covered_len(steps: &[Step], identifiable: usize) -> usize {
+    let identifiable = identifiable.min(steps.len());
+    let hosting = steps[..identifiable]
+        .iter()
+        .position(|step| is_multiplexer(&step.name));
+    let session_shell = hosting.map_or_else(
+        || {
+            steps[..identifiable]
+                .iter()
+                .rposition(|step| is_shell(&step.name))
+        },
+        |host| steps[..host].iter().rposition(|step| is_shell(&step.name)),
+    );
+    session_shell.unwrap_or_else(|| {
+        // a chain of one has no program above the request to leave out
+        if identifiable > 1 {
+            identifiable - 1
+        } else {
+            identifiable
+        }
+    })
 }
 
 // The shells a session runs in.
@@ -148,6 +170,14 @@ fn is_shell(name: &str) -> bool {
             | "xonsh"
             | "yash"
             | "zsh"
+    )
+}
+
+// The programs that keep several sessions at once.
+fn is_multiplexer(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('-'),
+        "abduco" | "dtach" | "dvtm" | "screen" | "tmux" | "zellij"
     )
 }
 
@@ -471,7 +501,7 @@ fn parse_proc_stat(stat: &str) -> Option<(String, Option<libc::pid_t>, u64)> {
         .parse::<libc::pid_t>()
         .ok()
         .filter(|&ppid| ppid > 1);
-    // starttime is the 20th field of the file, counting from 1
+    // starttime is the 22nd field of the file, counting from 1
     let started = fields.nth(17)?.parse().ok()?;
     Some((name, parent, started))
 }
@@ -617,13 +647,77 @@ mod tests {
         assert!(asking.ends_with(&format!("({pid})")), "{one_line}");
     }
 
+    // A chain from the asking program up, by name; only the names matter to
+    // the rule.
+    fn chain_of(names: &[&str]) -> Vec<super::Step> {
+        names
+            .iter()
+            .map(|name| super::Step {
+                name: (*name).to_string(),
+                pid: 1,
+                id: None,
+            })
+            .collect()
+    }
+
+    fn covered(names: &[&str]) -> Vec<String> {
+        let steps = chain_of(names);
+        let len = super::covered_len(&steps, steps.len());
+        steps[..len].iter().map(|step| step.name.clone()).collect()
+    }
+
+    #[test]
+    fn an_approval_stops_at_the_session_shell() {
+        // a session's own shell is the one at the top of the chain
+        assert_eq!(
+            covered(&["ssh", "git", "bash", "codex", "fish"]),
+            ["ssh", "git", "bash", "codex"]
+        );
+        // a shell a program runs a command through is below that program
+        assert_eq!(
+            covered(&["ssh", "gates.py", "uv", "bash", "codex", "fish"]),
+            ["ssh", "gates.py", "uv", "bash", "codex"]
+        );
+    }
+
+    #[test]
+    fn an_approval_stops_below_the_program_that_keeps_the_sessions() {
+        // one tmux, started by a shell of its own, with the session's shell
+        // under it: the programs above the session's shell are another
+        // session's, and sharing them must not share the approval
+        assert_eq!(
+            covered(&["ssh", "git", "bash", "codex", "fish", "tmux", "bash"]),
+            ["ssh", "git", "bash", "codex"]
+        );
+        // a request made straight from the session's shell has nothing long
+        // lived under it to approve
+        assert_eq!(covered(&["ssh", "fish", "tmux", "bash"]), ["ssh"]);
+    }
+
+    #[test]
+    fn an_approval_leaves_out_a_top_it_cannot_place() {
+        // a program that ran the request directly: the one above it is shown
+        // and not approved, since other sessions may share it
+        assert_eq!(covered(&["ssh", "git", "bash"]), ["ssh", "git"]);
+        assert_eq!(
+            covered(&["ssh", "git", "codex", "Orca Agents"]),
+            ["ssh", "git", "codex"]
+        );
+        // nothing to leave out
+        assert_eq!(covered(&["ssh"]), ["ssh"]);
+    }
+
     #[test]
     fn a_shell_is_not_a_program_to_approve() {
         for shell in ["sh", "bash", "fish", "zsh", "-fish", "-bash"] {
             assert!(super::is_shell(shell), "{shell}");
         }
-        for program in ["ssh", "git", "codex", "pi", "python3.14", "tmux"] {
+        for program in ["ssh", "git", "codex", "pi", "python3.14"] {
             assert!(!super::is_shell(program), "{program}");
+        }
+        for multiplexer in ["tmux", "screen", "zellij", "-tmux"] {
+            assert!(super::is_multiplexer(multiplexer), "{multiplexer}");
+            assert!(!super::is_shell(multiplexer), "{multiplexer}");
         }
     }
 
