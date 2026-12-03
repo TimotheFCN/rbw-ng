@@ -54,10 +54,11 @@ impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
         &mut self,
         socket: &tokio::net::UnixStream,
     ) -> impl ssh_agent_lib::agent::Session {
+        let chain = crate::peer::describe_chain(socket);
         SshSession {
             state: self.state.clone(),
-            chain: crate::peer::describe_chain(socket),
-            programs: crate::peer::chain(socket),
+            programs: chain.ids(),
+            chain,
         }
     }
 }
@@ -124,6 +125,11 @@ impl SshSession {
             );
             return Ok(());
         }
+        // an approval answers with nothing, so say what is being asked
+        log::info!(
+            "asking to sign with \"{description}\" for {}",
+            self.chain.one_line()
+        );
         self.ask(&description).await.map_err(|e| {
             log::warn!("refused to sign with \"{description}\": {e:#}");
             ssh_agent_lib::error::AgentError::Other(e.into())

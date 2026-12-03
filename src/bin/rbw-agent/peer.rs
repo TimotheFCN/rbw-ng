@@ -22,11 +22,14 @@ fn peer_pid(socket: &tokio::net::UnixStream) -> Option<libc::pid_t> {
 pub struct Step {
     pub name: String,
     pub pid: libc::pid_t,
+    // what an approval would cover this program by, when the kernel says:
+    // it answers with an identity only for a process of the agent's own user
+    id: Option<Id>,
 }
 
-// The programs behind a sign request: the ones an approval covers (see
-// chain), and where the request came from when the kernel lets the agent
-// name a program above them, such as the terminal that started the session.
+// The programs behind a sign request: the ones an approval covers, and
+// where the request came from when the kernel lets the agent name a program
+// above them, such as the terminal that started the session.
 pub struct Chain {
     covered: Vec<Step>,
     started_from: Option<String>,
@@ -39,6 +42,11 @@ impl Chain {
 
     pub fn started_from(&self) -> Option<&str> {
         self.started_from.as_deref()
+    }
+
+    // What an approval for this request covers.
+    pub fn ids(&self) -> Vec<Id> {
+        self.covered.iter().filter_map(|step| step.id).collect()
     }
 
     // For the log: the same chain on one line.
@@ -62,41 +70,6 @@ impl Chain {
     }
 }
 
-// The chain a prompt shows, for the processes behind a request.
-pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
-    let Some(pid) = peer_pid(socket) else {
-        return Chain {
-            covered: Vec::new(),
-            started_from: None,
-        };
-    };
-    // what an approval would cover, and how many of the named programs that
-    // is: the two walks start with the same programs and end together
-    // wherever the kernel stops answering for an approval's identity
-    let covered_len = covered_ids(pid).len();
-    let named = named_chain_from(pid);
-    let steps = |slice: &[(String, libc::pid_t)]| -> Vec<Step> {
-        slice
-            .iter()
-            .map(|(name, pid)| Step {
-                name: printable(name, MAX_NAME_CHARS),
-                pid: *pid,
-            })
-            .collect()
-    };
-    // a request the agent can't pin down any program for is still worth
-    // showing, though an approval of it cannot last
-    let (covered, rest) = named.split_at(covered_len.min(named.len()));
-    Chain {
-        covered: steps(covered),
-        // the programs above the covered ones started the line: name the one
-        // at the top, which is the program the person started
-        started_from: rest
-            .last()
-            .map(|(name, _)| printable(name, MAX_NAME_CHARS)),
-    }
-}
-
 // Identifies a running process beyond the kernel reusing its pid, by the
 // pid together with when the process started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,63 +85,87 @@ impl Id {
     }
 }
 
-// The programs that asked for a signature: the one that connected, then its
-// parent, grandparent and so on back to the program that started the line.
-//
-// An approval covers the whole chain, because the program that makes the
-// request is an `ssh` that runs once per connection: approving it alone
-// would leave a program that runs one ssh after another, such as git inside
-// an agent, asking every time.
-pub fn chain(socket: &tokio::net::UnixStream) -> Vec<Id> {
-    peer_pid(socket).map_or_else(Vec::new, covered_ids)
-}
-
-// The programs an approval covers: the ones that asked, but not the program
-// that an unreadable ancestor started. A terminal keeps a root-owned
-// process between itself and the shell, and what an approval is for is the
-// programs that ran under that shell, not the shell that ran them: a shell
-// outlives every command in it, so covering it would cover all of them.
-fn covered_ids(pid: libc::pid_t) -> Vec<Id> {
-    let walk = chain_from(pid);
-    let mut ids = walk.ids;
-    // a request made straight from the shell still has one program to name
-    if walk.crossed_user && ids.len() > 1 {
-        ids.pop();
+// The chain a prompt shows, for the processes behind a request.
+pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
+    let Some(pid) = peer_pid(socket) else {
+        return Chain {
+            covered: Vec::new(),
+            started_from: None,
+        };
+    };
+    let mut steps = walk(pid);
+    // what the agent can identify is what an approval can cover
+    let mut covered_len =
+        steps.iter().take_while(|step| step.id.is_some()).count();
+    // a shell outlives every command run in it, so an approval covers the
+    // programs that ran under one, not the shell itself. A session can have
+    // more than one, as a terminal's own setup runs a script with a shell
+    // before handing over to the session's.
+    while covered_len > 1 {
+        match steps.get(covered_len - 1) {
+            Some(step) if is_shell(&step.name) => covered_len -= 1,
+            _ => break,
+        }
     }
-    ids
+    // the programs above them started the line: name the one at the top,
+    // which is the program the person started
+    let started_from = steps
+        .get(covered_len..)
+        .and_then(<[Step]>::last)
+        .map(|step| step.name.clone());
+    steps.truncate(covered_len);
+    Chain {
+        covered: steps,
+        started_from,
+    }
 }
 
-// A walk back from a process, with why it stopped.
-struct Walk {
-    ids: Vec<Id>,
-    // it stopped at a process it could not read, so the last program is the
-    // one the process it stopped at started
-    crossed_user: bool,
+// The shells a session runs in.
+fn is_shell(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('-'),
+        "ash"
+            | "bash"
+            | "csh"
+            | "dash"
+            | "elvish"
+            | "fish"
+            | "ksh"
+            | "mksh"
+            | "nu"
+            | "pwsh"
+            | "sh"
+            | "tcsh"
+            | "xonsh"
+            | "yash"
+            | "zsh"
+    )
 }
 
-// Walks up while it can still read each parent. It stops at a process of
-// another user, which the kernel doesn't report to a process without an
-// entitlement -- the root-owned /usr/bin/login that a terminal keeps
-// between itself and the shell is one -- and at one that has exited.
-fn chain_from(pid: libc::pid_t) -> Walk {
-    let mut ids = Vec::new();
+// Walks up while it can still name each parent. The long form of the
+// process info carries the identity an approval needs, and only a process
+// of the agent's own user is answered with it; the short form is answered
+// for any process, so the chain keeps going across the root-owned process a
+// terminal keeps between itself and the shell, and reaches the terminal.
+fn walk(pid: libc::pid_t) -> Vec<Step> {
+    let mut steps = Vec::new();
     let mut next = Some(pid);
-    let mut crossed_user = false;
     while let Some(pid) = next {
         // a line of parents this long did not come from one person's session
-        if ids.len() == MAX_CHAIN_LEN {
+        if steps.len() == MAX_CHAIN_LEN {
             break;
         }
-        let Some(info) = process_info(pid) else {
-            // the parent was there for the kernel to name a pid, but not to
-            // describe: it belongs to another user
-            crossed_user = !ids.is_empty();
+        let Some((name, parent, id)) = step_info(pid) else {
             break;
         };
-        next = info.parent;
-        ids.push(info.id);
+        next = parent;
+        steps.push(Step {
+            name: printable(&name, MAX_NAME_CHARS),
+            pid,
+            id,
+        });
     }
-    Walk { ids, crossed_user }
+    steps
 }
 
 // The name of a running process, as the kernel has it.
@@ -263,30 +260,6 @@ fn c_chars_to_string(chars: &[libc::c_char]) -> Option<String> {
         .map(|&c| c.to_ne_bytes()[0])
         .collect();
     String::from_utf8(bytes).ok()
-}
-
-// Walks the parents of a process, naming every one it can, including the
-// ones of another user: the kernel answers the short form of the process
-// info for any process, and the long form only for one of the agent's own
-// user (see chain_from). The names are the ones the kernel keeps, which are
-// what a person recognises.
-#[cfg(target_os = "macos")]
-fn named_chain_from(pid: libc::pid_t) -> Vec<(String, libc::pid_t)> {
-    let mut named = Vec::new();
-    let mut next = Some(pid);
-    while let Some(pid) = next {
-        if named.len() == MAX_CHAIN_LEN {
-            break;
-        }
-        let Some((name, parent)) = short_info(pid) else {
-            break;
-        };
-        next = parent;
-        // the kernel's name is the executable, which says little about a
-        // program that runs on an interpreter
-        named.push((program_name(pid).unwrap_or(name), pid));
-    }
-    named
 }
 
 // What the program was run as, which is what a person recognises, and the
@@ -485,23 +458,6 @@ fn parse_proc_stat(stat: &str) -> Option<(String, Option<libc::pid_t>, u64)> {
     Some((name, parent, started))
 }
 
-#[cfg(target_os = "linux")]
-fn named_chain_from(pid: libc::pid_t) -> Vec<(String, libc::pid_t)> {
-    let mut named = Vec::new();
-    let mut next = Some(pid);
-    while let Some(pid) = next {
-        if named.len() == MAX_CHAIN_LEN {
-            break;
-        }
-        let Some(info) = process_info(pid) else {
-            break;
-        };
-        next = info.parent;
-        named.push((program_name(pid).unwrap_or(info.name), pid));
-    }
-    named
-}
-
 // The arguments a process was started with, from /proc/<pid>/cmdline, which
 // holds them NUL separated.
 #[cfg(target_os = "linux")]
@@ -521,12 +477,40 @@ fn arguments(_pid: libc::pid_t) -> Vec<String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn named_chain_from(_pid: libc::pid_t) -> Vec<(String, libc::pid_t)> {
-    Vec::new()
+fn process_info(_pid: libc::pid_t) -> Option<Info> {
+    None
+}
+
+// The name, the parent and, when the kernel says, the identity of a
+// process. macOS only answers the long form, which carries the identity,
+// for a process of the agent's own user.
+#[cfg(target_os = "macos")]
+fn step_info(
+    pid: libc::pid_t,
+) -> Option<(String, Option<libc::pid_t>, Option<Id>)> {
+    if let Some(info) = process_info(pid) {
+        // the kernel's name is the executable, which says little about a
+        // program that runs on an interpreter
+        let name = program_name(pid).unwrap_or(info.name);
+        return Some((name, info.parent, Some(info.id)));
+    }
+    let (name, parent) = short_info(pid)?;
+    Some((program_name(pid).unwrap_or(name), parent, None))
+}
+
+#[cfg(target_os = "linux")]
+fn step_info(
+    pid: libc::pid_t,
+) -> Option<(String, Option<libc::pid_t>, Option<Id>)> {
+    let info = process_info(pid)?;
+    let name = program_name(pid).unwrap_or(info.name);
+    Some((name, info.parent, Some(info.id)))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn process_info(_pid: libc::pid_t) -> Option<Info> {
+fn step_info(
+    _pid: libc::pid_t,
+) -> Option<(String, Option<libc::pid_t>, Option<Id>)> {
     None
 }
 
@@ -562,14 +546,16 @@ mod tests {
             .unwrap();
         let child_pid = libc::pid_t::try_from(child.id()).unwrap();
         let own_pid = libc::pid_t::try_from(std::process::id()).unwrap();
-        let chain = super::chain_from(child_pid).ids;
+        let chain = super::walk(child_pid);
         let child_id = super::process_info(child_pid).map(|info| info.id);
         let own_id = super::process_info(own_pid).map(|info| info.id);
         let _ = child.kill();
         let _ = child.wait();
 
-        assert_eq!(chain.first().copied(), child_id);
-        assert!(chain.contains(&own_id.unwrap()), "{chain:?}");
+        assert_eq!(chain.first().map(|step| step.pid), Some(child_pid));
+        let ids: Vec<_> = chain.iter().filter_map(|step| step.id).collect();
+        assert!(ids.contains(&child_id.unwrap()), "{ids:?}");
+        assert!(ids.contains(&own_id.unwrap()), "{ids:?}");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -578,25 +564,28 @@ mod tests {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
         let pid = libc::pid_t::try_from(std::process::id()).unwrap();
         let own_id = super::process_info(pid).unwrap().id;
-        assert_eq!(super::chain(&a).first().copied(), Some(own_id));
+        assert_eq!(
+            super::describe_chain(&a).ids().first().copied(),
+            Some(own_id)
+        );
     }
 
     #[test]
     fn a_process_that_is_not_running_has_no_chain() {
-        assert!(super::chain_from(libc::pid_t::MAX).ids.is_empty());
+        assert!(super::walk(libc::pid_t::MAX).is_empty());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn own_process_description_names_the_parent() {
         let pid = libc::pid_t::try_from(std::process::id()).unwrap();
-        let named = super::named_chain_from(pid);
-        assert_eq!(named.first().map(|(_, pid)| *pid), Some(pid));
+        let steps = super::walk(pid);
+        assert_eq!(steps.first().map(|step| step.pid), Some(pid));
         if super::process_info(pid).unwrap().parent.is_none() {
             // run directly under pid 1, so there is no parent to name
             return;
         }
-        assert!(named.len() > 1, "{named:?}");
+        assert!(steps.len() > 1);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -608,6 +597,16 @@ mod tests {
         let one_line = chain.one_line();
         let asking = one_line.split(" <- ").next().unwrap();
         assert!(asking.ends_with(&format!("({pid})")), "{one_line}");
+    }
+
+    #[test]
+    fn a_shell_is_not_a_program_to_approve() {
+        for shell in ["sh", "bash", "fish", "zsh", "-fish", "-bash"] {
+            assert!(super::is_shell(shell), "{shell}");
+        }
+        for program in ["ssh", "git", "codex", "pi", "python3.14"] {
+            assert!(!super::is_shell(program), "{program}");
+        }
     }
 
     #[test]
