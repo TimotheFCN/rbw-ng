@@ -211,7 +211,7 @@ async fn with_timeout<T>(
 // Longest text, once escaped, sent as the argument of one Assuan command.
 // Assuan lines are limited to 1000 bytes, including the command name and
 // the newline.
-const MAX_ASSUAN_ARGUMENT: usize = 900;
+pub const MAX_ASSUAN_ARGUMENT: usize = 900;
 
 // Escapes text for an Assuan command line. A newline would end the command
 // and let the rest of the text run as another command, and pinentry decodes

@@ -100,15 +100,18 @@ pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
     // what the agent can identify is what an approval can cover
     let mut covered_len =
         steps.iter().take_while(|step| step.id.is_some()).count();
-    // a shell outlives every command run in it, so an approval covers the
-    // programs that ran under one, not the shell itself. A session can have
-    // more than one, as a terminal's own setup runs a script with a shell
-    // before handing over to the session's.
-    while covered_len > 1 {
-        match steps.get(covered_len - 1) {
-            Some(step) if runs_a_session(&step.name) => covered_len -= 1,
-            _ => break,
-        }
+    // a session's shell outlives every command run in it, and whatever
+    // started that shell -- a terminal, a multiplexer, a service -- keeps
+    // more than one session: an approval covers the programs that ran under
+    // the shell and stops there. Cutting at the highest shell rather than at
+    // one at the end is what keeps a multiplexer out when the shell under it
+    // is not the one that started this request, as with a shell that a
+    // program runs a command through.
+    if let Some(shell) = steps[..covered_len]
+        .iter()
+        .rposition(|step| is_shell(&step.name))
+    {
+        covered_len = shell;
     }
     // the prompt can only show so much, and what it can't show is not
     // covered either: what the person approves is what they see
@@ -124,14 +127,6 @@ pub fn describe_chain(socket: &tokio::net::UnixStream) -> Chain {
         covered: steps,
         started_from,
     }
-}
-
-// Whether a program is one a session runs under rather than in: a shell, or
-// a multiplexer that keeps several of them. They outlive every command run
-// in them, and more than one session can share one, so an approval covers
-// the programs that ran under them and not them.
-fn runs_a_session(name: &str) -> bool {
-    is_shell(name) || is_multiplexer(name)
 }
 
 // The shells a session runs in.
@@ -153,13 +148,6 @@ fn is_shell(name: &str) -> bool {
             | "xonsh"
             | "yash"
             | "zsh"
-    )
-}
-
-fn is_multiplexer(name: &str) -> bool {
-    matches!(
-        name.trim_start_matches('-'),
-        "abduco" | "dtach" | "dvtm" | "screen" | "tmux" | "zellij"
     )
 }
 
@@ -483,7 +471,7 @@ fn parse_proc_stat(stat: &str) -> Option<(String, Option<libc::pid_t>, u64)> {
         .parse::<libc::pid_t>()
         .ok()
         .filter(|&ppid| ppid > 1);
-    // starttime is the 20th field after the name, counting from 0
+    // starttime is the 20th field of the file, counting from 1
     let started = fields.nth(17)?.parse().ok()?;
     Some((name, parent, started))
 }
@@ -630,15 +618,12 @@ mod tests {
     }
 
     #[test]
-    fn a_session_container_is_not_a_program_to_approve() {
-        for container in [
-            "sh", "bash", "fish", "zsh", "-fish", "-bash", "tmux", "screen",
-            "zellij",
-        ] {
-            assert!(super::runs_a_session(container), "{container}");
+    fn a_shell_is_not_a_program_to_approve() {
+        for shell in ["sh", "bash", "fish", "zsh", "-fish", "-bash"] {
+            assert!(super::is_shell(shell), "{shell}");
         }
-        for program in ["ssh", "git", "codex", "pi", "python3.14"] {
-            assert!(!super::runs_a_session(program), "{program}");
+        for program in ["ssh", "git", "codex", "pi", "python3.14", "tmux"] {
+            assert!(!super::is_shell(program), "{program}");
         }
     }
 
@@ -694,6 +679,8 @@ mod tests {
         assert!(super::parse_procargs(&1i32.to_ne_bytes()).is_empty());
     }
 
+    // A /proc/<pid>/stat line from the fields this reads, with filler for
+    // the ones it skips and a start time.
     // A /proc/<pid>/stat line from the fields this reads, with filler for
     // the ones it skips and a start time.
     fn stat_line(fields: &str, started: u64) -> String {

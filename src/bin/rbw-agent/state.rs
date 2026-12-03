@@ -64,6 +64,10 @@ struct SshApproval {
 #[derive(Default)]
 pub struct SshApprovals {
     given: Vec<SshApproval>,
+    // counted up whenever the approvals are dropped, so that a prompt that
+    // was already up cannot put one back: what it approves is a moment that
+    // has passed
+    generation: u64,
 }
 
 impl SshApprovals {
@@ -81,10 +85,25 @@ impl SshApprovals {
         })
     }
 
+    // For a prompt: what the approvals are at the moment it is shown.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     // Remembers that the person approved a signature with this key for these
-    // programs.
-    pub fn add(&mut self, key: &str, programs: &[crate::peer::Id]) {
+    // programs, unless the approvals were dropped since the prompt went up.
+    // Returns whether it was kept.
+    pub fn add(
+        &mut self,
+        generation: u64,
+        key: &str,
+        programs: &[crate::peer::Id],
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
         self.add_for(key, programs, SSH_APPROVAL_TTL);
+        true
     }
 
     fn add_for(
@@ -106,9 +125,11 @@ impl SshApprovals {
         self.given.retain(|approval| !approval.until.passed());
     }
 
-    // The vault locked, so there is nothing left to sign with.
+    // The vault locked, so there is nothing left to sign with, and a prompt
+    // that is up now has nothing left to approve.
     pub fn clear(&mut self) {
         self.given.clear();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -465,7 +486,7 @@ mod test {
         let mut approvals = SshApprovals::default();
         assert!(!approvals.allows(key, &[ssh, shell, agent]));
 
-        approvals.add(key, &[ssh, shell, agent]);
+        approvals.add(approvals.generation(), key, &[ssh, shell, agent]);
         assert!(approvals.allows(key, &[ssh, shell, agent]));
         // the next connection, from the same programs, is the point of it
         assert!(approvals.allows(key, &[Id::new(11, 1), shell, agent]));
@@ -477,6 +498,20 @@ mod test {
         // the vault locked, so nothing is left to sign with
         approvals.clear();
         assert!(!approvals.allows(key, &[ssh, shell, agent]));
+    }
+
+    #[test]
+    fn an_approval_given_before_the_drop_is_not_kept() {
+        let key = "yzd-first";
+        let programs = [Id::new(10, 1)];
+        let mut approvals = SshApprovals::default();
+        let asked_at = approvals.generation();
+
+        // the vault locked, or ssh_confirm went off and on, while the
+        // prompt was up
+        approvals.clear();
+        assert!(!approvals.add(asked_at, key, &programs));
+        assert!(!approvals.allows(key, &programs));
     }
 
     #[test]
