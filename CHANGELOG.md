@@ -20,6 +20,16 @@
   organizations and collections as JSON, each collection with the
   account's `readOnly`, `hidePasswords` and `manage`, for programs that
   show or pick them.
+* Entries can be created in an organization: `rbw add` and `rbw generate`
+  take `--org` with one `--collection` or more, and `rbw item create` an
+  item with `organizationId` and `collectionIds`. The entry is encrypted
+  with the organization's key. It must go in one collection at least, and
+  `rbw` refuses a collection that the account can only read, as well as a
+  name that more than one organization or collection of the organization
+  has; their ids tell them apart. `rbw generate` with a name prints the
+  password once the entry is encrypted for where it goes, so that a
+  password it can't save isn't shown (Arthur Andersen, doy/rbw#379; Lars
+  Karlslund proposed the same in doy/rbw#390).
 
 ## [1.20.0] - 2026-12-01
 

@@ -251,9 +251,11 @@ They print the entry as the server saved it, without secrets. They save:
   public key and the fingerprint are taken from it;
 * custom fields.
 
-Other keys, such as `id`, `object` or `collectionIds`, are ignored. `edit`
-replaces each of the values above, so send the whole entry: a missing password
-removes it, except for `favorite`, which stays as it is when it is left out.
+Other keys, such as `id` or `object`, are ignored, and so is
+`collectionIds`, except when `create` makes an entry in an organization
+(below). `edit` replaces each of the values above, so send the whole entry: a
+missing password removes it, except for `favorite`, which stays as it is when
+it is left out.
 An edit that changes the password moves the old one into the history, as the
 official clients do. It keeps what `rbw` doesn't save, such as passkeys and
 attachments. If the entry changed on the server since the `revisionDate` of
@@ -267,10 +269,21 @@ again.
 Entries shared through an organization are read, edited and deleted like the
 others; an edit keeps the entry's `organizationId`, also when the item on stdin
 leaves the key out. An `organizationId` that is there, `null` included, must be
-the entry's. These aren't supported
-yet:
+the entry's.
 
-* creating an entry in an organization, or moving one into or out of it;
+`create` makes an entry in an organization when the item has its
+`organizationId`, and puts it in the collections of `collectionIds`, ids from
+`rbw collection list`. Its values are encrypted with the organization's key.
+As in the official clients, it must go in one collection at least, which
+fails with `invalid_input` otherwise. An organization or a collection that
+`rbw` doesn't know, or a collection of another organization, fails with
+`not_found`, and a collection that is `readOnly` for the account with
+`forbidden`. An organization or collection made since the last sync is
+known after `rbw sync`.
+
+These aren't supported yet:
+
+* moving an entry into or out of an organization;
 * saving passkeys (`login.fido2Credentials`).
 
 ### Entries that ask for the master password again

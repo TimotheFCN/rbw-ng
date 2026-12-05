@@ -195,6 +195,169 @@ pub fn find_collections<'a>(
     Ok(found)
 }
 
+// What a name stands for when it must be one thing only.
+fn only<'a, T>(
+    found: &[&'a T],
+    kind: &str,
+    given: &str,
+    id: fn(&T) -> &str,
+) -> anyhow::Result<&'a T> {
+    match found {
+        [one] => Ok(one),
+        _ => Err(coded(
+            ErrorCode::InvalidInput,
+            format!(
+                "{} {kind}s are named '{given}'; give the id of one: {}",
+                found.len(),
+                found
+                    .iter()
+                    .map(|item| id(item))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
+// Where a new entry goes in an organization: the organization, and the
+// collections of it that the entry is in.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Target {
+    pub org_id: String,
+    pub collection_ids: Vec<String>,
+}
+
+impl Target {
+    pub fn in_organization(&self) -> rbw::api::InOrganization<'_> {
+        rbw::api::InOrganization {
+            org_id: &self.org_id,
+            collection_ids: &self.collection_ids,
+        }
+    }
+}
+
+// The organization and collections that names or ids given on the command
+// line stand for. Each must stand for one only.
+pub fn target(
+    db: &rbw::db::Db,
+    names: &Names,
+    org: &str,
+    collections: &[String],
+    ignore_case: bool,
+) -> anyhow::Result<Target> {
+    let org = only(
+        &find_orgs(db, org, ignore_case)?,
+        "organization",
+        org,
+        |org| &org.id,
+    )?;
+    let org_ids = std::iter::once(org.id.as_str()).collect();
+    let collection_ids = collections
+        .iter()
+        .map(|given| {
+            only(
+                &find_collections(
+                    db,
+                    names,
+                    Some(&org_ids),
+                    given,
+                    ignore_case,
+                )?,
+                "collection",
+                given,
+                |collection| &collection.id,
+            )
+            .map(|collection| collection.id.clone())
+        })
+        .collect::<anyhow::Result<_>>()?;
+    writable_target(db, names, &org.id, collection_ids)
+}
+
+// The organization and collections that ids from a program stand for.
+pub fn target_by_ids(
+    db: &rbw::db::Db,
+    org_id: &str,
+    collection_ids: &[String],
+) -> anyhow::Result<Target> {
+    let org = db
+        .organizations
+        .iter()
+        .find(|org| org.id.eq_ignore_ascii_case(org_id))
+        .ok_or_else(|| {
+            coded(ErrorCode::NotFound, format!("no organization {org_id}"))
+        })?;
+    let collection_ids = collection_ids
+        .iter()
+        .map(|id| {
+            db.collections
+                .iter()
+                .find(|collection| {
+                    collection.org_id == org.id
+                        && collection.id.eq_ignore_ascii_case(id)
+                })
+                .map(|collection| collection.id.clone())
+                .ok_or_else(|| {
+                    coded(
+                        ErrorCode::NotFound,
+                        format!(
+                            "no collection {id} in organization {}",
+                            org.id
+                        ),
+                    )
+                })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    writable_target(db, &Names::default(), &org.id, collection_ids)
+}
+
+fn collection_label(
+    names: &Names,
+    collection: &rbw::db::Collection,
+) -> String {
+    names
+        .collection(&collection.id)
+        .map_or_else(|| collection.id.clone(), |name| format!("'{name}'"))
+}
+
+// An entry in an organization must be in one of its collections at least,
+// as the official clients require, and the account can only add entries to
+// collections it can write in.
+fn writable_target(
+    db: &rbw::db::Db,
+    names: &Names,
+    org_id: &str,
+    mut collection_ids: Vec<String>,
+) -> anyhow::Result<Target> {
+    let mut seen = HashSet::new();
+    collection_ids.retain(|id| seen.insert(id.clone()));
+    if collection_ids.is_empty() {
+        return Err(coded(
+            ErrorCode::InvalidInput,
+            "an entry in an organization must be in one of its collections \
+             at least",
+        ));
+    }
+    for id in &collection_ids {
+        if let Some(collection) = db
+            .collections
+            .iter()
+            .find(|collection| &collection.id == id && collection.read_only)
+        {
+            return Err(coded(
+                ErrorCode::Forbidden,
+                format!(
+                    "the collection {} is read-only for this account",
+                    collection_label(names, collection)
+                ),
+            ));
+        }
+    }
+    Ok(Target {
+        org_id: org_id.to_string(),
+        collection_ids,
+    })
+}
+
 // The entries that --org and --collection leave: those in one of the
 // organizations, and in one of the collections, that they stand for. A
 // name that two organizations or collections share stands for both, so
@@ -437,6 +600,75 @@ pub mod test {
         assert!(error.to_string().contains("no collections"), "{error}");
         // a name that can't be decrypted matches nothing
         assert!(find(None, "", false).is_err());
+    }
+
+    #[test]
+    fn a_new_entry_goes_in_one_organization_and_writable_collections() {
+        let db = db();
+        let names = names(&db);
+        let target = |org: &str, collections: &[&str]| {
+            let collections: Vec<String> =
+                collections.iter().map(|c| (*c).to_string()).collect();
+            super::target(&db, &names, org, &collections, false)
+        };
+        let ids = |ids: &[&str]| -> Vec<String> {
+            ids.iter().map(|id| (*id).to_string()).collect()
+        };
+        assert_eq!(
+            target("Family", &["Shared", "c5", "c1"]).unwrap(),
+            Target {
+                org_id: "o1".to_string(),
+                collection_ids: ids(&["c1", "c5"]),
+            }
+        );
+        assert_eq!(
+            target("o2", &["c3"]).unwrap().collection_ids,
+            ids(&["c3"])
+        );
+        let code = |result: anyhow::Result<Target>| {
+            rbw::error::code(&result.unwrap_err())
+        };
+        // two organizations, or two of its collections, have this name
+        assert_eq!(
+            code(target("Work", &["Shared"])),
+            ErrorCode::InvalidInput
+        );
+        let error = target("o2", &["Shared"]).unwrap_err();
+        assert_eq!(rbw::error::code(&error), ErrorCode::InvalidInput);
+        assert!(error.to_string().contains("c3, c4"), "{error}");
+        // none at all
+        assert_eq!(code(target("Family", &[])), ErrorCode::InvalidInput);
+        assert_eq!(code(target("Nope", &["Shared"])), ErrorCode::NotFound);
+        // another organization's collection
+        assert_eq!(code(target("Family", &["c3"])), ErrorCode::NotFound);
+        let error = target("Family", &["Shared", "Read only"]).unwrap_err();
+        assert_eq!(rbw::error::code(&error), ErrorCode::Forbidden);
+        assert!(error.to_string().contains("'Read only'"), "{error}");
+    }
+
+    #[test]
+    fn programs_name_organizations_and_collections_by_id() {
+        let db = db();
+        assert_eq!(
+            target_by_ids(&db, "O1", &["C5".to_string()]).unwrap(),
+            Target {
+                org_id: "o1".to_string(),
+                collection_ids: vec!["c5".to_string()],
+            }
+        );
+        let code = |org: &str, collections: &[&str]| {
+            let collections: Vec<String> =
+                collections.iter().map(|c| (*c).to_string()).collect();
+            rbw::error::code(
+                &target_by_ids(&db, org, &collections).unwrap_err(),
+            )
+        };
+        assert_eq!(code("Family", &["c1"]), ErrorCode::NotFound);
+        assert_eq!(code("o1", &["Shared"]), ErrorCode::NotFound);
+        assert_eq!(code("o1", &["c3"]), ErrorCode::NotFound);
+        assert_eq!(code("o9", &["c1"]), ErrorCode::NotFound);
+        assert_eq!(code("o1", &[]), ErrorCode::InvalidInput);
+        assert_eq!(code("o1", &["c1", "c2"]), ErrorCode::Forbidden);
     }
 
     #[test]

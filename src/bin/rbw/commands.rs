@@ -1718,6 +1718,8 @@ pub fn add(
     username: Option<&str>,
     uris: &[(String, Option<rbw::api::UriMatchType>)],
     folder: Option<&str>,
+    org: Option<&str>,
+    collections: &[String],
     secure_note: bool,
     fields: &[(String, String, rbw::api::FieldType)],
 ) -> anyhow::Result<()> {
@@ -1737,10 +1739,18 @@ pub fn add(
     let mut access_token = db.access_token.as_ref().unwrap().clone();
     let mut refresh_token = db.refresh_token.as_ref().unwrap().clone();
 
-    let name = crate::actions::encrypt(name, None, None)?;
+    // before the editor opens, so that what the person types isn't lost
+    let target = org
+        .map(|org| new_entry_target(&db, org, collections))
+        .transpose()?;
+    // the values of an entry in an organization are encrypted with the
+    // organization's key
+    let org_id = target.as_ref().map(|target| target.org_id.as_str());
+
+    let name = crate::actions::encrypt(name, None, org_id)?;
 
     let username = username
-        .map(|username| crate::actions::encrypt(username, None, None))
+        .map(|username| crate::actions::encrypt(username, None, org_id))
         .transpose()?;
 
     let (password, notes) = if secure_note {
@@ -1752,14 +1762,14 @@ pub fn add(
         parse_editor(&rbw::edit::edit("", HELP_PW)?)
     };
     let password = password
-        .map(|password| crate::actions::encrypt(&password, None, None))
+        .map(|password| crate::actions::encrypt(&password, None, org_id))
         .transpose()?;
     let notes = notes
-        .map(|notes| crate::actions::encrypt(&notes, None, None))
+        .map(|notes| crate::actions::encrypt(&notes, None, org_id))
         .transpose()?;
     let uris: Vec<_> = uris
         .iter()
-        .map(|(uri, match_type)| encrypt_uri(uri, *match_type, None, None))
+        .map(|(uri, match_type)| encrypt_uri(uri, *match_type, None, org_id))
         .collect::<anyhow::Result<_>>()?;
 
     let fields: Vec<_> = fields
@@ -1767,12 +1777,14 @@ pub fn add(
         .map(|(field_name, value, ty)| {
             Ok(rbw::db::Field {
                 ty: Some(*ty),
-                name: Some(crate::actions::encrypt(field_name, None, None)?),
+                name: Some(crate::actions::encrypt(
+                    field_name, None, org_id,
+                )?),
                 // the official clients store an empty value as null
                 value: if value.is_empty() {
                     None
                 } else {
-                    Some(crate::actions::encrypt(value, None, None)?)
+                    Some(crate::actions::encrypt(value, None, org_id)?)
                 },
                 linked_id: None,
             })
@@ -1823,10 +1835,22 @@ pub fn add(
         notes.as_deref(),
         folder_id.as_deref(),
         false,
+        target.as_ref().map(crate::orgs::Target::in_organization),
     )?;
     after_server_write(written, |_| Ok(()))?;
 
     Ok(())
+}
+
+// The organization and collections that --org and --collection name for a
+// new entry.
+fn new_entry_target(
+    db: &rbw::db::Db,
+    org: &str,
+    collections: &[String],
+) -> anyhow::Result<crate::orgs::Target> {
+    let names = crate::orgs::Names::load(db, true)?;
+    crate::orgs::target(db, &names, org, collections, false)
 }
 
 // `rbw get --field` and `rbw edit --field` can't tell two custom fields with
@@ -1874,10 +1898,11 @@ pub fn generate(
     username: Option<&str>,
     uris: &[(String, Option<rbw::api::UriMatchType>)],
     folder: Option<&str>,
+    org: Option<&str>,
+    collections: &[String],
     options: &rbw::pwgen::Options,
 ) -> anyhow::Result<()> {
     let password = rbw::pwgen::pwgen(options)?;
-    println!("{password}");
 
     if let Some(name) = name {
         unlock()?;
@@ -1890,22 +1915,31 @@ pub fn generate(
             db = load_db()?;
         }
         let user_id = user_id(&db)?.to_string();
+        let target = org
+            .map(|org| new_entry_target(&db, org, collections))
+            .transpose()?;
         // unwrap is safe here because the call to unlock above is guaranteed
         // to populate these or error
         let mut access_token = db.access_token.as_ref().unwrap().clone();
         let mut refresh_token = db.refresh_token.as_ref().unwrap().clone();
 
-        let name = crate::actions::encrypt(name, None, None)?;
+        // the values of an entry in an organization are encrypted with
+        // the organization's key. they are encrypted before the password
+        // is shown, so that one that can't be saved where it was asked for
+        // isn't.
+        let org_id = target.as_ref().map(|target| target.org_id.as_str());
+        let name = crate::actions::encrypt(name, None, org_id)?;
         let username = username
-            .map(|username| crate::actions::encrypt(username, None, None))
+            .map(|username| crate::actions::encrypt(username, None, org_id))
             .transpose()?;
-        let password = crate::actions::encrypt(&password, None, None)?;
+        let encrypted = crate::actions::encrypt(&password, None, org_id)?;
         let uris: Vec<_> = uris
             .iter()
             .map(|(uri, match_type)| {
-                encrypt_uri(uri, *match_type, None, None)
+                encrypt_uri(uri, *match_type, None, org_id)
             })
             .collect::<anyhow::Result<_>>()?;
+        println!("{password}");
 
         let mut folder_id = None;
         if let Some(folder_name) = folder {
@@ -1938,7 +1972,7 @@ pub fn generate(
             &name,
             &rbw::db::EntryData::Login {
                 username,
-                password: Some(password),
+                password: Some(encrypted),
                 uris,
                 totp: None,
             },
@@ -1946,8 +1980,11 @@ pub fn generate(
             None,
             folder_id.as_deref(),
             false,
+            target.as_ref().map(crate::orgs::Target::in_organization),
         )?;
         after_server_write(written, |_| Ok(()))?;
+    } else {
+        println!("{password}");
     }
 
     Ok(())

@@ -1089,6 +1089,7 @@ fn cipher_req_data(data: &crate::db::EntryData) -> CipherReqData {
 
 fn ciphers_post_req(
     user_id: &str,
+    org_id: Option<&str>,
     name: &str,
     data: &crate::db::EntryData,
     fields: &[crate::db::Field],
@@ -1100,6 +1101,7 @@ fn ciphers_post_req(
     CiphersPostReq {
         ty: cipher_type(data),
         folder_id: folder_id.map(std::string::ToString::to_string),
+        organization_id: org_id.map(std::string::ToString::to_string),
         name: name.to_string(),
         notes: notes.map(std::string::ToString::to_string),
         login: data_req.login,
@@ -1251,6 +1253,11 @@ struct CiphersPostReq {
     ty: u32,
     #[serde(rename = "folderId")]
     folder_id: Option<String>,
+    #[serde(
+        rename = "organizationId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    organization_id: Option<String>,
     name: String,
     notes: Option<String>,
     login: Option<CipherLogin>,
@@ -1264,6 +1271,23 @@ struct CiphersPostReq {
     #[serde(rename = "encryptedFor")]
     encrypted_for: String,
     fields: Vec<CipherField>,
+}
+
+// A cipher created in an organization, with the collections it goes in.
+#[derive(serde::Serialize, Debug)]
+struct CiphersCreateReq {
+    cipher: CiphersPostReq,
+    #[serde(rename = "collectionIds")]
+    collection_ids: Vec<String>,
+}
+
+// Where a new cipher goes when it isn't the account's own: an organization,
+// and the collections of it that the cipher is in. Its values must be
+// encrypted with the organization's key.
+#[derive(Debug, Clone, Copy)]
+pub struct InOrganization<'a> {
+    pub org_id: &'a str,
+    pub collection_ids: &'a [String],
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -1949,15 +1973,31 @@ impl Client {
         notes: Option<&str>,
         folder_id: Option<&str>,
         favorite: bool,
+        org: Option<InOrganization>,
     ) -> Result<SavedCipher> {
         let req = ciphers_post_req(
-            user_id, name, data, fields, notes, folder_id, favorite,
+            user_id,
+            org.map(|org| org.org_id),
+            name,
+            data,
+            fields,
+            notes,
+            folder_id,
+            favorite,
         );
         let client = self.blocking_reqwest_client()?;
-        let res = client
-            .post(self.api_url("/ciphers"))
+        let req = if let Some(org) = org {
+            client.post(self.api_url("/ciphers/create")).json(
+                &CiphersCreateReq {
+                    cipher: req,
+                    collection_ids: org.collection_ids.to_vec(),
+                },
+            )
+        } else {
+            client.post(self.api_url("/ciphers")).json(&req)
+        };
+        let res = req
             .header("Authorization", format!("Bearer {access_token}"))
-            .json(&req)
             .send()
             .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
@@ -3360,6 +3400,7 @@ mod tests {
         }];
         let req = ciphers_post_req(
             "user-id",
+            None,
             "2.entry",
             &crate::db::EntryData::SecureNote,
             &fields,
@@ -3392,6 +3433,7 @@ mod tests {
 
         let req = ciphers_post_req(
             "user-id",
+            None,
             "2.entry",
             &crate::db::EntryData::Login {
                 username: Some("2.user".to_string()),
@@ -3426,6 +3468,28 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn a_cipher_for_an_organization_goes_with_its_collections() {
+        let req = CiphersCreateReq {
+            cipher: ciphers_post_req(
+                "user-id",
+                Some("org-id"),
+                "2.entry",
+                &crate::db::EntryData::SecureNote,
+                &[],
+                None,
+                None,
+                false,
+            ),
+            collection_ids: vec!["c1".to_string(), "c2".to_string()],
+        };
+        let req = serde_json::to_value(&req).unwrap();
+        assert_eq!(req["collectionIds"], serde_json::json!(["c1", "c2"]));
+        assert_eq!(req["cipher"]["organizationId"], "org-id");
+        assert_eq!(req["cipher"]["encryptedFor"], "user-id");
+        assert_eq!(req["cipher"]["name"], "2.entry");
     }
 
     #[test]

@@ -283,6 +283,21 @@ enum Opt {
         folder: Option<String>,
         #[arg(
             long,
+            requires = "collection",
+            help = "Organization (name or id) to create the entry in; \
+                needs --collection"
+        )]
+        org: Option<String>,
+        #[arg(
+            long,
+            requires = "org",
+            number_of_values = 1,
+            help = "Collection (name or id) of --org to put the entry in \
+                (may be repeated)"
+        )]
+        collection: Vec<String>,
+        #[arg(
+            long,
             conflicts_with_all = ["user", "uri"],
             help = "Create a secure note instead of a login; the editor \
                     contents (or stdin) are stored as the note"
@@ -346,6 +361,21 @@ enum Opt {
         uri: Vec<String>,
         #[arg(long, help = "Folder for the password entry")]
         folder: Option<String>,
+        #[arg(
+            long,
+            requires_all = ["name", "collection"],
+            help = "Organization (name or id) to create the entry in; \
+                needs --collection"
+        )]
+        org: Option<String>,
+        #[arg(
+            long,
+            requires = "org",
+            number_of_values = 1,
+            help = "Collection (name or id) of --org to put the entry in \
+                (may be repeated)"
+        )]
+        collection: Vec<String>,
         #[arg(
             long = "no-uppercase",
             help = "Generate a password without upper-case letters"
@@ -943,6 +973,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             user,
             uri,
             folder,
+            org,
+            collection,
             secure_note,
             field,
             hidden_field,
@@ -955,6 +987,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
                 .map(|uri| (uri.clone(), None))
                 .collect::<Vec<_>>(),
             folder.as_deref(),
+            org.as_deref(),
+            &collection,
             secure_note,
             &field
                 .into_iter()
@@ -970,6 +1004,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             user,
             uri,
             folder,
+            org,
+            collection,
             no_uppercase,
             no_lowercase,
             no_numbers,
@@ -1015,6 +1051,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
                     .map(|uri| (uri.clone(), None))
                     .collect::<Vec<_>>(),
                 folder.as_deref(),
+                org.as_deref(),
+                &collection,
                 &options,
             )
         }
@@ -1201,6 +1239,62 @@ mod test {
             &["rbw", "add", "entry", "user", "--secure-note"][..],
             &["rbw", "add", "entry", "--secure-note", "--uri", "x"][..],
             &["rbw", "add", "entry", "--field", "novalue"][..],
+        ] {
+            assert!(Opt::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn an_entry_in_an_organization_needs_a_collection() {
+        for args in [
+            &[
+                "rbw",
+                "add",
+                "x",
+                "--org",
+                "Family",
+                "--collection",
+                "Shared",
+            ][..],
+            &[
+                "rbw",
+                "add",
+                "x",
+                "--org",
+                "Family",
+                "--collection",
+                "Shared",
+                "--collection",
+                "Other",
+            ][..],
+            &[
+                "rbw",
+                "generate",
+                "12",
+                "x",
+                "--org",
+                "Family",
+                "--collection",
+                "Shared",
+            ][..],
+        ] {
+            assert!(Opt::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["rbw", "add", "x", "--org", "Family"][..],
+            &["rbw", "add", "x", "--collection", "Shared"][..],
+            &["rbw", "generate", "12", "x", "--org", "Family"][..],
+            &["rbw", "generate", "12", "x", "--collection", "Shared"][..],
+            // without a name, generate saves nothing
+            &[
+                "rbw",
+                "generate",
+                "12",
+                "--org",
+                "Family",
+                "--collection",
+                "Shared",
+            ][..],
         ] {
             assert!(Opt::try_parse_from(args).is_err(), "{args:?}");
         }

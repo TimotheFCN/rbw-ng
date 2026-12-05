@@ -186,6 +186,7 @@ pub fn add(
     notes: Option<&str>,
     folder_id: Option<&str>,
     favorite: bool,
+    org: Option<crate::api::InOrganization>,
 ) -> Result<(Option<RefreshedTokens>, crate::api::SavedCipher)> {
     with_exchange_refresh_token(access_token, refresh_token, |access_token| {
         add_once(
@@ -197,6 +198,7 @@ pub fn add(
             notes,
             folder_id,
             favorite,
+            org,
         )
     })
 }
@@ -210,6 +212,7 @@ fn add_once(
     notes: Option<&str>,
     folder_id: Option<&str>,
     favorite: bool,
+    org: Option<crate::api::InOrganization>,
 ) -> Result<crate::api::SavedCipher> {
     let (client, _) = api_client()?;
     client.add(
@@ -221,6 +224,7 @@ fn add_once(
         notes,
         folder_id,
         favorite,
+        org,
     )
 }
 
