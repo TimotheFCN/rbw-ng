@@ -230,10 +230,12 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
           cache: "false"
       - run: sw_vers && uname -m
+      # Security keys too, which the static Linux builds can't have (see
+      # the fido2 feature in Cargo.toml).
       - name: Build
         run: |
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked --target "$target"
+            cargo build --release --locked --features fido2 --target "$target"
           done
       - name: Check the binaries
         run: |

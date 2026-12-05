@@ -40,6 +40,27 @@ impl Sock {
             .context("failed to read message from socket")?;
         Ok(serde_json::from_slice(&line).map_err(|e| unparsable(&line, &e)))
     }
+
+    // Returns once the client hangs up, such as a program that gave up
+    // waiting. A client sends nothing after its request, so whatever else
+    // comes is dropped.
+    #[cfg(feature = "fido2")]
+    pub async fn closed(&self) {
+        let Self(sock) = self;
+        let mut byte = [0; 1];
+        loop {
+            if sock.readable().await.is_err() {
+                return;
+            }
+            match sock.try_read(&mut byte) {
+                Ok(0) => return,
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => {
+                    return
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 // Reads a request, the one line a client sends, into memory that is wiped
