@@ -109,6 +109,8 @@ fn real_main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info"),
     )
+    // the security key crate logs a hash of the PIN when tracing
+    .filter_module("authenticator", log::LevelFilter::Warn)
     .init();
 
     rbw::dirs::check_profile()?;

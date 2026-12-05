@@ -312,12 +312,13 @@ pub struct DecryptItem {
 }
 
 // A two-step login code. Without a method, it is the code Bitwarden emails
-// to verify a new device.
+// to verify a new device. For a security key, it is the key's PIN, if any.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct LoginCode {
-    // Bitwarden's id: 0 authenticator app, 1 email, 3 YubiKey OTP
+    // Bitwarden's id: 0 authenticator app, 1 email, 3 YubiKey OTP,
+    // 7 security key
     pub method: Option<u8>,
-    pub code: String,
+    pub code: Secret,
 }
 
 // What went wrong, for programs that drive rbw: the "code" of the JSON
@@ -345,6 +346,18 @@ pub enum ErrorCode {
     SessionInvalid,
     TouchIdCanceled,
     TouchIdUnavailable,
+    // the security key asks for its PIN, and the login has none
+    SecurityKeyPinRequired,
+    // the PIN is wrong; how many tries the key has left, if it said
+    SecurityKeyPinIncorrect { retries: Option<u8> },
+    // the key takes no more PINs: until it is plugged in again, or for good
+    SecurityKeyBlocked,
+    // the key that was touched holds none of the account's credentials
+    SecurityKeyNotRegistered,
+    // no security key was touched in time, or none was plugged in
+    SecurityKeyTimeout,
+    // the person declined on the key, or canceled its PIN prompt
+    SecurityKeyCanceled,
     // the entry asks for the master password again before its secrets are
     // shown, and wasn't unlocked with rbw item unlock
     RepromptRequired,
@@ -379,6 +392,8 @@ pub enum ErrorCode {
 #[serde(tag = "type")]
 pub enum Response {
     Ack,
+    // a line for the person at the terminal while the request goes on, such
+    // as to touch the security key
     Progress {
         message: String,
     },
@@ -439,6 +454,42 @@ mod test {
             serde_json::to_string(&res).unwrap(),
             r#"{"type":"Session","session":"key"}"#
         );
+    }
+
+    #[test]
+    fn security_key_codes_on_the_wire() {
+        for (code, json) in [
+            (
+                ErrorCode::SecurityKeyPinRequired,
+                r#"{"code":"security_key_pin_required"}"#,
+            ),
+            (
+                ErrorCode::SecurityKeyPinIncorrect { retries: Some(3) },
+                r#"{"code":"security_key_pin_incorrect","retries":3}"#,
+            ),
+            (
+                ErrorCode::SecurityKeyPinIncorrect { retries: None },
+                r#"{"code":"security_key_pin_incorrect","retries":null}"#,
+            ),
+            (
+                ErrorCode::SecurityKeyBlocked,
+                r#"{"code":"security_key_blocked"}"#,
+            ),
+            (
+                ErrorCode::SecurityKeyNotRegistered,
+                r#"{"code":"security_key_not_registered"}"#,
+            ),
+            (
+                ErrorCode::SecurityKeyTimeout,
+                r#"{"code":"security_key_timeout"}"#,
+            ),
+            (
+                ErrorCode::SecurityKeyCanceled,
+                r#"{"code":"security_key_canceled"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&code).unwrap(), json);
+        }
     }
 
     #[test]

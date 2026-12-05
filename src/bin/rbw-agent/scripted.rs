@@ -11,7 +11,26 @@ const TWO_STEP_METHODS: &[(rbw::api::TwoFactorProviderType, u8)] = &[
     (rbw::api::TwoFactorProviderType::Authenticator, 0),
     (rbw::api::TwoFactorProviderType::Email, 1),
     (rbw::api::TwoFactorProviderType::Yubikey, 3),
+    #[cfg(feature = "fido2")]
+    (rbw::api::TwoFactorProviderType::WebAuthn, SECURITY_KEY),
 ];
+
+// Bitwarden's id of security keys (WebAuthn), which need the fido2 feature.
+const SECURITY_KEY: u8 = 7;
+
+// Why the account's security keys don't count, for a message that says that
+// none of its methods are supported.
+pub fn security_key_hint(
+    providers: &[rbw::api::TwoFactorProviderType],
+) -> &'static str {
+    if !cfg!(feature = "fido2")
+        && providers.contains(&rbw::api::TwoFactorProviderType::WebAuthn)
+    {
+        "; security keys need rbw built with the fido2 feature"
+    } else {
+        ""
+    }
+}
 
 fn password(text: &str) -> rbw::locked::Password {
     let mut bytes = rbw::locked::Vec::new();
@@ -65,6 +84,13 @@ pub async fn login_with(
                 .find(|(_, method_id)| *method_id == id)
                 .map(|(method, _)| method)
                 .ok_or_else(|| {
+                    if id == SECURITY_KEY {
+                        return coded(
+                            ErrorCode::Unsupported,
+                            "security keys need rbw built with the fido2 \
+                             feature",
+                        );
+                    }
                     coded(
                         ErrorCode::InvalidInput,
                         format!(
@@ -76,7 +102,13 @@ pub async fn login_with(
                 })?,
         ),
     };
-    let token = code.map(|code| code.code.trim()).filter(|c| !c.is_empty());
+    // a security key's code is its PIN, which the key takes as it is
+    let security_key =
+        method == Some(rbw::api::TwoFactorProviderType::WebAuthn);
+    let given = code.map(|code| code.code.as_str());
+    let token = given
+        .map(str::trim)
+        .filter(|c| !security_key && !c.is_empty());
     let login_code = match (method, token) {
         (Some(provider), Some(token)) => {
             Some(rbw::api::LoginCode::TwoFactor { provider, token })
@@ -86,9 +118,20 @@ pub async fn login_with(
     };
 
     let master_password = password(typed_password);
-    match rbw::actions::login(&email, master_password.clone(), login_code)
-        .await
-    {
+    let result =
+        rbw::actions::login(&email, master_password.clone(), login_code)
+            .await;
+    #[cfg(feature = "fido2")]
+    let (result, signed) = if security_key {
+        let pin = given.filter(|pin| !pin.is_empty());
+        login_with_security_key(sock, &email, &master_password, pin, result)
+            .await?
+    } else {
+        (result, false)
+    };
+    #[cfg(not(feature = "fido2"))]
+    let signed = false;
+    match result {
         Ok((
             access_token,
             refresh_token,
@@ -120,6 +163,12 @@ pub async fn login_with(
             sso_email_2fa_session_token,
             ..
         }) => {
+            if signed {
+                return Err(coded(
+                    ErrorCode::IncorrectCode,
+                    "the server refused the security key's answer",
+                ));
+            }
             if token.is_some() {
                 return Err(coded(
                     ErrorCode::IncorrectCode,
@@ -134,8 +183,11 @@ pub async fn login_with(
             if offered.is_empty() {
                 return Err(coded(
                     ErrorCode::TwoStepUnsupported,
-                    "none of this account's two-step login methods are \
-                     supported",
+                    format!(
+                        "none of this account's two-step login methods are \
+                         supported{}",
+                        security_key_hint(&providers)
+                    ),
                 ));
             }
             if method == Some(rbw::api::TwoFactorProviderType::Email) {
@@ -175,7 +227,15 @@ pub async fn login_with(
             ))
         }
         Err(rbw::error::Error::IncorrectPassword { message }) => {
-            if token.is_some() {
+            if signed {
+                Err(coded(
+                    ErrorCode::IncorrectCode,
+                    format!(
+                        "the server refused the security key's answer: \
+                         {message}"
+                    ),
+                ))
+            } else if token.is_some() {
                 Err(coded(
                     ErrorCode::IncorrectCode,
                     format!(
@@ -191,6 +251,62 @@ pub async fn login_with(
         }
         Err(e) => Err(e).context("failed to log in to bitwarden instance"),
     }
+}
+
+#[cfg(feature = "fido2")]
+type LoginResult = rbw::error::Result<(
+    String,
+    String,
+    rbw::api::KdfType,
+    u32,
+    Option<u32>,
+    Option<u32>,
+    String,
+)>;
+
+// When the server answers a login with a WebAuthn challenge, has the
+// security key sign it and logs in again with the key's answer. Returns the
+// result of the login, and whether the key signed.
+#[cfg(feature = "fido2")]
+async fn login_with_security_key(
+    sock: &mut crate::sock::Sock,
+    email: &str,
+    master_password: &rbw::locked::Password,
+    pin: Option<&str>,
+    result: LoginResult,
+) -> anyhow::Result<(LoginResult, bool)> {
+    let challenge = match &result {
+        Err(rbw::error::Error::TwoFactorRequired {
+            providers,
+            webauthn,
+            ..
+        }) if providers
+            .contains(&rbw::api::TwoFactorProviderType::WebAuthn) =>
+        {
+            webauthn.clone().context(
+                "the server offered a security key without a challenge",
+            )?
+        }
+        _ => return Ok((result, false)),
+    };
+    let ui_url = rbw::config::Config::load_async().await?.ui_url();
+    let assertion = crate::webauthn::sign(
+        sock,
+        &ui_url,
+        &challenge,
+        crate::webauthn::Pin::Given(pin),
+    )
+    .await?;
+    let result = rbw::actions::login(
+        email,
+        master_password.clone(),
+        Some(rbw::api::LoginCode::TwoFactor {
+            provider: rbw::api::TwoFactorProviderType::WebAuthn,
+            token: &assertion,
+        }),
+    )
+    .await;
+    Ok((result, true))
 }
 
 pub async fn register_with(
