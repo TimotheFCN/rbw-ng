@@ -186,6 +186,8 @@ struct DecryptedListCipher {
     name: Option<String>,
     user: Option<String>,
     folder: Option<String>,
+    org: Option<String>,
+    collections: Option<Vec<String>>,
     uris: Option<Vec<String>>,
     #[serde(rename = "type")]
     entry_type: Option<String>,
@@ -332,6 +334,8 @@ impl From<DecryptedSearchCipher> for DecryptedListCipher {
             name: Some(value.name),
             user: value.user,
             folder: value.folder,
+            org: None,
+            collections: None,
             uris: Some(value.uris.into_iter().map(|(s, _)| s).collect()),
         }
     }
@@ -996,9 +1000,29 @@ impl DecryptedCipher {
         }
     }
 
-    fn display_json(&self, desc: &str) -> anyhow::Result<()> {
-        serde_json::to_writer_pretty(std::io::stdout(), &self)
-            .context(format!("failed to write entry '{desc}' to stdout"))?;
+    fn display_json(
+        &self,
+        desc: &str,
+        org: Option<String>,
+        collections: Vec<String>,
+    ) -> anyhow::Result<()> {
+        #[derive(serde::Serialize)]
+        struct WithOrg<'a> {
+            #[serde(flatten)]
+            cipher: &'a DecryptedCipher,
+            org: Option<String>,
+            collections: Vec<String>,
+        }
+
+        serde_json::to_writer_pretty(
+            std::io::stdout(),
+            &WithOrg {
+                cipher: self,
+                org,
+                collections,
+            },
+        )
+        .context(format!("failed to write entry '{desc}' to stdout"))?;
         println!();
 
         Ok(())
@@ -1116,6 +1140,8 @@ enum ListField {
     Name,
     User,
     Folder,
+    Org,
+    Collections,
     Uri,
     EntryType,
 }
@@ -1127,6 +1153,8 @@ impl ListField {
             Self::Name,
             Self::User,
             Self::Folder,
+            Self::Org,
+            Self::Collections,
             Self::Uri,
             Self::EntryType,
         ]
@@ -1142,6 +1170,8 @@ impl std::convert::TryFrom<&String> for ListField {
             "id" => Self::Id,
             "user" => Self::User,
             "folder" => Self::Folder,
+            "org" => Self::Org,
+            "collection" => Self::Collections,
             "type" => Self::EntryType,
             _ => return Err(anyhow::anyhow!("unknown field {s}")),
         })
@@ -1391,6 +1421,11 @@ pub fn list(fields: &[String], raw: bool) -> anyhow::Result<()> {
         batch_decrypt(&db.entries, |entry, decryptor| {
             decrypt_list_cipher(entry, &fields, decryptor)
         })?;
+    let names = crate::orgs::Names::load(
+        &db,
+        fields.contains(&ListField::Collections),
+    )?;
+    add_org_names(&names, &db.entries, &mut entries, &fields);
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     print_entry_list(&entries, &fields, raw)?;
@@ -1403,6 +1438,8 @@ pub fn get(
     needle: Needle,
     user: Option<&str>,
     folder: Option<&str>,
+    org: Option<&str>,
+    collection: Option<&str>,
     field: Option<&str>,
     full: bool,
     raw: bool,
@@ -1421,20 +1458,31 @@ pub fn get(
         needle
     );
 
+    let names = crate::orgs::Names::load(&db, raw || collection.is_some())?;
+    let scope =
+        crate::orgs::Scope::new(&db, &names, org, collection, ignore_case)?;
+
     if list_editable_fields {
-        let entry = find_db_entry(&db, needle, user, folder, ignore_case)
-            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+        let entry =
+            find_db_entry(&db, needle, user, folder, &scope, ignore_case)
+                .with_context(|| {
+                    format!("couldn't find entry for '{desc}'")
+                })?;
         print_editable_field_names(&entry)?;
         return Ok(());
     }
 
-    let (_, decrypted) =
-        find_entry(&db, needle, user, folder, ignore_case)
+    let (entry, decrypted) =
+        find_entry(&db, needle, user, folder, &scope, ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
     if list_fields {
         decrypted.display_fields_list();
     } else if raw {
-        decrypted.display_json(&desc)?;
+        decrypted.display_json(
+            &desc,
+            names.org_of(&entry),
+            names.collections_of(&entry),
+        )?;
     } else if full {
         decrypted.display_long(&desc, clipboard);
     } else if let Some(field) = field {
@@ -1473,6 +1521,12 @@ fn print_entry_list(
                         String::new,
                         std::string::ToString::to_string,
                     ),
+                    ListField::Org => entry.org.clone().unwrap_or_default(),
+                    ListField::Collections => entry
+                        .collections
+                        .as_ref()
+                        .map(|collections| collections.join(","))
+                        .unwrap_or_default(),
                     ListField::Uri => {
                         // "uri" is not listed in the TryFrom
                         // implementation, so there's no way to try to
@@ -1508,6 +1562,8 @@ pub fn search(
     term: &str,
     fields: &[String],
     folder: Option<&str>,
+    org: Option<&str>,
+    collection: Option<&str>,
     raw: bool,
 ) -> anyhow::Result<()> {
     let fields: Vec<ListField> = if raw {
@@ -1522,15 +1578,31 @@ pub fn search(
     unlock()?;
 
     let db = load_db()?;
-
-    let mut entries: Vec<DecryptedListCipher> =
-        batch_decrypt(&db.entries, |entry, decryptor| {
-            decrypt_search_cipher(entry, decryptor)
-        })?
-        .into_iter()
-        .filter(|entry| entry.search_match(term, folder))
-        .map(std::convert::Into::into)
+    let names = crate::orgs::Names::load(
+        &db,
+        collection.is_some() || fields.contains(&ListField::Collections),
+    )?;
+    let scope = crate::orgs::Scope::new(&db, &names, org, collection, false)?;
+    let in_scope: Vec<rbw::db::Entry> = db
+        .entries
+        .iter()
+        .filter(|entry| scope.contains(entry))
+        .cloned()
         .collect();
+
+    let (found, mut entries): (
+        Vec<rbw::db::Entry>,
+        Vec<DecryptedListCipher>,
+    ) = in_scope
+        .iter()
+        .cloned()
+        .zip(batch_decrypt(&in_scope, |entry, decryptor| {
+            decrypt_search_cipher(entry, decryptor)
+        })?)
+        .filter(|(_, decrypted)| decrypted.search_match(term, folder))
+        .map(|(entry, decrypted)| (entry, decrypted.into()))
+        .unzip();
+    add_org_names(&names, &found, &mut entries, &fields);
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     print_entry_list(&entries, &fields, raw)?;
@@ -1542,6 +1614,8 @@ pub fn code(
     needle: Needle,
     user: Option<&str>,
     folder: Option<&str>,
+    org: Option<&str>,
+    collection: Option<&str>,
     clipboard: bool,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
@@ -1555,8 +1629,9 @@ pub fn code(
         needle
     );
 
+    let scope = scope(&db, org, collection, ignore_case)?;
     let (_, decrypted) =
-        find_entry(&db, needle, user, folder, ignore_case)
+        find_entry(&db, needle, user, folder, &scope, ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
 
     if let DecryptedData::Login { totp, .. } = decrypted.data {
@@ -1882,6 +1957,8 @@ pub fn edit(
     name: Needle,
     username: Option<&str>,
     folder: Option<&str>,
+    org: Option<&str>,
+    collection: Option<&str>,
     field: Option<&str>,
     create: bool,
     ignore_case: bool,
@@ -1901,8 +1978,9 @@ pub fn edit(
         name
     );
 
+    let scope = scope(&db, org, collection, ignore_case)?;
     let (entry, decrypted) =
-        find_entry(&db, name, username, folder, ignore_case)
+        find_entry(&db, name, username, folder, &scope, ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
     // before the editor opens, so that what the person types isn't lost
     require_revision_date(entry.revision_date.as_deref())?;
@@ -2821,6 +2899,8 @@ pub fn remove(
     name: Needle,
     username: Option<&str>,
     folder: Option<&str>,
+    org: Option<&str>,
+    collection: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
     unlock()?;
@@ -2835,8 +2915,10 @@ pub fn remove(
         name
     );
 
-    let (entry, _) = find_entry(&db, name, username, folder, ignore_case)
-        .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+    let scope = scope(&db, org, collection, ignore_case)?;
+    let (entry, _) =
+        find_entry(&db, name, username, folder, &scope, ignore_case)
+            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
 
     let written =
         rbw::actions::remove(access_token, refresh_token, &entry.id)?;
@@ -2849,6 +2931,8 @@ pub fn history(
     name: Needle,
     username: Option<&str>,
     folder: Option<&str>,
+    org: Option<&str>,
+    collection: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
     unlock()?;
@@ -2861,8 +2945,10 @@ pub fn history(
         name
     );
 
-    let (_, decrypted) = find_entry(&db, name, username, folder, ignore_case)
-        .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+    let scope = scope(&db, org, collection, ignore_case)?;
+    let (_, decrypted) =
+        find_entry(&db, name, username, folder, &scope, ignore_case)
+            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
     for history in decrypted.history {
         println!("{}: {}", history.last_used_date, history.password);
     }
@@ -3152,6 +3238,36 @@ fn is_builtin_field_name(name: &str, data: &rbw::db::EntryData) -> bool {
         .is_some()
 }
 
+// The entries that --org and --collection leave. Collection names are
+// decrypted only for --collection.
+fn scope(
+    db: &rbw::db::Db,
+    org: Option<&str>,
+    collection: Option<&str>,
+    ignore_case: bool,
+) -> anyhow::Result<crate::orgs::Scope> {
+    let names = crate::orgs::Names::load(db, collection.is_some())?;
+    crate::orgs::Scope::new(db, &names, org, collection, ignore_case)
+}
+
+// Fills in the organization and collections of each listed entry, if
+// fields asks for them. listed: what was made of entries, in order.
+fn add_org_names(
+    names: &crate::orgs::Names,
+    entries: &[rbw::db::Entry],
+    listed: &mut [DecryptedListCipher],
+    fields: &[ListField],
+) {
+    for (entry, listed) in entries.iter().zip(listed) {
+        if fields.contains(&ListField::Org) {
+            listed.org = names.org_of(entry);
+        }
+        if fields.contains(&ListField::Collections) {
+            listed.collections = Some(names.collections_of(entry));
+        }
+    }
+}
+
 // Finds an entry without decrypting its values. Used where only the
 // encrypted entry is needed, such as listing field names: decrypting hidden
 // values would trigger the master password reprompt.
@@ -3160,22 +3276,32 @@ fn find_db_entry(
     mut needle: Needle,
     username: Option<&str>,
     folder: Option<&str>,
+    scope: &crate::orgs::Scope,
     ignore_case: bool,
 ) -> anyhow::Result<rbw::db::Entry> {
     if let Needle::Uuid(uuid, s) = needle {
         for cipher in &db.entries {
             if uuid::Uuid::parse_str(&cipher.id) == Ok(uuid) {
+                if !scope.contains(cipher) {
+                    return Err(anyhow::anyhow!("no entry found"));
+                }
                 return Ok(cipher.clone());
             }
         }
         needle = Needle::Name(s);
     }
 
-    let decrypted = batch_decrypt(&db.entries, |entry, decryptor| {
+    let entries: Vec<rbw::db::Entry> = db
+        .entries
+        .iter()
+        .filter(|entry| scope.contains(entry))
+        .cloned()
+        .collect();
+    let decrypted = batch_decrypt(&entries, |entry, decryptor| {
         decrypt_search_cipher(entry, decryptor)
     })?;
     let ciphers: Vec<(rbw::db::Entry, DecryptedSearchCipher)> =
-        db.entries.iter().cloned().zip(decrypted).collect();
+        entries.into_iter().zip(decrypted).collect();
     let (entry, _) =
         find_entry_raw(&ciphers, &needle, username, folder, ignore_case)?;
     Ok(entry)
@@ -3186,9 +3312,11 @@ fn find_entry(
     needle: Needle,
     username: Option<&str>,
     folder: Option<&str>,
+    scope: &crate::orgs::Scope,
     ignore_case: bool,
 ) -> anyhow::Result<(rbw::db::Entry, DecryptedCipher)> {
-    let entry = find_db_entry(db, needle, username, folder, ignore_case)?;
+    let entry =
+        find_db_entry(db, needle, username, folder, scope, ignore_case)?;
     let decrypted_entry = decrypt_cipher_batched(&entry)?;
     Ok((entry, decrypted_entry))
 }
@@ -3512,6 +3640,8 @@ fn decrypt_list_cipher(
         name,
         user,
         folder,
+        org: None,
+        collections: None,
         uris,
         entry_type,
     })
@@ -4554,6 +4684,45 @@ mod test {
             5,
             false
         ));
+    }
+
+    #[test]
+    fn an_id_outside_org_and_collection_is_not_found() {
+        let mut db = crate::orgs::test::db();
+        let names = crate::orgs::test::names(&db);
+        let (mut entry, _) = make_entry("router", None, None, &[]);
+        entry.org_id = Some("o1".to_string());
+        entry.collection_ids = vec!["c1".to_string()];
+        let id = uuid::Uuid::parse_str(&entry.id).unwrap();
+        db.entries.push(entry.clone());
+        let find = |org, collection| {
+            let scope =
+                crate::orgs::Scope::new(&db, &names, org, collection, false)?;
+            find_db_entry(
+                &db,
+                Needle::Uuid(id, id.to_string()),
+                None,
+                None,
+                &scope,
+                false,
+            )
+        };
+        assert_eq!(find(None, None).unwrap(), entry);
+        assert_eq!(find(Some("Family"), Some("Shared")).unwrap(), entry);
+        assert_eq!(find(Some("o1"), Some("c1")).unwrap(), entry);
+        for (org, collection) in [
+            (Some("Work"), None),
+            (None, Some("Read only")),
+            (Some("Family"), Some("Read only")),
+        ] {
+            let error = find(org, collection).unwrap_err();
+            assert_eq!(error.to_string(), "no entry found");
+        }
+        let error = find(Some("Nope"), None).unwrap_err();
+        assert_eq!(
+            rbw::error::code(&error),
+            rbw::protocol::ErrorCode::NotFound
+        );
     }
 
     #[test]

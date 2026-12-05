@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+* `rbw list` and `rbw search` show the organization and collections of
+  each entry with `--fields org,collection`, and `rbw get --raw` adds `org`
+  and `collections`. `--org` and `--collection` find entries in an
+  organization or collection on `get`, `code`, `edit`, `remove`, `history`
+  and `search`, which tells apart entries of the same name. Both take a
+  name or an id. A name that two organizations or collections share finds
+  the entries of both, and when that is more than one entry, `rbw` fails
+  and lists them, as for any ambiguous name; their ids tell them apart. A
+  collection whose name can't be decrypted shows as its id
+  (Arthur Andersen, doy/rbw#379; Lars Karlslund proposed the same in
+  doy/rbw#390).
+
 ## [1.20.0] - 2026-12-01
 
 ### Added

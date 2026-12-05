@@ -6,6 +6,7 @@ use clap::{CommandFactory as _, Parser as _};
 mod actions;
 mod commands;
 mod items;
+mod orgs;
 mod scripting;
 mod service;
 mod sock;
@@ -18,6 +19,10 @@ struct FindArgs {
     user: Option<String>,
     #[arg(long, help = "Folder name to search in")]
     folder: Option<String>,
+    #[arg(long, help = "Organization name or id to search in")]
+    org: Option<String>,
+    #[arg(long, help = "Collection name or id to search in")]
+    collection: Option<String>,
     #[arg(short, long, help = "Ignore case")]
     ignorecase: bool,
 }
@@ -160,7 +165,8 @@ enum Opt {
         #[arg(
             long,
             help = "Fields to display. \
-                Available options are id, name, user, folder, type. \
+                Available options are id, name, user, folder, org, \
+                collection, type. \
                 Multiple fields will be separated by tabs.",
             default_value = "name",
             use_value_delimiter = true
@@ -202,7 +208,8 @@ enum Opt {
         #[arg(
             long,
             help = "Fields to display. \
-                Available options are id, name, user, folder. \
+                Available options are id, name, user, folder, org, \
+                collection. \
                 Multiple fields will be separated by tabs.",
             default_value = "name",
             use_value_delimiter = true
@@ -210,6 +217,10 @@ enum Opt {
         fields: Vec<String>,
         #[arg(long, help = "Folder name to search in")]
         folder: Option<String>,
+        #[arg(long, help = "Organization name or id to search in")]
+        org: Option<String>,
+        #[arg(long, help = "Collection name or id to search in")]
+        collection: Option<String>,
         #[structopt(long, help = "Display output as JSON")]
         raw: bool,
     },
@@ -837,6 +848,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.needle.clone(),
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             field.as_deref(),
             full,
             raw,
@@ -852,8 +865,17 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             term,
             fields,
             folder,
+            org,
+            collection,
             raw,
-        } => commands::search(&term, &fields, folder.as_deref(), raw),
+        } => commands::search(
+            &term,
+            &fields,
+            folder.as_deref(),
+            org.as_deref(),
+            collection.as_deref(),
+            raw,
+        ),
         Opt::Code {
             find_args,
             #[cfg(feature = "clipboard")]
@@ -862,6 +884,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.needle,
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             #[cfg(feature = "clipboard")]
             clipboard,
             #[cfg(not(feature = "clipboard"))]
@@ -956,6 +980,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.needle,
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             field.as_deref(),
             create,
             find_args.ignorecase,
@@ -964,12 +990,16 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.needle,
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             find_args.ignorecase,
         ),
         Opt::History { find_args } => commands::history(
             find_args.needle,
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             find_args.ignorecase,
         ),
         Opt::Lock => commands::lock(),
