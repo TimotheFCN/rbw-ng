@@ -15,6 +15,11 @@
   collection whose name can't be decrypted shows as its id
   (Arthur Andersen, doy/rbw#379; Lars Karlslund proposed the same in
   doy/rbw#390).
+* Entries in `rbw item` JSON have `collectionIds`, as in Bitwarden's
+  format, and `rbw organization list` and `rbw collection list` list the
+  organizations and collections as JSON, each collection with the
+  account's `readOnly`, `hidePasswords` and `manage`, for programs that
+  show or pick them.
 
 ## [1.20.0] - 2026-12-01
 

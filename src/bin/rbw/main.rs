@@ -141,6 +141,28 @@ enum Opt {
     },
 
     #[command(
+        about = "List the organizations as JSON, for other programs",
+        long_about = "List the organizations as JSON, for other programs\n\n\
+            Organizations are in Bitwarden's format, the format of the \
+            official CLI."
+    )]
+    Organization {
+        #[command(subcommand)]
+        organization: Organization,
+    },
+
+    #[command(
+        about = "List the collections as JSON, for other programs",
+        long_about = "List the collections as JSON, for other programs\n\n\
+            Collections are in Bitwarden's format, the format of the \
+            official CLI, with what the account may do with their entries."
+    )]
+    Collection {
+        #[command(subcommand)]
+        collection: Collection,
+    },
+
+    #[command(
         about = "Print a website's icon from the server's icon service",
         long_about = "Print a website's icon from the server's icon service\n\n\
             Writes the image the service sends to stdout, for programs that \
@@ -578,6 +600,18 @@ impl Folder {
     }
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum Organization {
+    #[command(about = "List the organizations the account is in")]
+    List,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Collection {
+    #[command(about = "List the collections the account can see")]
+    List,
+}
+
 impl Item {
     const fn subcommand_name(&self) -> &'static str {
         match self {
@@ -608,6 +642,12 @@ impl Opt {
             Self::Folder { folder } => {
                 format!("folder {}", folder.subcommand_name())
             }
+            Self::Organization {
+                organization: Organization::List,
+            } => "organization list".to_string(),
+            Self::Collection {
+                collection: Collection::List,
+            } => "collection list".to_string(),
             Self::Icon { .. } => "icon".to_string(),
             Self::Unlocked => "unlocked".to_string(),
             Self::Sync => "sync".to_string(),
@@ -831,6 +871,12 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             Folder::List => items::folder_list(),
             Folder::Create { name } => items::folder_create(&name),
         },
+        Opt::Organization {
+            organization: Organization::List,
+        } => items::organization_list(),
+        Opt::Collection {
+            collection: Collection::List,
+        } => items::collection_list(),
         Opt::Icon { host } => scripting::icon(&host),
         Opt::Unlocked => commands::unlocked(),
         Opt::Sync => commands::sync(),

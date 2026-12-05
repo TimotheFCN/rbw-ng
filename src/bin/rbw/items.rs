@@ -1,6 +1,7 @@
-// rbw item and rbw folder: entries and folders as JSON in Bitwarden's
-// format, the format of the official CLI and of Bitwarden's JSON export, for
-// programs that drive rbw. They are found by id only, never by name. See
+// rbw item, rbw folder, rbw organization and rbw collection: entries,
+// folders, organizations and collections as JSON in Bitwarden's format, the
+// format of the official CLI and of Bitwarden's JSON export, for programs
+// that drive rbw. They are found by id only, never by name. See
 // docs/scripting.md.
 
 use anyhow::Context as _;
@@ -42,6 +43,7 @@ fn item_json(
         "object": "item",
         "id": entry.id,
         "organizationId": entry.org_id,
+        "collectionIds": entry.collection_ids,
         "folderId": entry.folder_id,
         "type": type_id(&entry.data),
         "reprompt": u8::from(entry.master_password_reprompt()),
@@ -1182,6 +1184,47 @@ fn folder_json(id: &str, name: &str) -> Value {
     json!({ "object": "folder", "id": id, "name": name })
 }
 
+pub fn organization_list() -> anyhow::Result<()> {
+    crate::commands::unlock()?;
+    let db = crate::commands::load_db()?;
+    print_json(&Value::Array(
+        db.organizations
+            .iter()
+            .map(|org| {
+                json!({ "object": "organization", "id": org.id, "name": org.name })
+            })
+            .collect(),
+    ))
+}
+
+// A collection whose name can't be decrypted is listed with a null name.
+pub fn collection_list() -> anyhow::Result<()> {
+    crate::commands::unlock()?;
+    let db = crate::commands::load_db()?;
+    let names = crate::orgs::Names::load(&db, true)?;
+    print_json(&Value::Array(
+        db.collections
+            .iter()
+            .map(|collection| collection_json(collection, &names))
+            .collect(),
+    ))
+}
+
+fn collection_json(
+    collection: &rbw::db::Collection,
+    names: &crate::orgs::Names,
+) -> Value {
+    json!({
+        "object": "collection",
+        "id": collection.id,
+        "organizationId": collection.org_id,
+        "name": names.collection(&collection.id),
+        "readOnly": collection.read_only,
+        "hidePasswords": collection.hide_passwords,
+        "manage": collection.manage,
+    })
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1303,6 +1346,41 @@ mod test {
             collect_entry_cipherstrings(&entry, true, &mut collected);
             assert_eq!(collected, opened);
         }
+    }
+
+    #[test]
+    fn items_have_their_collections() {
+        let mut entry = entries().remove(1);
+        let item = item_json(&entry, false, &mut |_, _| None);
+        assert_eq!(item["organizationId"], Value::Null);
+        assert_eq!(item["collectionIds"], json!([]));
+        entry.org_id = Some("o1".to_string());
+        entry.collection_ids = vec!["c1".to_string(), "c2".to_string()];
+        let item = item_json(&entry, true, &mut |_, _| None);
+        assert_eq!(item["organizationId"], "o1");
+        assert_eq!(item["collectionIds"], json!(["c1", "c2"]));
+    }
+
+    #[test]
+    fn collections_say_what_the_account_may_do() {
+        let db = crate::orgs::test::db();
+        let names = crate::orgs::test::names(&db);
+        assert_eq!(
+            collection_json(&db.collections[1], &names),
+            json!({
+                "object": "collection",
+                "id": "c2",
+                "organizationId": "o1",
+                "name": "Read only",
+                "readOnly": true,
+                "hidePasswords": false,
+                "manage": false,
+            })
+        );
+        assert_eq!(
+            collection_json(&db.collections[4], &names)["name"],
+            Value::Null
+        );
     }
 
     #[test]

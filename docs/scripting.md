@@ -220,6 +220,11 @@ these values are decrypted.
 that the account can only read: editing or deleting it fails with
 `forbidden`.
 
+`collectionIds` lists the collections of an entry in an organization (see
+[Organizations and collections](#organizations-and-collections)), and is
+empty for the others. A local vault from before rbw-ng 1.21 has no
+collections until its next sync.
+
 The folder and the favorite flag belong to the account, not to the entry.
 `rbw item favorite` and `rbw item move` change only them, with Bitwarden's
 partial update: they don't decrypt or send the entry's secrets, and they work
@@ -323,6 +328,26 @@ can still:
 
 A folder is `{"object":"folder","id":"...","name":"..."}`, as in Bitwarden's
 format. An entry's `folderId` puts it in a folder.
+
+## Organizations and collections
+
+| Command | Prints |
+| --- | --- |
+| `rbw organization list` | every organization the account is in |
+| `rbw collection list` | every collection of them that the account can see |
+
+An organization is `{"object":"organization","id":"...","name":"..."}`, and
+a collection is:
+
+```json
+{"object":"collection","id":"...","organizationId":"...","name":"Shared","readOnly":false,"hidePasswords":false,"manage":false}
+```
+
+`readOnly`, `hidePasswords` and `manage` are what the server says the
+account may do with the collection's entries. A collection's name is
+encrypted with its organization's key; when it can't be decrypted, the
+collection is listed with a `null` name. An organization the server sends
+without a name has its id as its name.
 
 ## Icons
 
