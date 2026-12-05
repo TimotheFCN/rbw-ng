@@ -118,6 +118,9 @@ security-framework = { version = "3.5.1", features = ["OSX_10_13"] }
 
 [features]
 default = ["clipboard"]
+# Security keys as the second step of a login. On Linux it links the
+# system's libudev, which the static release builds can't, so it is off by
+# default.
 fido2 = ["dep:authenticator"]
 clipboard = ["arboard"]
 

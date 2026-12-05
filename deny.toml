@@ -1,4 +1,6 @@
 [graph]
+# fido2 is off by default, and its crates count too
+all-features = true
 targets = [
     { triple = "x86_64-unknown-linux-musl" },
     { triple = "x86_64-unknown-linux-gnu" },
@@ -10,9 +12,6 @@ targets = [
 version = 2
 yanked = "deny"
 ignore = [
-    # Mozilla's authenticator 0.5 uses serde_cbor. This advisory reports
-    # maintenance status, not a known vulnerability; replace when upstream does.
-    "RUSTSEC-2021-0127",
     # this is a timing attack against using the rsa crate for encryption, but
     # we only use rsa decryption here
     "RUSTSEC-2023-0071",

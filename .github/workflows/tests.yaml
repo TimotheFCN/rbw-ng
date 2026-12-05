@@ -43,6 +43,8 @@ jobs:
         with:
           version: 1.28.0
       - run: cargo binstall -y --locked cargo-deny@0.22.0
+      # the fido2 feature links libudev
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libudev-dev
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: The macOS code, checked from Linux
@@ -95,8 +97,10 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           targets: x86_64-unknown-linux-musl
-      - run: cargo build --all-targets --all-features --locked --target x86_64-unknown-linux-musl
-      - run: cargo test --all-features --locked --target x86_64-unknown-linux-musl
+      # what the release builds: fido2 needs the system's libudev, which
+      # can't be linked statically
+      - run: cargo build --all-targets --locked --target x86_64-unknown-linux-musl
+      - run: cargo test --locked --target x86_64-unknown-linux-musl
 
   android:
     runs-on: ubuntu-24.04
