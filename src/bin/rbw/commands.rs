@@ -1998,6 +1998,7 @@ pub fn edit(
     collection: Option<&str>,
     field: Option<&str>,
     create: bool,
+    set_collections: &[String],
     ignore_case: bool,
 ) -> anyhow::Result<()> {
     unlock()?;
@@ -2016,6 +2017,19 @@ pub fn edit(
     );
 
     let scope = scope(&db, org, collection, ignore_case)?;
+    if !set_collections.is_empty() {
+        // no secret of the entry is needed
+        let entry = find_db_entry(
+            &db,
+            name,
+            username,
+            folder,
+            &scope,
+            ignore_case,
+        )
+        .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+        return edit_collections(&db, &entry, set_collections, ignore_case);
+    }
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, &scope, ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
@@ -2047,6 +2061,39 @@ pub fn edit(
         },
         Err(err) => Err(err),
     }
+}
+
+fn edit_collections(
+    db: &rbw::db::Db,
+    entry: &rbw::db::Entry,
+    collections: &[String],
+    ignore_case: bool,
+) -> anyhow::Result<()> {
+    let names = crate::orgs::Names::load(db, true)?;
+    let change = crate::orgs::new_collections(
+        db,
+        &names,
+        entry,
+        collections,
+        ignore_case,
+    )?;
+    let (Some(access_token), Some(refresh_token)) =
+        (db.access_token.as_deref(), db.refresh_token.as_deref())
+    else {
+        return Err(rbw::error::coded(
+            rbw::protocol::ErrorCode::NotLoggedIn,
+            "not logged in",
+        ));
+    };
+    after_server_write(
+        rbw::actions::set_collections(
+            access_token,
+            refresh_token,
+            &entry.id,
+            change.of(entry),
+        )?,
+        |()| Ok(()),
+    )
 }
 
 fn write_edit(

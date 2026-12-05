@@ -30,6 +30,12 @@
   password once the entry is encrypted for where it goes, so that a
   password it can't save isn't shown (Arthur Andersen, doy/rbw#379; Lars
   Karlslund proposed the same in doy/rbw#390).
+* The collections of an entry in an organization can be changed:
+  `rbw edit --set-collection`, once for each collection, and
+  `rbw item collections ID COLLECTION_ID...`. The entry only goes in or
+  leaves collections the account can write in, and the change fails with a
+  conflict if the entry's collections changed elsewhere since the last
+  sync (Arthur Andersen, doy/rbw#379).
 
 ## [1.20.0] - 2026-12-01
 

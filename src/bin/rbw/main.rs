@@ -458,7 +458,10 @@ enum Opt {
             notes, a login's username, password, totp or uris (one per \
             line), or a custom field. When stdin is not a terminal, the \
             new value is read from it as is, without the trailing \
-            newline; otherwise the editor opens with the current value."
+            newline; otherwise the editor opens with the current value.\n\n\
+            With --set-collection, the entry of an organization is put in \
+            those of its collections instead of its own, and nothing else \
+            changes."
     )]
     Edit {
         #[command(flatten)]
@@ -477,6 +480,15 @@ enum Opt {
                     doesn't have it"
         )]
         create: bool,
+        #[arg(
+            long = "set-collection",
+            value_name = "COLLECTION",
+            conflicts_with = "field",
+            number_of_values = 1,
+            help = "Put the entry in this collection (name or id) of its \
+                organization instead of its own (may be repeated)"
+        )]
+        set_collections: Vec<String>,
     },
 
     #[command(about = "Remove a given entry", visible_alias = "rm")]
@@ -611,6 +623,12 @@ enum Item {
         about = "Move an entry into a folder, or out of folders without one"
     )]
     Move { id: String, folder: Option<String> },
+    #[command(about = "Put an entry of an organization in these of its \
+            collections instead of its own")]
+    Collections {
+        id: String,
+        collection_ids: Vec<String>,
+    },
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -654,6 +672,7 @@ impl Item {
             Self::Unlock { .. } => "unlock",
             Self::Favorite { .. } => "favorite",
             Self::Move { .. } => "move",
+            Self::Collections { .. } => "collections",
         }
     }
 }
@@ -896,6 +915,9 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             Item::Move { id, folder } => {
                 items::move_to(&id, folder.as_deref())
             }
+            Item::Collections { id, collection_ids } => {
+                items::collections(&id, &collection_ids)
+            }
         },
         Opt::Folder { folder } => match folder {
             Folder::List => items::folder_list(),
@@ -1060,6 +1082,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args,
             field,
             create,
+            set_collections,
         } => commands::edit(
             find_args.needle,
             find_args.user.as_deref(),
@@ -1068,6 +1091,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.collection.as_deref(),
             field.as_deref(),
             create,
+            &set_collections,
             find_args.ignorecase,
         ),
         Opt::Remove { find_args } => commands::remove(
@@ -1242,6 +1266,35 @@ mod test {
         ] {
             assert!(Opt::try_parse_from(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn edit_sets_collections_without_a_field() {
+        let Ok(Opt::Edit {
+            set_collections, ..
+        }) = Opt::try_parse_from([
+            "rbw",
+            "edit",
+            "entry",
+            "--set-collection",
+            "A",
+            "--set-collection",
+            "B",
+        ])
+        else {
+            panic!("failed to parse");
+        };
+        assert_eq!(set_collections, ["A", "B"]);
+        assert!(Opt::try_parse_from([
+            "rbw",
+            "edit",
+            "entry",
+            "--set-collection",
+            "A",
+            "-f",
+            "password",
+        ])
+        .is_err());
     }
 
     #[test]

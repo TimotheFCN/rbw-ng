@@ -1281,6 +1281,61 @@ struct CiphersCreateReq {
     collection_ids: Vec<String>,
 }
 
+// The collections an organization's cipher is to be in.
+#[derive(serde::Serialize, Debug)]
+struct CiphersCollectionsReq<'a> {
+    #[serde(rename = "collectionIds")]
+    collection_ids: &'a [String],
+}
+
+// A change of the collections of an organization's cipher. The server only
+// changes those that the account can write in, and leaves the cipher in its
+// read-only collections.
+#[derive(Debug, Clone, Copy)]
+pub struct CollectionChange<'a> {
+    // the collections of the organization that the account can write in
+    pub writable: &'a [String],
+    // the cipher's collections as the last sync saw them
+    pub known: &'a [String],
+    // the collections it is to be in, of those it can write in
+    pub collection_ids: &'a [String],
+}
+
+// Whether the server's copy of a cipher is in other collections than those
+// the last sync saw, among those the account can write in: some servers
+// leave the read-only ones out of a cipher's collectionIds. A change of
+// collections doesn't move a cipher's revision date on Vaultwarden, so this
+// is what tells that another change came first. A copy that doesn't say
+// which collections the cipher is in can't tell it, and fails.
+fn collections_changed(
+    server: &serde_json::Value,
+    change: CollectionChange,
+) -> Result<bool> {
+    let on_server = server
+        .as_object()
+        .and_then(|server| get_ignore_case(server, "collectionIds"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or(Error::CollectionsUnknown)?;
+    let writable: std::collections::HashSet<_> = change
+        .writable
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    let on_server: std::collections::HashSet<_> = on_server
+        .iter()
+        .map(|id| id.as_str().map(str::to_ascii_lowercase))
+        .filter(|id| id.as_ref().is_none_or(|id| writable.contains(id)))
+        .collect();
+    let known: std::collections::HashSet<_> = change
+        .known
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .filter(|id| writable.contains(id))
+        .map(Some)
+        .collect();
+    Ok(on_server != known)
+}
+
 // Where a new cipher goes when it isn't the account's own: an organization,
 // and the collections of it that the cipher is in. Its values must be
 // encrypted with the organization's key.
@@ -2024,9 +2079,17 @@ impl Client {
         access_token: &str,
         id: &str,
     ) -> Result<serde_json::Value> {
+        self.get_json(access_token, &format!("/ciphers/{id}"))
+    }
+
+    fn get_json(
+        &self,
+        access_token: &str,
+        path: &str,
+    ) -> Result<serde_json::Value> {
         let client = self.blocking_reqwest_client()?;
         let res = client
-            .get(self.api_url(&format!("/ciphers/{id}")))
+            .get(self.api_url(path))
             .header("Authorization", format!("Bearer {access_token}"))
             .send()
             .map_err(|source| Error::Reqwest { source })?;
@@ -2130,6 +2193,42 @@ impl Client {
                 } else {
                     Err(Error::RequestFailed { status: 400 })
                 }
+            }
+            _ => Err(Error::RequestFailed {
+                status: res.status().as_u16(),
+            }),
+        }
+    }
+
+    // Puts an organization's cipher in other collections, refusing it if
+    // it isn't in those the last sync saw anymore.
+    pub fn set_collections(
+        &self,
+        access_token: &str,
+        id: &str,
+        change: CollectionChange,
+    ) -> Result<()> {
+        // unlike /ciphers/{id} on Bitwarden's server, /details always has
+        // the collections
+        let server =
+            self.get_json(access_token, &format!("/ciphers/{id}/details"))?;
+        if collections_changed(&server, change)? {
+            return Err(Error::CipherOutOfDate);
+        }
+        let collection_ids = change.collection_ids;
+        let client = self.blocking_reqwest_client()?;
+        let res = client
+            .put(self.api_url(&format!("/ciphers/{id}/collections")))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(&CiphersCollectionsReq { collection_ids })
+            .send()
+            .map_err(|source| Error::Reqwest { source })?;
+        match res.status() {
+            reqwest::StatusCode::OK | reqwest::StatusCode::NO_CONTENT => {
+                Ok(())
+            }
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(Error::RequestUnauthorized)
             }
             _ => Err(Error::RequestFailed {
                 status: res.status().as_u16(),
@@ -3490,6 +3589,43 @@ mod tests {
         assert_eq!(req["cipher"]["organizationId"], "org-id");
         assert_eq!(req["cipher"]["encryptedFor"], "user-id");
         assert_eq!(req["cipher"]["name"], "2.entry");
+    }
+
+    #[test]
+    fn a_collection_change_elsewhere_is_seen() {
+        let strings = |ids: &[&str]| -> Vec<String> {
+            ids.iter().map(|id| (*id).to_string()).collect()
+        };
+        // c3 is read-only
+        let writable = strings(&["C1", "c2", "c4"]);
+        let known = strings(&["c1", "C2", "c3"]);
+        let change = CollectionChange {
+            writable: &writable,
+            known: &known,
+            collection_ids: &[],
+        };
+        let changed = |server: &serde_json::Value, change| {
+            collections_changed(server, change).unwrap()
+        };
+        let server =
+            |ids: &[&str]| serde_json::json!({ "collectionIds": ids });
+        assert!(!changed(&server(&["c2", "c1", "c3"]), change));
+        assert!(!changed(&server(&["c2", "c1"]), change));
+        assert!(!changed(
+            &serde_json::json!({ "CollectionIds": ["c1", "c2"] }),
+            change
+        ));
+        assert!(changed(&server(&["c1", "c3"]), change));
+        assert!(changed(&server(&["c1", "c2", "c4"]), change));
+        assert!(changed(&server(&[]), change));
+        assert!(changed(
+            &serde_json::json!({ "collectionIds": ["c1", "c2", 2] }),
+            change
+        ));
+        assert!(matches!(
+            collections_changed(&serde_json::json!({}), change),
+            Err(Error::CollectionsUnknown)
+        ));
     }
 
     #[test]

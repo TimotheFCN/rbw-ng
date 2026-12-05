@@ -309,6 +309,12 @@ pub enum Error {
 
     #[error("the server's address doesn't lead to a Bitwarden server")]
     WrongServer,
+
+    #[error(
+        "the server doesn't say which collections the entry is in, so a \
+         change made elsewhere since the last sync can't be ruled out"
+    )]
+    CollectionsUnknown,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -333,7 +339,9 @@ impl Error {
             Self::InvalidProfile { .. }
             | Self::InvalidGeneratorOptions { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,
-            Self::IconTooLarge => ErrorCode::Server { status: None },
+            Self::IconTooLarge | Self::CollectionsUnknown => {
+                ErrorCode::Server { status: None }
+            }
             Self::IconRead { .. } => ErrorCode::Network,
             Self::RequestFailed { status: 403 } => ErrorCode::Forbidden,
             Self::RequestFailed { status: 404 } => ErrorCode::NotFound,

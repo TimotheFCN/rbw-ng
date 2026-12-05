@@ -208,6 +208,7 @@ never by name.
 | `rbw item delete ID` | moves the entry to the trash, where the official clients can restore it |
 | `rbw item favorite ID true\|false` | marks or unmarks the entry as a favorite and prints it as saved |
 | `rbw item move ID [FOLDER_ID]` | moves the entry into a folder, or out of any folder without one, and prints it as saved |
+| `rbw item collections ID COLLECTION_ID...` | puts an entry of an organization in these collections instead of its own, and prints it as saved |
 
 Without secrets, an entry has no `notes`, `fields` or `passwordHistory`. A
 login has its username and addresses, and `login.hasTotp`, which isn't part
@@ -280,6 +281,21 @@ fails with `invalid_input` otherwise. An organization or a collection that
 `not_found`, and a collection that is `readOnly` for the account with
 `forbidden`. An organization or collection made since the last sync is
 known after `rbw sync`.
+
+`rbw item collections` changes the collections of an entry in an
+organization, and nothing else; the entry stays in its organization. It takes
+the ids of every collection the entry is to be in, which must be collections
+of its organization, one at least. Like the official clients, `rbw` lets an
+account change the collections of an entry it can edit and see the password
+of, or of an entry in a collection it manages, and only put it in or take it
+out of collections that aren't `readOnly`; the entry stays in its read-only
+collections, so give their ids too. It fails with `forbidden` otherwise,
+`not_found` for an unknown collection or one of another organization, and
+`invalid_input` for a personal entry or no collection. If the entry's
+collections changed on the server since the last sync, it fails with
+`conflict`: run `rbw sync`, look at `collectionIds` again, and retry. A
+server that doesn't say which collections the entry is in fails with
+`server`, as the change couldn't be checked.
 
 These aren't supported yet:
 

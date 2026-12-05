@@ -335,6 +335,18 @@ pub fn partial(
     })
 }
 
+pub fn set_collections(
+    access_token: &str,
+    refresh_token: &str,
+    id: &str,
+    change: crate::api::CollectionChange,
+) -> Result<(Option<RefreshedTokens>, ())> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.set_collections(access_token, id, change)
+    })
+}
+
 pub fn icon(host: &str) -> Result<Option<Vec<u8>>> {
     let (client, config) = api_client()?;
     client.icon(&config.icons_url(), host)

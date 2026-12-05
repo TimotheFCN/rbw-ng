@@ -1164,6 +1164,28 @@ pub fn move_to(id: &str, folder: Option<&str>) -> anyhow::Result<()> {
     })
 }
 
+// Puts an entry of an organization in these collections instead of its
+// own. It changes them from what the last sync saw, and fails with a
+// conflict if they changed on the server since.
+pub fn collections(
+    id: &str,
+    collection_ids: &[String],
+) -> anyhow::Result<()> {
+    crate::commands::unlock()?;
+    let db = crate::commands::load_db()?;
+    let entry = find(&db, id)?;
+    let change =
+        crate::orgs::new_collections_by_ids(&db, entry, collection_ids)?;
+    let (access_token, refresh_token) = tokens(&db)?;
+    let written = rbw::actions::set_collections(
+        &access_token,
+        &refresh_token,
+        &entry.id,
+        change.of(entry),
+    )?;
+    print_saved(written, &entry.id)
+}
+
 // Opens an entry that asks for the master password again, so that its
 // secrets can be read for a while.
 pub fn unlock(id: &str, password_stdin: bool) -> anyhow::Result<()> {

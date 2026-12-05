@@ -2,7 +2,7 @@ function __fish_rbw_get_completion_name
     set -l cmd (commandline -xpc)
     set -e cmd[1] # rbw
 
-    argparse -i folder= org= collection= f/field= full raw clipboard i/ignorecase h/help l/list-fields list-editable-fields create -- $cmd
+    argparse -i folder= org= collection= set-collection= f/field= full raw clipboard i/ignorecase h/help l/list-fields list-editable-fields create -- $cmd
     set -e argv[1] # get or edit
 
     set -l candidates (command rbw list --fields name,folder,user)
@@ -62,7 +62,7 @@ function __fish_rbw_get_completion_fields
         set -a cmd $token
     end
 
-    argparse -i folder= org= collection= f/field= full raw clipboard i/ignorecase h/help l/list-fields list-editable-fields create -- $cmd
+    argparse -i folder= org= collection= set-collection= f/field= full raw clipboard i/ignorecase h/help l/list-fields list-editable-fields create -- $cmd
     set -l subcommand $argv[1]
     set -e argv[1] # get or edit
 
@@ -98,5 +98,6 @@ complete -f -c rbw -n '__fish_seen_subcommand_from edit' -l create -d 'Create th
 complete -f -c rbw -n '__fish_seen_subcommand_from edit' -l folder -r -d 'Folder name to search in' -a '(command rbw list --fields folder)'
 complete -f -c rbw -n '__fish_seen_subcommand_from edit' -l org -r -d 'Organization name or id to search in' -a '(command rbw list --fields org)'
 complete -f -c rbw -n '__fish_seen_subcommand_from edit' -l collection -r -d 'Collection name or id to search in' -a '(command rbw list --fields collection | string split ,)'
+complete -f -c rbw -n '__fish_seen_subcommand_from edit' -l set-collection -r -d 'Collection of its organization to put the entry in' -a '(command rbw list --fields collection | string split ,)'
 complete -f -c rbw -n '__fish_seen_subcommand_from edit' -s i -l ignorecase -d 'Ignore case'
 complete -f -c rbw -n '__fish_seen_subcommand_from edit' -s h -l help -d 'Print help'
