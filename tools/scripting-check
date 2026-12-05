@@ -329,8 +329,41 @@ def protected_kinds(server, email, password):
             for kind, item in items.items()}
 
 
-def organizations(rbw, quiet, shared_id):
-    """An entry shared through an organization: read, edited, deleted."""
+def vault_keys(server, email, password):
+    """Logs in to the server's API; returns a function that calls it, the
+    account's key and its organizations' keys by id."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    call, _ = api(server, email, password)
+    profile = call("/api/accounts/profile")
+    user_key = decrypt(*stretched_key(email, password), profile["key"])
+    private_key = serialization.load_der_private_key(
+        decrypt(user_key[:32], user_key[32:], profile["privateKey"]), None)
+    org_keys = {
+        org["id"]: private_key.decrypt(
+            base64.b64decode(org["key"].split(".", 1)[1]),
+            padding.OAEP(mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(),
+                         label=None))
+        for org in profile["organizations"]
+    }
+    return call, user_key, org_keys
+
+
+def opens_with(key, cipherstring):
+    """Whether the key opens the cipherstring."""
+    from cryptography.exceptions import InvalidSignature
+
+    try:
+        decrypt(key[:32], key[32:], cipherstring)
+    except InvalidSignature:
+        return False
+    return True
+
+
+def organizations(rbw, quiet, shared_id, server, email, password):
+    """An entry shared through an organization: read, edited, deleted; and
+    new entries made in it."""
     shared = next(i for i in rbw.json("item", "list", env=quiet) if i["id"] == shared_id)
     check("list has the organization's entry",
           shared["organizationId"] and shared["name"] == "Family router"
@@ -355,11 +388,175 @@ def organizations(rbw, quiet, shared_id):
                       stdin=json.dumps({**fresh, "organizationId": None}))
     check("edit out of the organization is unsupported", error["code"] == "unsupported",
           str(error))
-    error = rbw.error("item", "create", stdin=json.dumps({**full, "id": None}))
-    check("create refuses an organization", error["code"] == "unsupported", str(error))
     rbw.run("item", "delete", shared_id, env=quiet)
     check("delete moves it to the trash",
           all(i["id"] != shared_id for i in rbw.json("item", "list", env=quiet)))
+
+    org_id = shared["organizationId"]
+    collection_id = full["collectionIds"][0]
+    call, user_key, org_keys = vault_keys(server, email, password)
+    wifi = {"type": 1, "name": "Family wifi", "organizationId": org_id,
+            "login": {"username": "guest", "password": "wifi-password"}}
+    made = rbw.json("item", "create", env=quiet,
+                    stdin=json.dumps({**wifi, "collectionIds": [collection_id]}))
+    check("create makes an entry in a collection of the organization",
+          made["organizationId"] == org_id and made["collectionIds"] == [collection_id]
+          and made["name"] == "Family wifi", str(made))
+    saved = call(f"/api/ciphers/{made['id']}")
+    check("it is encrypted with the organization's key, not the account's",
+          opens_with(org_keys[org_id], saved["name"])
+          and opens_with(org_keys[org_id], saved["login"]["password"])
+          and not opens_with(user_key, saved["name"])
+          and saved["collectionIds"] == [collection_id], str(saved))
+    check("and reads back", rbw.run("item", "get", made["id"], "--field", "password",
+                                    env=quiet).stdout == "wifi-password\n")
+    for collection_ids, code, what in (
+            ([], "invalid_input", "no collection"),
+            (["00000000-0000-0000-0000-000000000000"], "not_found", "an unknown collection")):
+        error = rbw.error("item", "create",
+                          stdin=json.dumps({**wifi, "collectionIds": collection_ids}))
+        check(f"create in an organization refuses {what}", error["code"] == code, str(error))
+    error = rbw.error("item", "create", stdin=json.dumps({
+        **wifi, "organizationId": "00000000-0000-0000-0000-000000000000",
+        "collectionIds": [collection_id]}))
+    check("and an unknown organization", error["code"] == "not_found", str(error))
+
+    rbw.run("add", "--org", "Family", "--collection", "Shared", "Family printer", "admin",
+            env=quiet, stdin="printer-password\n")
+    printer = next(i for i in rbw.json("item", "list", env=quiet)
+                   if i["name"] == "Family printer")
+    check("add --org --collection makes it there",
+          printer["organizationId"] == org_id and printer["collectionIds"] == [collection_id]
+          and opens_with(org_keys[org_id], call(f"/api/ciphers/{printer['id']}")["name"]),
+          str(printer))
+    generated = rbw.run("generate", "--org", "Family", "--collection", "Shared",
+                       "20", "Family NAS", "admin", env=quiet).stdout.strip()
+    check("generate --org --collection saves what it prints",
+          len(generated) == 20 and rbw.run("get", "--org", "Family", "Family NAS",
+                                          env=quiet).stdout.strip() == generated)
+    failed = rbw.fails("generate", "--org", "Family", "--collection", "Nowhere", "20",
+                       "Family TV", env=quiet, needle="Nowhere")
+    check("generate with an unknown collection fails before printing or saving",
+          failed.stdout == ""
+          and all(i["name"] != "Family TV" for i in rbw.json("item", "list", env=quiet)))
+
+
+def member(server, password):
+    """A member of an organization who can write in two of its collections
+    and only read a third: entries made in them, moved between them, and
+    what the member may not do."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    owner = f"scripting-owner-{secrets.token_hex(4)}@example.com"
+    email = f"scripting-member-{secrets.token_hex(4)}@example.com"
+    router_id, _ = share_login(server, owner, password, register(server, owner, password))
+    member_public = register(server, email, password)
+    call, _, org_keys = vault_keys(server, owner, password)
+    (org_id, org_key), = org_keys.items()
+    seal = lambda text: encrypt(org_key[:32], org_key[32:], text.encode())
+    owner_id = call("/api/accounts/profile")["id"]
+    new_collection = lambda name: call(f"/api/organizations/{org_id}/collections", {
+        "name": seal(name), "groups": [], "users": [], "externalId": None})["id"]
+    shared = call(f"/api/ciphers/{router_id}")["collectionIds"][0]
+    projects, archive = new_collection("Projects"), new_collection("Archive")
+    access = lambda collection_id, read_only=False: {
+        "id": collection_id, "readOnly": read_only, "hidePasswords": False, "manage": False}
+    # without mail, the server takes the invitation as accepted
+    call(f"/api/organizations/{org_id}/users/invite", {
+        "emails": [email], "groups": [], "type": 2, "permissions": {},
+        "collections": [access(shared), access(projects), access(archive, True)]})
+    member_id = next(user["id"] for user in call(f"/api/organizations/{org_id}/users")["data"]
+                     if user["email"] == email)
+    wrapped = serialization.load_der_public_key(member_public).encrypt(
+        org_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()),
+                              algorithm=hashes.SHA1(), label=None))
+    call(f"/api/organizations/{org_id}/users/{member_id}/confirm", {"key": f"4.{b64(wrapped)}"})
+    owner_entry = lambda name, *collection_ids: call("/api/ciphers/create", {
+        "cipher": {"type": 2, "name": seal(name), "organizationId": org_id,
+                   "encryptedFor": owner_id, "secureNote": {"type": 0}},
+        "collectionIds": list(collection_ids)})["id"]
+    archived = owner_entry("Old note", archive)
+    both = owner_entry("Both note", shared, archive)
+
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, email)
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    try:
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        check("a member sees the organization", rbw.json("organization", "list", env=quiet)
+              == [{"object": "organization", "id": org_id, "name": "Family"}])
+        listed = {c["name"]: c for c in rbw.json("collection", "list", env=quiet)}
+        check("and the collections it is in, with what it may do",
+              sorted(listed) == ["Archive", "Projects", "Shared"]
+              and listed["Archive"]["readOnly"] is True
+              and listed["Projects"]["readOnly"] is False
+              and listed["Archive"]["organizationId"] == org_id, str(listed))
+        old = rbw.json("item", "get", archived, env=quiet)
+        check("an entry of a read-only collection can't be edited",
+              old["edit"] is False and old["collectionIds"] == [archive], str(old))
+        for args, what in ((("item", "collections", archived, projects), "nor moved"),
+                           (("item", "collections", both, shared),
+                            "nor taken out of a read-only collection")):
+            error = rbw.error(*args)
+            check(f"{what}", error["code"] == "forbidden", str(error))
+
+        note = {"type": 2, "name": "Team note", "notes": "hello", "secureNote": {"type": 0},
+                "organizationId": org_id}
+        error = rbw.error("item", "create",
+                          stdin=json.dumps({**note, "collectionIds": [archive]}))
+        check("create refuses a read-only collection", error["code"] == "forbidden", str(error))
+        made = rbw.json("item", "create", env=quiet,
+                        stdin=json.dumps({**note, "collectionIds": [projects]}))
+        saved = call(f"/api/ciphers/{made['id']}")
+        check("a member's new entry opens with the organization's key",
+              decrypt(org_key[:32], org_key[32:], saved["name"]) == b"Team note"
+              and decrypt(org_key[:32], org_key[32:], saved["notes"]) == b"hello")
+
+        moved = rbw.json("item", "collections", made["id"], projects, shared, env=quiet)
+        check("item collections puts it in these collections",
+              sorted(moved["collectionIds"]) == sorted([projects, shared])
+              and sorted(call(f"/api/ciphers/{made['id']}")["collectionIds"])
+              == sorted([projects, shared]), str(moved))
+        rbw.run("edit", "--set-collection", "Shared", "Team note", env=quiet)
+        check("edit --set-collection too",
+              rbw.json("item", "get", made["id"], env=quiet)["collectionIds"] == [shared])
+        rbw.run("edit", "--set-collection", "Shared", "--set-collection", "Projects", "Bank",
+                env=quiet)
+        bank = next(i for i in rbw.json("item", "list", env=quiet) if i["name"] == "Bank")
+        check("without the master password again for an entry that asks for it",
+              sorted(bank["collectionIds"]) == sorted([shared, projects]), str(bank))
+        line = next(line for line in rbw.run("list", "--fields", "name,org,collection",
+                                             env=quiet).stdout.splitlines()
+                    if line.startswith("Team note\t"))
+        check("list shows its organization and collection", line == "Team note\tFamily\tShared",
+              line)
+        kept = rbw.json("item", "collections", both, archive, projects, env=quiet)
+        check("an entry leaves a collection and stays in a read-only one",
+              sorted(kept["collectionIds"]) == sorted([archive, projects]), str(kept))
+
+        call(f"/api/ciphers/{made['id']}/collections", {"collectionIds": [projects]})
+        error = rbw.error("item", "collections", made["id"], shared, projects)
+        check("collections changed elsewhere since the sync are a conflict",
+              error["code"] == "conflict"
+              and call(f"/api/ciphers/{made['id']}")["collectionIds"] == [projects], str(error))
+        rbw.run("sync", env=quiet)
+        check("and the change goes through after a sync",
+              rbw.json("item", "collections", made["id"], shared, env=quiet)["collectionIds"]
+              == [shared])
+
+        personal = rbw.json("item", "create", env=quiet, stdin=json.dumps(
+            {"type": 2, "name": "Mine", "secureNote": {"type": 0}}))
+        for args, code, what in (
+                ((personal["id"], shared), "invalid_input", "a personal entry"),
+                ((made["id"],), "invalid_input", "no collection"),
+                ((made["id"], "00000000-0000-0000-0000-000000000000"), "not_found",
+                 "an unknown collection")):
+            error = rbw.error("item", "collections", *args)
+            check(f"item collections refuses {what}", error["code"] == code, str(error))
+    finally:
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def agent(rbw, action):
@@ -607,7 +804,8 @@ def api(server, email, password):
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {access_token}"})
         with urllib.request.urlopen(request) as response:
-            return json.loads(response.read())
+            answer = response.read()
+            return json.loads(answer) if answer else None
 
     return call, master_hash
 
@@ -762,7 +960,7 @@ def scenario(server, password):
         check("create takes base64 JSON", mail["login"]["uris"][0]["match"] == 3)
 
         kinds(rbw, quiet)
-        organizations(rbw, quiet, shared_id)
+        organizations(rbw, quiet, shared_id, server, email, password)
         folders(rbw, quiet)
         favorites(rbw, quiet)
         other_device(rbw, quiet, server, email, password)
@@ -991,6 +1189,7 @@ def main():
             parser.error(f"no {name} in {BIN}")
     try:
         scenario(args.server, args.password)
+        member(args.server, args.password)
         two_step(args.server, args.password)
         registering(args.server, args.password)
         wrong_server(args.server, args.password)

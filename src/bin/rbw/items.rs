@@ -1,6 +1,7 @@
-// rbw item and rbw folder: entries and folders as JSON in Bitwarden's
-// format, the format of the official CLI and of Bitwarden's JSON export, for
-// programs that drive rbw. They are found by id only, never by name. See
+// rbw item, rbw folder, rbw organization and rbw collection: entries,
+// folders, organizations and collections as JSON in Bitwarden's format, the
+// format of the official CLI and of Bitwarden's JSON export, for programs
+// that drive rbw. They are found by id only, never by name. See
 // docs/scripting.md.
 
 use anyhow::Context as _;
@@ -42,6 +43,7 @@ fn item_json(
         "object": "item",
         "id": entry.id,
         "organizationId": entry.org_id,
+        "collectionIds": entry.collection_ids,
         "folderId": entry.folder_id,
         "type": type_id(&entry.data),
         "reprompt": u8::from(entry.master_password_reprompt()),
@@ -538,7 +540,8 @@ pub fn code(id: &str) -> anyhow::Result<()> {
 }
 
 // An item as a program sends it, in Bitwarden's format. Other keys, such
-// as object, id or collectionIds, are ignored.
+// as object, are ignored, and so are collectionIds but for creating an
+// entry in an organization.
 #[derive(serde::Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct ItemIn {
@@ -550,6 +553,7 @@ struct ItemIn {
     folder_id: Option<String>,
     #[serde(default)]
     organization_id: OrganizationIn,
+    collection_ids: Option<Vec<String>>,
     // missing: unchanged by an edit
     favorite: Option<bool>,
     // what the program read: an edit fails if the entry changed since
@@ -703,35 +707,57 @@ fn read_stdin_item() -> anyhow::Result<ItemIn> {
     })
 }
 
+// The keys that an entry's values are encrypted with: its own key if it
+// has one, which is encrypted with its organization's key, or else the
+// account's.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Keys<'a> {
+    entry_key: Option<&'a str>,
+    org_id: Option<&'a str>,
+}
+
+impl<'a> Keys<'a> {
+    fn of(entry: &'a rbw::db::Entry) -> Self {
+        Self {
+            entry_key: entry.key.as_deref(),
+            org_id: entry.org_id.as_deref(),
+        }
+    }
+
+    // A new entry has no key of its own, as rbw creates it.
+    fn new_entry(target: Option<&'a crate::orgs::Target>) -> Self {
+        Self {
+            entry_key: None,
+            org_id: target.map(|target| target.org_id.as_str()),
+        }
+    }
+}
+
 // Encrypts a value for an entry; the official clients store an empty value
 // as null.
 fn encrypt(
     value: Option<&str>,
-    entry: Option<&rbw::db::Entry>,
+    keys: Keys,
 ) -> anyhow::Result<Option<String>> {
     value
         .filter(|value| !value.is_empty())
         .map(|value| {
-            crate::actions::encrypt(
-                value,
-                entry.and_then(|entry| entry.key.as_deref()),
-                entry.and_then(|entry| entry.org_id.as_deref()),
-            )
+            crate::actions::encrypt(value, keys.entry_key, keys.org_id)
         })
         .transpose()
 }
 
 fn encrypt_fields(
     fields: &[FieldIn],
-    entry: Option<&rbw::db::Entry>,
+    keys: Keys,
 ) -> anyhow::Result<Vec<rbw::db::Field>> {
     fields
         .iter()
         .map(|field| {
             Ok(rbw::db::Field {
                 ty: Some(field.ty),
-                name: encrypt(field.name.as_deref(), entry)?,
-                value: encrypt(field.value.as_deref(), entry)?,
+                name: encrypt(field.name.as_deref(), keys)?,
+                value: encrypt(field.value.as_deref(), keys)?,
                 linked_id: field.linked_id,
             })
         })
@@ -740,7 +766,7 @@ fn encrypt_fields(
 
 fn encrypt_uris(
     login: &LoginIn,
-    entry: Option<&rbw::db::Entry>,
+    keys: Keys,
 ) -> anyhow::Result<Vec<rbw::db::Uri>> {
     login
         .uris
@@ -751,21 +777,23 @@ fn encrypt_uris(
             Some(crate::commands::encrypt_uri(
                 text,
                 uri.match_type,
-                entry.and_then(|entry| entry.key.as_deref()),
-                entry.and_then(|entry| entry.org_id.as_deref()),
+                keys.entry_key,
+                keys.org_id,
             ))
         })
         .collect()
 }
 
-// The type's part of an item, encrypted for the entry it replaces, if any.
-// A new password goes into the history.
+// The type's part of an item, encrypted with keys: for the entry it
+// replaces, if any, or for a new one. A new password goes into the
+// history.
 fn encrypt_data(
     item: &ItemIn,
     entry: Option<&rbw::db::Entry>,
+    keys: Keys,
     history: &mut Vec<rbw::db::HistoryEntry>,
 ) -> anyhow::Result<rbw::db::EntryData> {
-    let value = |value: Option<&str>| encrypt(value, entry);
+    let value = |value: Option<&str>| encrypt(value, keys);
     Ok(match item.ty {
         LOGIN => {
             let default = LoginIn::default();
@@ -797,7 +825,7 @@ fn encrypt_data(
                 username: value(login.username.as_deref())?,
                 password,
                 totp: value(login.totp.as_deref())?,
-                uris: encrypt_uris(login, entry)?,
+                uris: encrypt_uris(login, keys)?,
             }
         }
         CARD => {
@@ -951,14 +979,25 @@ fn same_id(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
+// The organization and collections a new item goes in, if it names an
+// organization.
+fn new_item_target(
+    item: &ItemIn,
+    db: &rbw::db::Db,
+) -> anyhow::Result<Option<crate::orgs::Target>> {
+    let OrganizationIn::Given(Some(org_id)) = &item.organization_id else {
+        return Ok(None);
+    };
+    crate::orgs::target_by_ids(
+        db,
+        org_id,
+        item.collection_ids.as_deref().unwrap_or_default(),
+    )
+    .map(Some)
+}
+
 pub fn create() -> anyhow::Result<()> {
     let item = read_stdin_item()?;
-    if matches!(item.organization_id, OrganizationIn::Given(Some(_))) {
-        return Err(coded(
-            ErrorCode::Unsupported,
-            "creating entries in organizations isn't supported yet",
-        ));
-    }
     crate::commands::unlock()?;
     let mut db = crate::commands::load_db()?;
     if db.user_id.is_none() {
@@ -968,11 +1007,16 @@ pub fn create() -> anyhow::Result<()> {
     }
     let user_id = crate::commands::user_id(&db)?.to_string();
     let (access_token, refresh_token) = tokens(&db)?;
+    let target = new_item_target(&item, &db)?;
+    // the values of an entry in an organization are encrypted with the
+    // organization's key
+    let keys = Keys::new_entry(target.as_ref());
 
-    let name = crate::actions::encrypt(&item.name, None, None)?;
-    let notes = encrypt(item.notes.as_deref(), None)?;
-    let fields = encrypt_fields(item.fields.as_deref().unwrap_or(&[]), None)?;
-    let data = encrypt_data(&item, None, &mut vec![])?;
+    let name =
+        crate::actions::encrypt(&item.name, keys.entry_key, keys.org_id)?;
+    let notes = encrypt(item.notes.as_deref(), keys)?;
+    let fields = encrypt_fields(item.fields.as_deref().unwrap_or(&[]), keys)?;
+    let data = encrypt_data(&item, None, keys, &mut vec![])?;
     let written = rbw::actions::add(
         &access_token,
         &refresh_token,
@@ -983,6 +1027,7 @@ pub fn create() -> anyhow::Result<()> {
         notes.as_deref(),
         item.folder_id.as_deref(),
         item.favorite.unwrap_or(false),
+        target.as_ref().map(crate::orgs::Target::in_organization),
     )?;
     let id = written.1.id.clone();
     print_saved(written, &id)
@@ -1029,11 +1074,11 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
         entry.key.as_deref(),
         entry.org_id.as_deref(),
     )?;
-    let notes = encrypt(item.notes.as_deref(), Some(entry))?;
-    let fields =
-        encrypt_fields(item.fields.as_deref().unwrap_or(&[]), Some(entry))?;
+    let keys = Keys::of(entry);
+    let notes = encrypt(item.notes.as_deref(), keys)?;
+    let fields = encrypt_fields(item.fields.as_deref().unwrap_or(&[]), keys)?;
     let mut history = entry.history.clone();
-    let data = encrypt_data(&item, Some(entry), &mut history)?;
+    let data = encrypt_data(&item, Some(entry), keys, &mut history)?;
     // the entry on stdin says which version it was read from; without one,
     // the edit is checked against the last sync
     let revision_date = crate::commands::require_revision_date(
@@ -1119,6 +1164,28 @@ pub fn move_to(id: &str, folder: Option<&str>) -> anyhow::Result<()> {
     })
 }
 
+// Puts an entry of an organization in these collections instead of its
+// own. It changes them from what the last sync saw, and fails with a
+// conflict if they changed on the server since.
+pub fn collections(
+    id: &str,
+    collection_ids: &[String],
+) -> anyhow::Result<()> {
+    crate::commands::unlock()?;
+    let db = crate::commands::load_db()?;
+    let entry = find(&db, id)?;
+    let change =
+        crate::orgs::new_collections_by_ids(&db, entry, collection_ids)?;
+    let (access_token, refresh_token) = tokens(&db)?;
+    let written = rbw::actions::set_collections(
+        &access_token,
+        &refresh_token,
+        &entry.id,
+        change.of(entry),
+    )?;
+    print_saved(written, &entry.id)
+}
+
 // Opens an entry that asks for the master password again, so that its
 // secrets can be read for a while.
 pub fn unlock(id: &str, password_stdin: bool) -> anyhow::Result<()> {
@@ -1180,6 +1247,47 @@ pub fn folder_create(name: &str) -> anyhow::Result<()> {
 
 fn folder_json(id: &str, name: &str) -> Value {
     json!({ "object": "folder", "id": id, "name": name })
+}
+
+pub fn organization_list() -> anyhow::Result<()> {
+    crate::commands::unlock()?;
+    let db = crate::commands::load_db()?;
+    print_json(&Value::Array(
+        db.organizations
+            .iter()
+            .map(|org| {
+                json!({ "object": "organization", "id": org.id, "name": org.name })
+            })
+            .collect(),
+    ))
+}
+
+// A collection whose name can't be decrypted is listed with a null name.
+pub fn collection_list() -> anyhow::Result<()> {
+    crate::commands::unlock()?;
+    let db = crate::commands::load_db()?;
+    let names = crate::orgs::Names::load(&db, true)?;
+    print_json(&Value::Array(
+        db.collections
+            .iter()
+            .map(|collection| collection_json(collection, &names))
+            .collect(),
+    ))
+}
+
+fn collection_json(
+    collection: &rbw::db::Collection,
+    names: &crate::orgs::Names,
+) -> Value {
+    json!({
+        "object": "collection",
+        "id": collection.id,
+        "organizationId": collection.org_id,
+        "name": names.collection(&collection.id),
+        "readOnly": collection.read_only,
+        "hidePasswords": collection.hide_passwords,
+        "manage": collection.manage,
+    })
 }
 
 #[cfg(test)]
@@ -1246,6 +1354,7 @@ mod test {
             .map(|data| rbw::db::Entry {
                 id: "id".to_string(),
                 org_id: None,
+                collection_ids: vec![],
                 folder: None,
                 folder_id: None,
                 name: next().unwrap(),
@@ -1302,6 +1411,123 @@ mod test {
             collect_entry_cipherstrings(&entry, true, &mut collected);
             assert_eq!(collected, opened);
         }
+    }
+
+    #[test]
+    fn items_have_their_collections() {
+        let mut entry = entries().remove(1);
+        let item = item_json(&entry, false, &mut |_, _| None);
+        assert_eq!(item["organizationId"], Value::Null);
+        assert_eq!(item["collectionIds"], json!([]));
+        entry.org_id = Some("o1".to_string());
+        entry.collection_ids = vec!["c1".to_string(), "c2".to_string()];
+        let item = item_json(&entry, true, &mut |_, _| None);
+        assert_eq!(item["organizationId"], "o1");
+        assert_eq!(item["collectionIds"], json!(["c1", "c2"]));
+    }
+
+    #[test]
+    fn collections_say_what_the_account_may_do() {
+        let db = crate::orgs::test::db();
+        let names = crate::orgs::test::names(&db);
+        assert_eq!(
+            collection_json(&db.collections[1], &names),
+            json!({
+                "object": "collection",
+                "id": "c2",
+                "organizationId": "o1",
+                "name": "Read only",
+                "readOnly": true,
+                "hidePasswords": false,
+                "manage": false,
+            })
+        );
+        assert_eq!(
+            collection_json(&db.collections[4], &names)["name"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn a_new_item_in_an_organization_is_encrypted_with_its_key() {
+        let db = crate::orgs::test::db();
+        let target =
+            |json: &str| new_item_target(&read_item(json).unwrap(), &db);
+        for personal in [
+            r#"{"type":2,"name":"x"}"#,
+            r#"{"type":2,"name":"x","collectionIds":["c1"]}"#,
+            r#"{"type":2,"name":"x","organizationId":null,"collectionIds":["c1"]}"#,
+        ] {
+            let target = target(personal).unwrap();
+            assert_eq!(target, None, "{personal}");
+            assert_eq!(
+                Keys::new_entry(target.as_ref()),
+                Keys {
+                    entry_key: None,
+                    org_id: None
+                }
+            );
+        }
+        let shared = target(
+            r#"{"type":2,"name":"x","organizationId":"O1","collectionIds":["c5","c1","c5"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shared,
+            Some(crate::orgs::Target {
+                org_id: "o1".to_string(),
+                collection_ids: vec!["c5".to_string(), "c1".to_string()],
+            })
+        );
+        assert_eq!(
+            Keys::new_entry(shared.as_ref()),
+            Keys {
+                entry_key: None,
+                org_id: Some("o1")
+            }
+        );
+        for (item, code) in [
+            (
+                r#"{"type":2,"name":"x","organizationId":"o1"}"#,
+                ErrorCode::InvalidInput,
+            ),
+            (
+                r#"{"type":2,"name":"x","organizationId":"o1","collectionIds":[]}"#,
+                ErrorCode::InvalidInput,
+            ),
+            (
+                r#"{"type":2,"name":"x","organizationId":"o1","collectionIds":["c2"]}"#,
+                ErrorCode::Forbidden,
+            ),
+            (
+                r#"{"type":2,"name":"x","organizationId":"o1","collectionIds":["c3"]}"#,
+                ErrorCode::NotFound,
+            ),
+            (
+                r#"{"type":2,"name":"x","organizationId":"o9","collectionIds":["c1"]}"#,
+                ErrorCode::NotFound,
+            ),
+        ] {
+            assert_eq!(
+                rbw::error::code(&target(item).unwrap_err()),
+                code,
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_edit_encrypts_with_the_entrys_keys() {
+        let mut entry = entries().remove(0);
+        entry.key = Some("2.entry-key".to_string());
+        entry.org_id = Some("o1".to_string());
+        assert_eq!(
+            Keys::of(&entry),
+            Keys {
+                entry_key: Some("2.entry-key"),
+                org_id: Some("o1")
+            }
+        );
     }
 
     #[test]
