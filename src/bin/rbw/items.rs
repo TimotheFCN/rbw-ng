@@ -1246,6 +1246,7 @@ mod test {
             .map(|data| rbw::db::Entry {
                 id: "id".to_string(),
                 org_id: None,
+                collection_ids: vec![],
                 folder: None,
                 folder_id: None,
                 name: next().unwrap(),

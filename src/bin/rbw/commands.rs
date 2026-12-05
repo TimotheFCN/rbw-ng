@@ -5579,6 +5579,7 @@ mod test {
         rbw::db::Entry {
             id: uuid::Uuid::new_v4().to_string(),
             org_id: Some("org".to_string()),
+            collection_ids: vec![],
             folder: Some(s("folder")),
             folder_id: None,
             name: s("name"),
@@ -5927,6 +5928,7 @@ mod test {
             rbw::db::Entry {
                 id: id.to_string(),
                 org_id: None,
+                collection_ids: vec![],
                 folder: folder.map(|_| "encrypted folder name".to_string()),
                 folder_id: None,
                 name: "this is the encrypted name".to_string(),
@@ -6110,6 +6112,7 @@ mod test_editable_fields {
         rbw::db::Entry {
             id: "id".to_string(),
             org_id: None,
+            collection_ids: vec![],
             folder: None,
             folder_id: None,
             name: "name".to_string(),

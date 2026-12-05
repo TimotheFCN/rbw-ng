@@ -159,17 +159,7 @@ pub fn unlock_with_key<S: std::hash::BuildHasher>(
 pub async fn sync(
     access_token: &str,
     refresh_token: &str,
-) -> Result<(
-    Option<RefreshedTokens>,
-    (
-        String,
-        String,
-        std::collections::HashMap<String, String>,
-        Vec<crate::db::Entry>,
-        Vec<crate::db::Folder>,
-        String,
-    ),
-)> {
+) -> Result<(Option<RefreshedTokens>, crate::api::SyncData)> {
     with_exchange_refresh_token_async(
         access_token,
         refresh_token,
@@ -181,16 +171,7 @@ pub async fn sync(
     .await
 }
 
-async fn sync_once(
-    access_token: &str,
-) -> Result<(
-    String,
-    String,
-    std::collections::HashMap<String, String>,
-    Vec<crate::db::Entry>,
-    Vec<crate::db::Folder>,
-    String,
-)> {
+async fn sync_once(access_token: &str) -> Result<crate::api::SyncData> {
     let (client, _) = api_client_async().await?;
     client.sync(access_token).await
 }

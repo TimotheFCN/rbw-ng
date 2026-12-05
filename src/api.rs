@@ -421,6 +421,23 @@ struct SyncRes {
     profile: SyncResProfile,
     #[serde(rename = "Folders", alias = "folders")]
     folders: Vec<SyncResFolder>,
+    // each one read on its own, so that one the server sends wrong costs
+    // only itself
+    #[serde(rename = "Collections", alias = "collections", default)]
+    collections: Option<Vec<serde_json::Value>>,
+}
+
+// What a sync brings: the account's keys and id, and its vault.
+#[derive(Debug)]
+pub struct SyncData {
+    pub protected_key: String,
+    pub protected_private_key: String,
+    pub protected_org_keys: std::collections::HashMap<String, String>,
+    pub user_id: String,
+    pub entries: Vec<crate::db::Entry>,
+    pub folders: Vec<crate::db::Folder>,
+    pub organizations: Vec<crate::db::Organization>,
+    pub collections: Vec<crate::db::Collection>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -431,6 +448,8 @@ struct SyncResCipher {
     folder_id: Option<String>,
     #[serde(rename = "OrganizationId", alias = "organizationId")]
     organization_id: Option<String>,
+    #[serde(rename = "CollectionIds", alias = "collectionIds", default)]
+    collection_ids: Option<Vec<String>>,
     #[serde(rename = "Name", alias = "name")]
     name: String,
     #[serde(rename = "Login", alias = "login")]
@@ -605,6 +624,11 @@ impl SyncResCipher {
         Some(crate::db::Entry {
             id: self.id.clone(),
             org_id: self.organization_id.clone(),
+            collection_ids: self
+                .organization_id
+                .as_ref()
+                .and_then(|_| self.collection_ids.clone())
+                .unwrap_or_default(),
             folder,
             folder_id: folder_id.map(std::string::ToString::to_string),
             name: self.name.clone(),
@@ -640,6 +664,70 @@ struct SyncResProfileOrganization {
     id: String,
     #[serde(rename = "Key", alias = "key")]
     key: String,
+    #[serde(rename = "Name", alias = "name", default)]
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct SyncResCollection {
+    #[serde(rename = "Id", alias = "id")]
+    id: String,
+    #[serde(rename = "OrganizationId", alias = "organizationId")]
+    organization_id: String,
+    #[serde(rename = "Name", alias = "name")]
+    name: String,
+    #[serde(rename = "ReadOnly", alias = "readOnly", default)]
+    read_only: Option<bool>,
+    #[serde(rename = "HidePasswords", alias = "hidePasswords", default)]
+    hide_passwords: Option<bool>,
+    #[serde(rename = "Manage", alias = "manage", default)]
+    manage: Option<bool>,
+}
+
+impl SyncRes {
+    // The organizations, named by their id when the server sends no name.
+    fn organizations(&self) -> Vec<crate::db::Organization> {
+        self.profile
+            .organizations
+            .iter()
+            .map(|org| crate::db::Organization {
+                id: org.id.clone(),
+                name: org
+                    .name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| org.id.clone()),
+            })
+            .collect()
+    }
+
+    // The collections the server sent, leaving out any it sent wrong.
+    fn collections(&self) -> Vec<crate::db::Collection> {
+        self.collections
+            .iter()
+            .flatten()
+            .filter_map(|collection| {
+                match <SyncResCollection as serde::Deserialize>::deserialize(
+                    collection,
+                ) {
+                    Ok(collection) => Some(crate::db::Collection {
+                        id: collection.id,
+                        org_id: collection.organization_id,
+                        name: collection.name,
+                        read_only: collection.read_only.unwrap_or(false),
+                        hide_passwords: collection
+                            .hide_passwords
+                            .unwrap_or(false),
+                        manage: collection.manage.unwrap_or(false),
+                    }),
+                    Err(e) => {
+                        log::warn!("ignoring a collection from sync: {e}");
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(serde::Deserialize, Debug, Clone)]
@@ -1788,17 +1876,7 @@ impl Client {
         Ok((sso_code, sso_code_verifier, callback_url))
     }
 
-    pub async fn sync(
-        &self,
-        access_token: &str,
-    ) -> Result<(
-        String,
-        String,
-        std::collections::HashMap<String, String>,
-        Vec<crate::db::Entry>,
-        Vec<crate::db::Folder>,
-        String,
-    )> {
+    pub async fn sync(&self, access_token: &str) -> Result<SyncData> {
         let client = self.reqwest_client().await?;
         let res = client
             .get(self.api_url("/sync"))
@@ -1811,7 +1889,7 @@ impl Client {
         match res.status() {
             reqwest::StatusCode::OK => {
                 let sync_res: SyncRes = res.json_with_path().await?;
-                let ciphers = {
+                let entries = {
                     // the last folder with an id wins, as it always did
                     let folders: std::collections::HashMap<_, _> = sync_res
                         .folders
@@ -1826,27 +1904,31 @@ impl Client {
                         .filter_map(|cipher| cipher.to_entry(&folders))
                         .collect()
                 };
-                let folders = sync_res.folders;
-                let org_keys = sync_res
+                let organizations = sync_res.organizations();
+                let collections = sync_res.collections();
+                let protected_org_keys = sync_res
                     .profile
                     .organizations
                     .iter()
                     .map(|org| (org.id.clone(), org.key.clone()))
                     .collect();
-                Ok((
-                    sync_res.profile.key,
-                    sync_res.profile.private_key,
-                    org_keys,
-                    ciphers,
-                    folders
+                Ok(SyncData {
+                    protected_key: sync_res.profile.key,
+                    protected_private_key: sync_res.profile.private_key,
+                    protected_org_keys,
+                    user_id: sync_res.profile.id,
+                    entries,
+                    folders: sync_res
+                        .folders
                         .into_iter()
                         .map(|folder| crate::db::Folder {
                             id: folder.id,
                             name: folder.name,
                         })
                         .collect(),
-                    sync_res.profile.id,
-                ))
+                    organizations,
+                    collections,
+                })
             }
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
@@ -2602,6 +2684,93 @@ mod tests {
         assert_eq!(entry.folder_id.as_deref(), Some("gone"));
         let entry = cipher("null").to_entry(&folders).unwrap();
         assert_eq!((entry.folder, entry.folder_id), (None, None));
+    }
+
+    #[test]
+    fn sync_keeps_organizations_and_collections() {
+        let sync_res: SyncRes = serde_json::from_str(
+            r#"{
+                "profile": {"id": "u", "key": "2.k", "privateKey": "2.p",
+                    "organizations": [
+                        {"id": "o1", "key": "4.k1", "name": "Family"},
+                        {"id": "o2", "key": "4.k2"},
+                        {"id": "o3", "key": "4.k3", "name": ""}
+                    ]},
+                "folders": [],
+                "collections": [
+                    {"id": "c1", "organizationId": "o1", "name": "2.shared",
+                     "readOnly": false, "hidePasswords": false, "manage": true},
+                    {"id": "c2", "organizationId": "o1", "name": "2.ro",
+                     "readOnly": true},
+                    {"id": "c3", "organizationId": "o2", "name": 7},
+                    {"id": "c4", "name": "2.orphan"},
+                    {"id": "c5", "organizationId": "o2", "name": "2.bare"}
+                ],
+                "ciphers": [
+                    {"id": "e1", "name": "2.n", "reprompt": 0,
+                     "organizationId": "o1", "collectionIds": ["c1", "c2"],
+                     "secureNote": {"type": 0}},
+                    {"id": "e2", "name": "2.n", "reprompt": 0,
+                     "secureNote": {"type": 0}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let org = |id: &str, name: &str| crate::db::Organization {
+            id: id.to_string(),
+            name: name.to_string(),
+        };
+        assert_eq!(
+            sync_res.organizations(),
+            [org("o1", "Family"), org("o2", "o2"), org("o3", "o3")]
+        );
+        let collections = sync_res.collections();
+        let ids: Vec<_> = collections.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c1", "c2", "c5"]);
+        assert!(collections[0].manage && !collections[0].read_only);
+        assert!(collections[1].read_only && !collections[1].manage);
+        assert_eq!(collections[2].name, "2.bare");
+        assert_eq!(collections[2].org_id, "o2");
+        assert!(!collections[2].read_only && !collections[2].hide_passwords);
+
+        let folders = std::collections::HashMap::new();
+        let entry = sync_res.ciphers[0].to_entry(&folders).unwrap();
+        assert_eq!(entry.collection_ids, ["c1", "c2"]);
+        let entry = sync_res.ciphers[1].to_entry(&folders).unwrap();
+        assert_eq!(entry.collection_ids, Vec::<String>::new());
+    }
+
+    #[test]
+    fn sync_takes_pascal_case_and_no_collections() {
+        let sync_res: SyncRes = serde_json::from_str(
+            r#"{
+                "Profile": {"Id": "u", "Key": "2.k", "PrivateKey": "2.p",
+                    "Organizations": [{"Id": "o1", "Key": "4.k", "Name": "Work"}]},
+                "Folders": [],
+                "Collections": [{"Id": "c1", "OrganizationId": "o1",
+                    "Name": "2.c", "ReadOnly": true}],
+                "Ciphers": [{"Id": "e1", "Name": "2.n", "Reprompt": 0,
+                    "OrganizationId": "o1", "CollectionIds": ["c1"],
+                    "SecureNote": {"Type": 0}}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(sync_res.organizations()[0].name, "Work");
+        assert!(sync_res.collections()[0].read_only);
+        let entry = sync_res.ciphers[0]
+            .to_entry(&std::collections::HashMap::new())
+            .unwrap();
+        assert_eq!(entry.collection_ids, ["c1"]);
+
+        for collections in ["", r#""collections": null,"#] {
+            let sync_res: SyncRes = serde_json::from_str(&format!(
+                r#"{{{collections} "folders": [], "ciphers": [],
+                    "profile": {{"id": "u", "key": "k", "privateKey": "p",
+                        "organizations": []}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(sync_res.collections(), []);
+        }
     }
 
     #[test]
