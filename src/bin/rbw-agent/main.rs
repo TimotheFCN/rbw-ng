@@ -13,6 +13,7 @@ mod peer;
 mod presence;
 mod reprompt;
 mod scripted;
+mod security_key;
 mod session;
 mod sock;
 mod ssh_agent;

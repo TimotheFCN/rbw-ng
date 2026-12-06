@@ -172,10 +172,8 @@ pub async fn login(
                 }
                 Err(rbw::error::Error::TwoFactorRequired {
                     providers,
-                    #[cfg(feature = "fido2")]
                     webauthn,
                     sso_email_2fa_session_token,
-                    ..
                 }) => {
                     // a security key comes after the codes typed at once,
                     // since waiting for one that isn't plugged in takes a
@@ -212,14 +210,17 @@ pub async fn login(
                                 parallelism,
                                 protected_key,
                             ) = match provider {
-                                #[cfg(feature = "fido2")]
                                 rbw::api::TwoFactorProviderType::WebAuthn => {
-                                    login_with_security_key(
+                                    crate::security_key::login(
                                         sock,
-                                        environment,
                                         &email,
                                         password.clone(),
                                         webauthn.as_ref(),
+                                        crate::security_key::Pin::Ask {
+                                            pinentry: config_pinentry()
+                                                .await?,
+                                            environment,
+                                        },
                                     )
                                     .await?
                                 }
@@ -294,15 +295,7 @@ async fn login_with_code(
     email: &str,
     password: rbw::locked::Password,
     prompt: CodePrompt,
-) -> anyhow::Result<(
-    String,
-    String,
-    rbw::api::KdfType,
-    u32,
-    Option<u32>,
-    Option<u32>,
-    String,
-)> {
+) -> anyhow::Result<rbw::actions::LoginTokens> {
     let (header, description, grab) = match prompt {
         CodePrompt::TwoFactor(provider) => (
             provider.header(),
@@ -403,62 +396,6 @@ async fn login_with_code(
     }
 
     unreachable!()
-}
-
-#[cfg(feature = "fido2")]
-async fn login_with_security_key(
-    sock: &mut crate::sock::Sock,
-    environment: &rbw::protocol::Environment,
-    email: &str,
-    password: rbw::locked::Password,
-    challenge: Option<&serde_json::Value>,
-) -> anyhow::Result<(
-    String,
-    String,
-    rbw::api::KdfType,
-    u32,
-    Option<u32>,
-    Option<u32>,
-    String,
-)> {
-    let challenge = challenge
-        .context("the server offered a security key without a challenge")?;
-    let ui_url = rbw::config::Config::load_async().await?.ui_url();
-    let assertion = crate::webauthn::sign(
-        sock,
-        &ui_url,
-        challenge,
-        crate::webauthn::Pin::Ask {
-            pinentry: config_pinentry().await?,
-            environment,
-        },
-    )
-    .await?;
-    rbw::actions::login(
-        email,
-        password,
-        Some(rbw::api::LoginCode::TwoFactor {
-            provider: rbw::api::TwoFactorProviderType::WebAuthn,
-            token: &assertion,
-        }),
-    )
-    .await
-    .map_err(|e| match e {
-        rbw::error::Error::IncorrectPassword { message } => {
-            rbw::error::coded(
-                rbw::protocol::ErrorCode::IncorrectCode,
-                format!(
-                    "the server refused the security key's answer: {message}"
-                ),
-            )
-        }
-        rbw::error::Error::TwoFactorRequired { .. } => rbw::error::coded(
-            rbw::protocol::ErrorCode::IncorrectCode,
-            "the server refused the security key's answer",
-        ),
-        e => anyhow::Error::new(e),
-    })
-    .context("failed to log in with the security key")
 }
 
 pub async fn login_success(

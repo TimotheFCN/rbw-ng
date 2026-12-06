@@ -118,19 +118,34 @@ pub async fn login_with(
     };
 
     let master_password = password(typed_password);
-    let result =
-        rbw::actions::login(&email, master_password.clone(), login_code)
-            .await;
-    #[cfg(feature = "fido2")]
-    let (result, signed) = if security_key {
-        let pin = given.filter(|pin| !pin.is_empty());
-        login_with_security_key(sock, &email, &master_password, pin, result)
-            .await?
-    } else {
-        (result, false)
+    let result = match rbw::actions::login(
+        &email,
+        master_password.clone(),
+        login_code,
+    )
+    .await
+    {
+        Err(rbw::error::Error::TwoFactorRequired {
+            providers,
+            webauthn,
+            ..
+        }) if security_key
+            && providers
+                .contains(&rbw::api::TwoFactorProviderType::WebAuthn) =>
+        {
+            Ok(crate::security_key::login(
+                sock,
+                &email,
+                master_password.clone(),
+                webauthn.as_ref(),
+                crate::security_key::Pin::Given(
+                    given.filter(|pin| !pin.is_empty()),
+                ),
+            )
+            .await?)
+        }
+        result => result,
     };
-    #[cfg(not(feature = "fido2"))]
-    let signed = false;
     match result {
         Ok((
             access_token,
@@ -163,12 +178,6 @@ pub async fn login_with(
             sso_email_2fa_session_token,
             ..
         }) => {
-            if signed {
-                return Err(coded(
-                    ErrorCode::IncorrectCode,
-                    "the server refused the security key's answer",
-                ));
-            }
             if token.is_some() {
                 return Err(coded(
                     ErrorCode::IncorrectCode,
@@ -227,15 +236,7 @@ pub async fn login_with(
             ))
         }
         Err(rbw::error::Error::IncorrectPassword { message }) => {
-            if signed {
-                Err(coded(
-                    ErrorCode::IncorrectCode,
-                    format!(
-                        "the server refused the security key's answer: \
-                         {message}"
-                    ),
-                ))
-            } else if token.is_some() {
+            if token.is_some() {
                 Err(coded(
                     ErrorCode::IncorrectCode,
                     format!(
@@ -251,62 +252,6 @@ pub async fn login_with(
         }
         Err(e) => Err(e).context("failed to log in to bitwarden instance"),
     }
-}
-
-#[cfg(feature = "fido2")]
-type LoginResult = rbw::error::Result<(
-    String,
-    String,
-    rbw::api::KdfType,
-    u32,
-    Option<u32>,
-    Option<u32>,
-    String,
-)>;
-
-// When the server answers a login with a WebAuthn challenge, has the
-// security key sign it and logs in again with the key's answer. Returns the
-// result of the login, and whether the key signed.
-#[cfg(feature = "fido2")]
-async fn login_with_security_key(
-    sock: &mut crate::sock::Sock,
-    email: &str,
-    master_password: &rbw::locked::Password,
-    pin: Option<&str>,
-    result: LoginResult,
-) -> anyhow::Result<(LoginResult, bool)> {
-    let challenge = match &result {
-        Err(rbw::error::Error::TwoFactorRequired {
-            providers,
-            webauthn,
-            ..
-        }) if providers
-            .contains(&rbw::api::TwoFactorProviderType::WebAuthn) =>
-        {
-            webauthn.clone().context(
-                "the server offered a security key without a challenge",
-            )?
-        }
-        _ => return Ok((result, false)),
-    };
-    let ui_url = rbw::config::Config::load_async().await?.ui_url();
-    let assertion = crate::webauthn::sign(
-        sock,
-        &ui_url,
-        &challenge,
-        crate::webauthn::Pin::Given(pin),
-    )
-    .await?;
-    let result = rbw::actions::login(
-        email,
-        master_password.clone(),
-        Some(rbw::api::LoginCode::TwoFactor {
-            provider: rbw::api::TwoFactorProviderType::WebAuthn,
-            token: &assertion,
-        }),
-    )
-    .await;
-    Ok((result, true))
 }
 
 pub async fn register_with(

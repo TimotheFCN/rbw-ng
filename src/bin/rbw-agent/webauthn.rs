@@ -12,6 +12,7 @@
 // of the host as the relying party id; Bitwarden and Vaultwarden both use the
 // web vault's host, so nothing more is allowed here.
 
+use crate::security_key::Pin;
 use anyhow::{ensure, Context as _};
 use authenticator::{
     authenticatorservice::{AuthenticatorService, SignArgs},
@@ -74,17 +75,6 @@ struct Authentication {
     args: SignArgs,
     client_data: Vec<u8>,
     timeout: std::time::Duration,
-}
-
-// Where the key's PIN comes from, when it asks for one.
-pub enum Pin<'a> {
-    // pinentry, again after a wrong PIN, as long as the key takes more
-    Ask {
-        pinentry: rbw::pinentry::Pinentry,
-        environment: &'a rbw::protocol::Environment,
-    },
-    // the PIN a program passed with the login, if any, tried once
-    Given(Option<&'a str>),
 }
 
 impl Pin<'_> {
@@ -400,9 +390,46 @@ enum Event {
     HungUp,
 }
 
+pub async fn login(
+    sock: &mut crate::sock::Sock,
+    email: &str,
+    password: rbw::locked::Password,
+    challenge: Option<&serde_json::Value>,
+    pin: Pin<'_>,
+) -> anyhow::Result<rbw::actions::LoginTokens> {
+    let challenge = challenge.context(
+        "the server offered a security key without a WebAuthn challenge",
+    )?;
+    let ui_url = rbw::config::Config::load_async().await?.ui_url();
+    let assertion = sign(sock, &ui_url, challenge, pin).await?;
+    rbw::actions::login(
+        email,
+        password,
+        Some(rbw::api::LoginCode::TwoFactor {
+            provider: rbw::api::TwoFactorProviderType::WebAuthn,
+            token: &assertion,
+        }),
+    )
+    .await
+    .map_err(|e| match e {
+        rbw::error::Error::IncorrectPassword { message } => coded(
+            ErrorCode::IncorrectCode,
+            format!(
+                "the server refused the security key's answer: {message}"
+            ),
+        ),
+        rbw::error::Error::TwoFactorRequired { .. } => coded(
+            ErrorCode::IncorrectCode,
+            "the server refused the security key's answer",
+        ),
+        e => anyhow::Error::new(e)
+            .context("failed to log in to bitwarden instance"),
+    })
+}
+
 // Has a security key sign the server's WebAuthn challenge, and returns the
 // assertion as the server takes it for two-step login.
-pub async fn sign(
+async fn sign(
     sock: &mut crate::sock::Sock,
     ui_url: &str,
     challenge: &serde_json::Value,
