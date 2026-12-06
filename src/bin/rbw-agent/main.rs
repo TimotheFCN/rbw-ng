@@ -58,11 +58,15 @@ async fn tokio_main(
             notifications_handler,
             master_password_reprompt: None,
             unlocked_entries: std::collections::HashMap::new(),
+            ssh_approvals: crate::state::SshApprovals::default(),
             unlock_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             sync_flight: std::sync::Arc::default(),
             #[cfg(target_os = "macos")]
             touch_id_unlock: config.touch_id_unlock,
             ssh_confirm: config.confirms_ssh_signatures(),
+            ssh_confirm_ttl: std::time::Duration::from_secs(
+                config.ssh_confirm_ttl,
+            ),
             service_socket: None,
             #[cfg(target_os = "macos")]
             biometric_unlock: None,
@@ -74,6 +78,16 @@ async fn tokio_main(
                 })
                 .ok(),
         }));
+
+    // an approval is kept in memory only, so a restart drops every one of
+    // them, and a signature that is asked for again should not look like one
+    // that was never approved
+    if config.confirms_ssh_signatures() && config.ssh_confirm_ttl > 0 {
+        log::info!(
+            "started: the approvals to sign with ssh keys given to a previous \
+             agent are gone"
+        );
+    }
 
     let agent =
         crate::agent::Agent::new(timer_r, sync_timer_r, state.clone());

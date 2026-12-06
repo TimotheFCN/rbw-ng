@@ -1,53 +1,350 @@
-// Names the program on the other end of an ssh agent connection, for the
-// prompt that approves a signature.
+// Names the programs on the other end of an ssh agent connection, for the
+// prompt that approves a signature, and identifies the ones an approval
+// covers.
 //
-// A program can give itself any name, so the description is a hint for the
-// person approving, not proof of who is asking. It is cleaned up before it
-// is shown: control and invisible formatting characters are replaced, and
-// names are cut to a bounded length.
+// A program can give itself any name, so the names are a hint for the
+// person approving, not proof of who is asking. They are cleaned up before
+// they are shown: control, non-space whitespace, and invisible formatting
+// characters are replaced, and names are cut to a bounded length.
 
 // Process names are at most 15 bytes on Linux and 32 on macOS. Anything
 // longer did not come from the kernel.
 const MAX_NAME_CHARS: usize = 64;
 
-// For example "ssh (pid 4242), started by git".
-pub fn describe(socket: &tokio::net::UnixStream) -> String {
-    let Some(pid) = socket.peer_cred().ok().and_then(|cred| cred.pid())
-    else {
-        return "an unknown program".to_string();
-    };
-    describe_pid(pid)
+// The most steps back from the asking program that an approval covers.
+const MAX_CHAIN_LEN: usize = 16;
+
+// The most programs the prompt shows, and so the most an approval covers.
+const MAX_COVERED_STEPS: usize = 12;
+
+pub fn peer_pid(socket: &tokio::net::UnixStream) -> Option<libc::pid_t> {
+    socket.peer_cred().ok().and_then(|cred| cred.pid())
 }
 
-fn describe_pid(pid: libc::pid_t) -> String {
-    let Some((name, parent)) = process_info(pid) else {
-        return format!("process {pid}");
+// Lightweight description of the connecting process alone, without walking
+// its parents or reading process arguments.
+pub fn describe_pid(pid: Option<libc::pid_t>) -> String {
+    let Some(pid) = pid else {
+        return "an unknown program".to_string();
     };
-    let name = printable(&name, MAX_NAME_CHARS);
-    parent.and_then(process_info).map_or_else(
-        || format!("{name} (pid {pid})"),
-        |(parent_name, _)| {
-            let parent_name = printable(&parent_name, MAX_NAME_CHARS);
-            format!("{name} (pid {pid}), started by {parent_name}")
-        },
+    process_name(pid).map_or_else(
+        || format!("pid {pid}"),
+        |name| format!("{} ({pid})", printable(&name, MAX_NAME_CHARS)),
     )
+}
+
+// A program in a chain, as the prompt names it.
+pub struct Step {
+    // What the program was run as (argv[0] or script name), falling back to
+    // the kernel's process name.
+    pub name: String,
+    // The kernel's own name for the process (comm / pbi_name).
+    pub kernel_name: String,
+    pub pid: libc::pid_t,
+    // Session id of the process, when known.
+    sid: Option<libc::pid_t>,
+    // What an approval would cover this program by, when the kernel answers
+    // and the process belongs to the agent's own user.
+    id: Option<Id>,
+}
+
+impl Step {
+    fn is_session_leader(&self) -> bool {
+        self.sid == Some(self.pid)
+    }
+
+    // Formats the program for a prompt line, showing the kernel name when it
+    // differs from what the program was run as.
+    pub fn prompt_label(&self, max_chars: usize) -> String {
+        let name = printable(&self.name, max_chars);
+        let kernel = printable(&self.kernel_name, max_chars);
+        if name == kernel || kernel.is_empty() {
+            format!("{name} (pid {})", self.pid)
+        } else {
+            format!("{name} ({kernel}, pid {})", self.pid)
+        }
+    }
+
+    fn log_label(&self) -> String {
+        if self.name == self.kernel_name || self.kernel_name.is_empty() {
+            format!("{} ({})", self.name, self.pid)
+        } else {
+            format!("{} [{}] ({})", self.name, self.kernel_name, self.pid)
+        }
+    }
+}
+
+// The programs behind a sign request: the ones an approval covers, and
+// where the request came from when the kernel lets the agent name a program
+// above them, such as the terminal that started the session.
+pub struct Chain {
+    covered: Vec<Step>,
+    started_from: Option<String>,
+}
+
+impl Chain {
+    pub fn covered(&self) -> &[Step] {
+        &self.covered
+    }
+
+    pub fn started_from(&self) -> Option<&str> {
+        self.started_from.as_deref()
+    }
+
+    // What an approval for this request covers.
+    pub fn ids(&self) -> Vec<Id> {
+        self.covered.iter().filter_map(|step| step.id).collect()
+    }
+
+    // For the log: the same chain on one line.
+    pub fn one_line(&self) -> String {
+        let mut out = self
+            .covered
+            .iter()
+            .map(Step::log_label)
+            .collect::<Vec<_>>()
+            .join(" <- ");
+        if let Some(started_from) = &self.started_from {
+            if !out.is_empty() {
+                out.push_str(", inside ");
+            }
+            out.push_str(started_from);
+        }
+        if out.is_empty() {
+            out.push_str("an unknown program");
+        }
+        out
+    }
+}
+
+// Identifies a running process beyond the kernel reusing its pid, by the
+// pid together with when the process started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Id {
+    pid: libc::pid_t,
+    started: u64,
+}
+
+#[cfg(test)]
+impl Id {
+    pub fn new(pid: libc::pid_t, started: u64) -> Self {
+        Self { pid, started }
+    }
+}
+
+// The chain a prompt shows, for the processes behind a request.
+pub fn describe_chain(pid: Option<libc::pid_t>) -> Chain {
+    let Some(pid) = pid else {
+        return Chain {
+            covered: Vec::new(),
+            started_from: None,
+        };
+    };
+    let mut steps = walk(pid);
+    // what the agent can identify (owned by the same user, with a start
+    // time) is what an approval can cover
+    let identifiable =
+        steps.iter().take_while(|step| step.id.is_some()).count();
+    let mut covered_len = covered_len(&steps, identifiable);
+    // the prompt can only show so much, and what it can't show is not
+    // covered either: what the person approves is what they see
+    covered_len = covered_len.min(MAX_COVERED_STEPS);
+    // the programs above them started the line: name the one at the top,
+    // which is the program the person started
+    let started_from = steps
+        .get(covered_len..)
+        .and_then(<[Step]>::last)
+        .map(|step| step.name.clone());
+    steps.truncate(covered_len);
+    Chain {
+        covered: steps,
+        started_from,
+    }
+}
+
+// Where an approval stops: how many of the first `identifiable` programs it
+// covers. A session's shell outlives every command run in it, and whatever
+// started it -- a terminal, a multiplexer, a service -- keeps more than one
+// session, so an approval covers the programs that ran under that shell and
+// stops at it. Which shell that is: the nearest one below the multiplexer
+// that keeps the sessions, when there is one, since a multiplexer is often
+// started by a shell of its own, and otherwise the highest shell, since a
+// shell that a program runs a command through is below that program and the
+// session's own is above it.
+//
+// Matching uses the kernel's process name rather than argv[0] so a renamed
+// process (or `tmux: server` / `SCREEN`) is still recognised. When no
+// recognised shell is found, fail closed: cover at most the asking program
+// and its immediate parent, never the top identifiable program (unless it is
+// the only one or a multiplexer sits above it) and never a session leader.
+fn covered_len(steps: &[Step], identifiable: usize) -> usize {
+    let identifiable = identifiable.min(steps.len());
+    let scope = &steps[..identifiable];
+    if scope.is_empty() {
+        return 0;
+    }
+    let hosting = scope
+        .iter()
+        .position(|step| is_multiplexer(&step.kernel_name));
+    let search_end = hosting.unwrap_or(scope.len());
+    if let Some(shell) = scope[..search_end]
+        .iter()
+        .rposition(|step| is_shell(&step.kernel_name))
+    {
+        return shell;
+    }
+    let max_without_shell = if hosting.is_some() {
+        search_end.min(2)
+    } else {
+        search_end.saturating_sub(1).max(search_end.min(1)).min(2)
+    };
+    if max_without_shell == 2 && scope[1].is_session_leader() {
+        1
+    } else {
+        max_without_shell
+    }
+}
+
+// The shells a session runs in, matched against the kernel's process name.
+fn is_shell(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('-'),
+        "ash"
+            | "bash"
+            | "csh"
+            | "dash"
+            | "elvish"
+            | "fish"
+            | "ksh"
+            | "ksh93"
+            | "mksh"
+            | "nu"
+            | "oksh"
+            | "pdksh"
+            | "pwsh"
+            | "sh"
+            | "tcsh"
+            | "xonsh"
+            | "yash"
+            | "zsh"
+    )
+}
+
+// The programs that keep several sessions at once, matched against the
+// kernel's process name.
+fn is_multiplexer(name: &str) -> bool {
+    let lower = name.trim_start_matches('-').to_ascii_lowercase();
+    lower == "tmux"
+        || lower.starts_with("tmux:")
+        || matches!(
+            lower.as_str(),
+            "abduco" | "dtach" | "dvtm" | "screen" | "zellij"
+        )
+}
+
+struct StepData {
+    name: String,
+    kernel_name: String,
+    parent: Option<libc::pid_t>,
+    sid: Option<libc::pid_t>,
+    started: Option<u64>,
+    id: Option<Id>,
+}
+
+// Walks up while it can still name each parent. Only processes of the
+// agent's own user carry an Id; another user's process (such as the
+// root-owned `login` a macOS terminal keeps between itself and the shell) is
+// display-only. Stops if a parent started later than its child, which means
+// the parent pid was reused.
+fn walk(pid: libc::pid_t) -> Vec<Step> {
+    #[cfg(target_os = "macos")]
+    let mut procargs_buf = Vec::new();
+    let own_uid = current_uid();
+    walk_with(pid, |current_pid| {
+        #[cfg(target_os = "macos")]
+        {
+            step_info(current_pid, own_uid, &mut procargs_buf)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            step_info(current_pid, own_uid)
+        }
+    })
+}
+
+fn walk_with(
+    pid: libc::pid_t,
+    mut lookup: impl FnMut(libc::pid_t) -> Option<StepData>,
+) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let mut next = Some(pid);
+    let mut earliest_started: Option<u64> = None;
+    while let Some(pid) = next {
+        // a line of parents this long did not come from one person's session
+        if steps.len() == MAX_CHAIN_LEN
+            || steps.iter().any(|step: &Step| step.pid == pid)
+        {
+            break;
+        }
+        let Some(data) = lookup(pid) else {
+            break;
+        };
+        if let (Some(child_started), Some(parent_started)) =
+            (earliest_started, data.started)
+        {
+            if parent_started > child_started {
+                // parent pid was reused after the child started
+                break;
+            }
+        }
+        if let Some(started) = data.started {
+            earliest_started = Some(
+                earliest_started
+                    .map_or(started, |earliest| earliest.min(started)),
+            );
+        }
+        next = data.parent;
+        steps.push(Step {
+            name: printable(&data.name, MAX_NAME_CHARS),
+            kernel_name: printable(&data.kernel_name, MAX_NAME_CHARS),
+            pid,
+            sid: data.sid,
+            id: data.id,
+        });
+    }
+    steps
+}
+
+fn current_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 // The name of a running process, as the kernel has it.
 pub fn process_name(pid: libc::pid_t) -> Option<String> {
-    process_info(pid).map(|(name, _)| name)
+    process_info(pid, current_uid()).map(|info| info.name)
+}
+
+struct Info {
+    id: Option<Id>,
+    started: u64,
+    name: String,
+    parent: Option<libc::pid_t>,
+    sid: Option<libc::pid_t>,
 }
 
 // Text from outside rbw (a process or entry name) made safe to show in a
-// prompt: control characters, and the Unicode characters that reorder or
-// hide text, become '?', and text over max_chars characters is cut and ends
-// with "...".
+// prompt: control characters, non-space whitespace (including U+2028/U+2029),
+// and invisible formatting characters become '?', and text over max_chars
+// characters is cut and ends with "...".
 pub fn printable(text: &str, max_chars: usize) -> String {
     let mut out: String = text
         .chars()
         .take(max_chars)
         .map(|c| {
-            if c.is_control() || is_invisible(c) {
+            if c.is_control()
+                || (c.is_whitespace() && c != ' ')
+                || is_invisible(c)
+            {
                 '?'
             } else {
                 c
@@ -60,21 +357,41 @@ pub fn printable(text: &str, max_chars: usize) -> String {
     out
 }
 
-// Zero width characters and bidirectional overrides, which can make a name
-// read as something else.
+// Zero-width, format, tag, and bidirectional characters that can reorder,
+// hide, or forge prompt lines.
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{ffff}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
     )
 }
 
-// Returns the process name and its parent pid.
 #[cfg(target_os = "macos")]
-fn process_info(pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
+fn session_id(pid: libc::pid_t) -> Option<libc::pid_t> {
+    // SAFETY: getsid only reads the session id for pid.
+    let sid = unsafe { libc::getsid(pid) };
+    (sid > 0).then_some(sid)
+}
+
+// Returns the process's identity and name, and its parent pid.
+#[cfg(target_os = "macos")]
+fn process_info(pid: libc::pid_t, own_uid: u32) -> Option<Info> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size =
         libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
@@ -101,7 +418,20 @@ fn process_info(pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
     let parent = libc::pid_t::try_from(info.pbi_ppid)
         .ok()
         .filter(|&ppid| ppid > 1);
-    Some((name, parent))
+    let started = info
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec);
+    let same_user = info.pbi_uid == own_uid && info.pbi_ruid == own_uid;
+    let id = same_user.then_some(Id { pid, started });
+    let sid = session_id(pid);
+    Some(Info {
+        id,
+        started,
+        name,
+        parent,
+        sid,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -114,19 +444,219 @@ fn c_chars_to_string(chars: &[libc::c_char]) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-// Returns the process name and its parent pid.
-#[cfg(target_os = "linux")]
-fn process_info(pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
-    // the name and the parent come from one read of one file, so they
-    // describe the same process even if the pid is reused meanwhile
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_proc_stat(&String::from_utf8_lossy(&stat))
+// What the program was run as, which is what a person recognises, and the
+// script when it was run through an interpreter: a CLI that is JavaScript
+// and one that is Python are both named after their interpreter otherwise.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn program_name_from_args(args: &[String]) -> Option<String> {
+    let mut args = args.iter();
+    // a first entry that reads as an environment assignment means the
+    // arguments came back one place off, and the kernel's own name for the
+    // program is better than a name taken from the environment
+    let first = args.next().filter(|arg| !arg.contains('='))?;
+    let name = file_name(first)?;
+    if !is_interpreter(&name) {
+        return Some(name);
+    }
+    // the script the interpreter was run with, when its first argument is
+    // one: after `-c` or `-e` comes code, not a name
+    args.next()
+        .filter(|arg| !arg.starts_with('-'))
+        .and_then(|arg| file_name(arg))
+        .or(Some(name))
 }
 
-// Parses /proc/<pid>/stat: "<pid> (<comm>) <state> <ppid> ...". The name
-// can itself hold spaces and parentheses, so it ends at the last ')'.
+// Programs that run a script named on the command line.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_interpreter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("python")
+        || matches!(
+            lower.as_str(),
+            "bun"
+                | "deno"
+                | "java"
+                | "node"
+                | "osascript"
+                | "perl"
+                | "php"
+                | "ruby"
+        )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn file_name(arg: &str) -> Option<String> {
+    let name = std::path::Path::new(arg).file_name()?;
+    let name = name.to_string_lossy();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+// The arguments a process was started with. The kernel answers only for a
+// process of the agent's own user, which is every program an approval
+// covers. Reuses `buf` across parents to avoid allocating arg_max (~1 MiB)
+// per step in the chain.
+#[cfg(target_os = "macos")]
+fn arguments(pid: libc::pid_t, buf: &mut Vec<u8>) -> Vec<String> {
+    const KERN_PROCARGS2: libc::c_int = 49;
+
+    let Some(arg_max) = arg_max() else {
+        return Vec::new();
+    };
+    if buf.len() < arg_max {
+        buf.resize(arg_max, 0);
+    }
+    let mut size = arg_max;
+    let mut mib = [libc::CTL_KERN, KERN_PROCARGS2, pid];
+    // SAFETY: mib holds three names, and buf has at least arg_max bytes, the
+    // largest set of arguments and environment the kernel keeps for a
+    // process.
+    let written = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if written != 0 {
+        return Vec::new();
+    }
+    parse_procargs(&buf[..size.min(buf.len())])
+}
+
+#[cfg(target_os = "macos")]
+fn arg_max() -> Option<usize> {
+    const KERN_ARGMAX: libc::c_int = 8;
+
+    static ARG_MAX: std::sync::OnceLock<Option<usize>> =
+        std::sync::OnceLock::new();
+    *ARG_MAX.get_or_init(|| {
+        let mut arg_max: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        let mut mib = [libc::CTL_KERN, KERN_ARGMAX];
+        // SAFETY: mib holds two names, and arg_max is one c_int, as size
+        // says.
+        let read = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&raw mut arg_max).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if read != 0 {
+            return None;
+        }
+        usize::try_from(arg_max).ok()
+    })
+}
+
+// The arguments out of what KERN_PROCARGS2 returns: a count, the path the
+// program was executed from, then that many arguments, each ending in a NUL.
+// What follows is the environment, which this leaves alone. That is why the
+// count is taken as it is: an empty argument is an argument, and skipping it
+// would read an environment entry as the last one.
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs(buf: &[u8]) -> Vec<String> {
+    let Some((count, rest)) = buf.split_at_checked(4) else {
+        return Vec::new();
+    };
+    let count = i32::from_ne_bytes(count.try_into().unwrap_or_default());
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    // the path first, then the padding that takes it to a multiple of eight
+    // bytes. Only that much: an empty argument is one more NUL, and skipping
+    // every NUL would lose it and read the environment as an argument.
+    let Some(exec_path) = rest.iter().position(|&byte| byte == 0) else {
+        return Vec::new();
+    };
+    let padding = (8 - (exec_path + 1) % 8) % 8;
+    rest.get(exec_path + 1 + padding..)
+        .unwrap_or_default()
+        .split(|&byte| byte == 0)
+        .take(count)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
+// The process's name and its parent pid, for a process of any user.
+#[cfg(target_os = "macos")]
+fn short_info(pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let size =
+        libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>())
+            .ok()?;
+    // SAFETY: the buffer is exactly one proc_bsdshortinfo, which is the size
+    // proc_pidinfo checks before it fills the struct.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo filled the whole struct.
+    let info = unsafe { info.assume_init() };
+
+    let name =
+        c_chars_to_string(&info.pbsi_comm).filter(|name| !name.is_empty())?;
+    let parent = libc::pid_t::try_from(info.pbsi_ppid)
+        .ok()
+        .filter(|&ppid| ppid > 1);
+    Some((name, parent))
+}
+
+// Returns the process's identity and name, and its parent pid.
+#[cfg(target_os = "linux")]
+fn process_info(pid: libc::pid_t, own_uid: u32) -> Option<Info> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    // everything comes from one open file, so metadata and contents describe
+    // the same process even if the pid is reused meanwhile
+    let mut file = std::fs::File::open(format!("/proc/{pid}/stat")).ok()?;
+    let same_user = file.metadata().is_ok_and(|meta| meta.uid() == own_uid);
+    let mut stat = Vec::new();
+    file.read_to_end(&mut stat).ok()?;
+    let parsed = parse_proc_stat(&String::from_utf8_lossy(&stat))?;
+    let id = same_user.then_some(Id {
+        pid,
+        started: parsed.started,
+    });
+    Some(Info {
+        id,
+        started: parsed.started,
+        name: parsed.name,
+        parent: parsed.parent,
+        sid: parsed.sid,
+    })
+}
+
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat(stat: &str) -> Option<(String, Option<libc::pid_t>)> {
+#[derive(Debug, PartialEq, Eq)]
+struct ProcStat {
+    name: String,
+    parent: Option<libc::pid_t>,
+    sid: Option<libc::pid_t>,
+    started: u64,
+}
+
+// Parses /proc/<pid>/stat:
+// "<pid> (<comm>) <state> <ppid> <pgrp> <session> ... <starttime> ...".
+// The name can itself hold spaces and parentheses, so it ends at the last ')'.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let name = stat.get(open + 1..close)?.to_string();
@@ -139,11 +669,97 @@ fn parse_proc_stat(stat: &str) -> Option<(String, Option<libc::pid_t>)> {
         .parse::<libc::pid_t>()
         .ok()
         .filter(|&ppid| ppid > 1);
-    Some((name, parent))
+    let _pgrp = fields.next()?;
+    let sid = fields
+        .next()?
+        .parse::<libc::pid_t>()
+        .ok()
+        .filter(|&sid| sid > 0);
+    // starttime is the 22nd field of the file, counting from 1; fields
+    // 3..=6 were consumed above, so skip fields 7..=21 (15 fields).
+    let started = fields.nth(15)?.parse().ok()?;
+    Some(ProcStat {
+        name,
+        parent,
+        sid,
+        started,
+    })
+}
+
+// The arguments a process was started with, from /proc/<pid>/cmdline, which
+// holds them NUL separated.
+#[cfg(target_os = "linux")]
+fn arguments(pid: libc::pid_t) -> Vec<String> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"));
+    cmdline
+        .unwrap_or_default()
+        .split(|&byte| byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn process_info(_pid: libc::pid_t) -> Option<(String, Option<libc::pid_t>)> {
+fn process_info(_pid: libc::pid_t, _own_uid: u32) -> Option<Info> {
+    None
+}
+
+// The name, the parent and, when the kernel says, the identity of a
+// process. macOS only answers the long form, which carries the identity,
+// for a process of the agent's own user.
+#[cfg(target_os = "macos")]
+fn step_info(
+    pid: libc::pid_t,
+    own_uid: u32,
+    procargs_buf: &mut Vec<u8>,
+) -> Option<StepData> {
+    if let Some(info) = process_info(pid, own_uid) {
+        // the kernel's name is the executable, which says little about a
+        // program that runs on an interpreter
+        let name = if info.id.is_some() {
+            let args = arguments(pid, procargs_buf);
+            program_name_from_args(&args).unwrap_or_else(|| info.name.clone())
+        } else {
+            info.name.clone()
+        };
+        return Some(StepData {
+            name,
+            kernel_name: info.name,
+            parent: info.parent,
+            sid: info.sid,
+            started: Some(info.started),
+            id: info.id,
+        });
+    }
+    let (kernel_name, parent) = short_info(pid)?;
+    Some(StepData {
+        name: kernel_name.clone(),
+        kernel_name,
+        parent,
+        sid: session_id(pid),
+        started: None,
+        id: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn step_info(pid: libc::pid_t, own_uid: u32) -> Option<StepData> {
+    let info = process_info(pid, own_uid)?;
+    let args = arguments(pid);
+    let name =
+        program_name_from_args(&args).unwrap_or_else(|| info.name.clone());
+    Some(StepData {
+        name,
+        kernel_name: info.name,
+        parent: info.parent,
+        sid: info.sid,
+        started: Some(info.started),
+        id: info.id,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn step_info(_pid: libc::pid_t, _own_uid: u32) -> Option<StepData> {
     None
 }
 
@@ -165,89 +781,534 @@ mod tests {
         let pid = libc::pid_t::try_from(std::process::id()).unwrap();
         // the parent isn't checked: it is left out for pid 1, which the
         // tests can be in a container
-        let (name, _) = super::process_info(pid).unwrap();
-        assert_ne!(name, "");
+        let info = super::process_info(pid, super::current_uid()).unwrap();
+        assert_ne!(info.name, "");
+        assert!(info.id.is_some());
+        // another user's uid never produces an approval id
+        let other =
+            super::process_info(pid, super::current_uid() ^ 1).unwrap();
+        assert!(other.id.is_none());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn own_process_description_names_the_parent() {
+    fn the_chain_of_a_process_starts_with_it_and_walks_up() {
+        // a child of this test, so that there is a parent to walk to
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = libc::pid_t::try_from(child.id()).unwrap();
+        let own_pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        let chain = super::walk(child_pid);
+        let own_uid = super::current_uid();
+        let child_id =
+            super::process_info(child_pid, own_uid).and_then(|info| info.id);
+        let own_id =
+            super::process_info(own_pid, own_uid).and_then(|info| info.id);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(chain.first().map(|step| step.pid), Some(child_pid));
+        let ids: Vec<_> = chain.iter().filter_map(|step| step.id).collect();
+        assert!(ids.contains(&child_id.unwrap()), "{ids:?}");
+        assert!(ids.contains(&own_id.unwrap()), "{ids:?}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_socket_knows_the_programs_that_asked() {
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
         let pid = libc::pid_t::try_from(std::process::id()).unwrap();
-        let (name, parent) = super::process_info(pid).unwrap();
-        if parent.is_none() {
-            // run directly under pid 1, so there is no parent to name
-            return;
-        }
-        let description = super::describe_pid(pid);
-        assert!(
-            description.starts_with(&format!(
-                "{} (pid {pid}), started by ",
-                super::printable(&name, super::MAX_NAME_CHARS)
-            )),
-            "{description}"
+        let own_id = super::process_info(pid, super::current_uid())
+            .unwrap()
+            .id
+            .unwrap();
+        assert_eq!(
+            super::describe_chain(super::peer_pid(&a))
+                .ids()
+                .first()
+                .copied(),
+            Some(own_id)
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_is_not_running_has_no_chain() {
+        assert_eq!(super::walk(libc::pid_t::MAX).len(), 0);
+    }
+
+    #[test]
+    fn walk_stops_when_parent_started_after_child() {
+        let steps = super::walk_with(10, |pid| match pid {
+            10 => Some(super::StepData {
+                name: "ssh".to_string(),
+                kernel_name: "ssh".to_string(),
+                parent: Some(20),
+                sid: Some(1),
+                started: Some(100),
+                id: Some(super::Id::new(10, 100)),
+            }),
+            20 => Some(super::StepData {
+                name: "reused".to_string(),
+                kernel_name: "reused".to_string(),
+                parent: Some(30),
+                sid: Some(1),
+                // started AFTER child 10: pid was reused
+                started: Some(101),
+                id: Some(super::Id::new(20, 101)),
+            }),
+            30 => Some(super::StepData {
+                name: "grandparent".to_string(),
+                kernel_name: "grandparent".to_string(),
+                parent: None,
+                sid: Some(1),
+                started: Some(50),
+                id: Some(super::Id::new(30, 50)),
+            }),
+            _ => None,
+        });
+        let pids: Vec<_> = steps.iter().map(|s| s.pid).collect();
+        assert_eq!(pids, vec![10]);
+    }
+
+    #[test]
+    fn walk_stops_when_grandparent_started_after_child_across_unknown_parent()
+    {
+        let steps = super::walk_with(10, |pid| match pid {
+            10 => Some(super::StepData {
+                name: "ssh".to_string(),
+                kernel_name: "ssh".to_string(),
+                parent: Some(20),
+                sid: Some(20),
+                started: Some(100),
+                id: Some(super::Id::new(10, 100)),
+            }),
+            // root-owned login: short_info has no start time
+            20 => Some(super::StepData {
+                name: "login".to_string(),
+                kernel_name: "login".to_string(),
+                parent: Some(30),
+                sid: Some(20),
+                started: None,
+                id: None,
+            }),
+            30 => Some(super::StepData {
+                name: "reused-term".to_string(),
+                kernel_name: "reused-term".to_string(),
+                parent: None,
+                sid: Some(1),
+                started: Some(150),
+                id: Some(super::Id::new(30, 150)),
+            }),
+            _ => None,
+        });
+        let pids: Vec<_> = steps.iter().map(|s| s.pid).collect();
+        assert_eq!(pids, vec![10, 20]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn own_process_description_names_the_parent() {
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        let steps = super::walk(pid);
+        assert_eq!(steps.first().map(|step| step.pid), Some(pid));
+        if super::process_info(pid, super::current_uid())
+            .unwrap()
+            .parent
+            .is_none()
+        {
+            // run directly under pid 1, so there is no parent to name
+            return;
+        }
+        assert!(steps.len() > 1);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
-    async fn socket_peer_is_described() {
+    async fn a_socket_names_the_programs_that_asked() {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
         let pid = std::process::id();
-        assert!(super::describe(&a).contains(&format!("(pid {pid})")));
+        let chain = super::describe_chain(super::peer_pid(&a));
+        let one_line = chain.one_line();
+        let asking = one_line.split(" <- ").next().unwrap();
+        assert!(asking.ends_with(&format!("({pid})")), "{one_line}");
+    }
+
+    // A chain from the asking program up, by (name, kernel_name, is_leader).
+    fn chain_of_full(specs: &[(&str, &str, bool)]) -> Vec<super::Step> {
+        specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, kernel_name, is_leader))| {
+                let pid = libc::pid_t::try_from(i + 10).unwrap();
+                super::Step {
+                    name: name.to_string(),
+                    kernel_name: kernel_name.to_string(),
+                    pid,
+                    sid: Some(if is_leader { pid } else { 1 }),
+                    id: None,
+                }
+            })
+            .collect()
+    }
+
+    fn chain_of(names: &[&str]) -> Vec<super::Step> {
+        let specs: Vec<_> = names.iter().map(|&n| (n, n, false)).collect();
+        chain_of_full(&specs)
+    }
+
+    fn covered(names: &[&str]) -> Vec<String> {
+        let steps = chain_of(names);
+        let len = super::covered_len(&steps, steps.len());
+        steps[..len].iter().map(|step| step.name.clone()).collect()
+    }
+
+    #[test]
+    fn an_approval_stops_at_the_session_shell() {
+        // a session's own shell is the one at the top of the chain
+        assert_eq!(
+            covered(&["ssh", "git", "bash", "codex", "fish"]),
+            ["ssh", "git", "bash", "codex"]
+        );
+        // a shell a program runs a command through is below that program
+        assert_eq!(
+            covered(&["ssh", "gates.py", "uv", "bash", "codex", "fish"]),
+            ["ssh", "gates.py", "uv", "bash", "codex"]
+        );
+    }
+
+    #[test]
+    fn an_approval_stops_below_the_program_that_keeps_the_sessions() {
+        // one tmux, started by a shell of its own, with the session's shell
+        // under it: the programs above the session's shell are another
+        // session's, and sharing them must not share the approval
+        assert_eq!(
+            covered(&["ssh", "git", "bash", "codex", "fish", "tmux", "bash"]),
+            ["ssh", "git", "bash", "codex"]
+        );
+        // tmux: server and SCREEN as kernel names
+        assert_eq!(
+            covered(&[
+                "ssh",
+                "git",
+                "bash",
+                "codex",
+                "fish",
+                "tmux: server",
+                "bash"
+            ]),
+            ["ssh", "git", "bash", "codex"]
+        );
+        assert_eq!(
+            covered(&["ssh", "git", "codex", "fish", "SCREEN", "bash"]),
+            ["ssh", "git", "codex"]
+        );
+        // a request made straight from the session's shell has nothing long
+        // lived under it to approve
+        assert_eq!(covered(&["ssh", "fish", "tmux", "bash"]), ["ssh"]);
+    }
+
+    #[test]
+    fn matching_uses_kernel_name_not_argv0() {
+        // a shell whose argv[0] was spoofed is still recognised as a shell
+        let steps = chain_of_full(&[
+            ("ssh", "ssh", false),
+            ("git", "git", false),
+            ("not-a-shell", "bash", false),
+            ("xterm", "xterm", false),
+        ]);
+        let len = super::covered_len(&steps, steps.len());
+        let names: Vec<_> =
+            steps[..len].iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["ssh", "git"]);
+
+        // a multiplexer whose argv[0] is "tmux: server" or "SCREEN"
+        let steps = chain_of_full(&[
+            ("ssh", "ssh", false),
+            ("git", "git", false),
+            ("my-tmux", "tmux: server", false),
+            ("bash", "bash", false),
+        ]);
+        let len = super::covered_len(&steps, steps.len());
+        let names: Vec<_> =
+            steps[..len].iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["ssh", "git"]);
+    }
+
+    #[test]
+    fn an_approval_leaves_out_a_multiplexer_with_no_shell_under_it() {
+        // a request made by a program the multiplexer started itself: the
+        // multiplexer is what the other sessions share, so it is not covered
+        assert_eq!(covered(&["ssh", "git", "tmux", "bash"]), ["ssh", "git"]);
+        assert_eq!(covered(&["ssh", "tmux", "bash"]), ["ssh"]);
+        // without a shell under the multiplexer, still fails closed to at
+        // most ssh and its parent
+        assert_eq!(
+            covered(&["ssh", "git", "codex", "customsh", "tmux", "bash"]),
+            ["ssh", "git"]
+        );
+    }
+
+    #[test]
+    fn fails_closed_without_a_clear_session_boundary() {
+        // git run from an editor (no shell): editor is never covered
+        assert_eq!(covered(&["ssh", "git", "VS Code"]), ["ssh", "git"]);
+        assert_eq!(
+            covered(&["ssh", "git", "code", "openbox"]),
+            ["ssh", "git"]
+        );
+        // ssh run directly from an editor: editor is top, so only ssh
+        assert_eq!(covered(&["ssh", "VS Code"]), ["ssh"]);
+        // unrecognised shell in a desktop session: neither the shell nor the
+        // terminal or window manager is covered
+        assert_eq!(
+            covered(&["ssh", "git", "customsh", "xterm", "openbox"]),
+            ["ssh", "git"]
+        );
+        // unrecognised shell that is a session leader directly above ssh:
+        // only ssh is covered
+        let steps = chain_of_full(&[
+            ("ssh", "ssh", false),
+            ("customsh", "customsh", true),
+            ("xterm", "xterm", false),
+        ]);
+        assert_eq!(super::covered_len(&steps, steps.len()), 1);
+        // nothing to leave out
+        assert_eq!(covered(&["ssh"]), ["ssh"]);
+    }
+
+    #[test]
+    fn a_shell_is_not_a_program_to_approve() {
+        for shell in ["sh", "bash", "fish", "zsh", "-fish", "-bash", "oksh"] {
+            assert!(super::is_shell(shell), "{shell}");
+        }
+        for program in ["ssh", "git", "codex", "pi", "python3.14"] {
+            assert!(!super::is_shell(program), "{program}");
+        }
+        for multiplexer in [
+            "tmux",
+            "tmux: server",
+            "screen",
+            "SCREEN",
+            "zellij",
+            "-tmux",
+        ] {
+            assert!(super::is_multiplexer(multiplexer), "{multiplexer}");
+            assert!(!super::is_shell(multiplexer), "{multiplexer}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_runs_a_script_is_named_after_the_script() {
+        assert!(super::is_interpreter("node"));
+        assert!(super::is_interpreter("python3.14"));
+        assert!(super::is_interpreter("Python"));
+        assert!(!super::is_interpreter("bash"));
+        assert!(!super::is_interpreter("codex"));
+        assert_eq!(super::file_name("/a/b/codex").as_deref(), Some("codex"));
+        assert_eq!(super::file_name("pi").as_deref(), Some("pi"));
+        assert_eq!(super::file_name("").as_deref(), None);
+        assert_eq!(
+            super::program_name_from_args(&[
+                "/usr/bin/node".to_string(),
+                "/opt/bin/pi".to_string(),
+            ])
+            .as_deref(),
+            Some("pi")
+        );
+        assert_eq!(
+            super::program_name_from_args(&["SECRET=1".to_string()]),
+            None
+        );
+    }
+
+    #[test]
+    fn prompt_label_shows_kernel_name_when_different() {
+        let same = super::Step {
+            name: "ssh".to_string(),
+            kernel_name: "ssh".to_string(),
+            pid: 42,
+            sid: None,
+            id: None,
+        };
+        assert_eq!(same.prompt_label(32), "ssh (pid 42)");
+
+        let script = super::Step {
+            name: "pi".to_string(),
+            kernel_name: "node".to_string(),
+            pid: 43,
+            sid: None,
+            id: None,
+        };
+        assert_eq!(script.prompt_label(32), "pi (node, pid 43)");
+
+        let spoofed = super::Step {
+            name: "git".to_string(),
+            kernel_name: "evil".to_string(),
+            pid: 44,
+            sid: None,
+            id: None,
+        };
+        assert_eq!(spoofed.prompt_label(32), "git (evil, pid 44)");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_program_is_named_as_it_was_run() {
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        #[cfg(target_os = "macos")]
+        let args = {
+            let mut buf = Vec::new();
+            super::arguments(pid, &mut buf)
+        };
+        #[cfg(target_os = "linux")]
+        let args = super::arguments(pid);
+        // the test binary's own arguments, whatever they are
+        let name = super::program_name_from_args(&args).unwrap();
+        assert!(!name.is_empty(), "{name}");
+        assert!(!name.contains('/'), "{name}");
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[test]
+    fn the_arguments_are_read_up_to_the_environment() {
+        // a path of seven bytes takes no padding: 7 + 1 is a multiple of 8
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(b"/bin/sh\0");
+        buf.extend_from_slice(b"sh\0-c\0SECRET=leak\0");
+        assert_eq!(
+            super::parse_procargs(&buf),
+            vec!["sh".to_string(), "-c".to_string()]
+        );
+
+        // ten bytes of path take five bytes of padding, and an empty
+        // argument after them is still an argument, not padding: the
+        // environment must not be read as the second one
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(b"/bin/sleep\0\0\0\0\0\0");
+        buf.extend_from_slice(b"\0\0AWS_SECRET_ACCESS_KEY=leak\0");
+        assert_eq!(
+            super::parse_procargs(&buf),
+            vec![String::new(), String::new()]
+        );
+
+        // nothing to read
+        assert_eq!(super::parse_procargs(b""), Vec::<String>::new());
+        assert_eq!(
+            super::parse_procargs(&1i32.to_ne_bytes()),
+            Vec::<String>::new()
+        );
+    }
+
+    // A /proc/<pid>/stat line from the fields this reads, with filler for
+    // the ones it skips and a start time.
+    fn stat_line(fields: &str, started: u64) -> String {
+        let filler = ["0"; 15].join(" ");
+        format!("{fields} {filler} {started} 0")
     }
 
     #[test]
     fn proc_stat_is_parsed() {
         assert_eq!(
-            super::parse_proc_stat("4242 (ssh) S 4200 4242 4200 0 -1 0"),
-            Some(("ssh".to_string(), Some(4200)))
+            super::parse_proc_stat(&stat_line(
+                "4242 (ssh) S 4200 4242 4100",
+                77
+            )),
+            Some(super::ProcStat {
+                name: "ssh".to_string(),
+                parent: Some(4200),
+                sid: Some(4100),
+                started: 77,
+            })
         );
         // names with spaces and parentheses
         assert_eq!(
-            super::parse_proc_stat("7 (a) b (c) R 1234 7 7"),
-            Some(("a) b (c".to_string(), Some(1234)))
+            super::parse_proc_stat(&stat_line("7 (a) b (c) R 1234 7 7", 78)),
+            Some(super::ProcStat {
+                name: "a) b (c".to_string(),
+                parent: Some(1234),
+                sid: Some(7),
+                started: 78,
+            })
         );
         assert_eq!(
-            super::parse_proc_stat("7 () R 1234 7 7"),
-            Some((String::new(), Some(1234)))
+            super::parse_proc_stat(&stat_line("7 () R 1234 7 7", 79)),
+            Some(super::ProcStat {
+                name: String::new(),
+                parent: Some(1234),
+                sid: Some(7),
+                started: 79,
+            })
         );
         // a name that looks like more fields
         assert_eq!(
-            super::parse_proc_stat("7 (x) S 1 ) Z 666) S 99 7 7"),
-            Some(("x) S 1 ) Z 666".to_string(), Some(99)))
+            super::parse_proc_stat(&stat_line(
+                "7 (x) S 1 ) Z 666) S 99 7 99",
+                80
+            )),
+            Some(super::ProcStat {
+                name: "x) S 1 ) Z 666".to_string(),
+                parent: Some(99),
+                sid: Some(99),
+                started: 80,
+            })
         );
         // started by init or the kernel: no parent worth naming
         assert_eq!(
-            super::parse_proc_stat("7 (sshd) S 1 7 7"),
-            Some(("sshd".to_string(), None))
+            super::parse_proc_stat(&stat_line("7 (sshd) S 1 7 7", 81)),
+            Some(super::ProcStat {
+                name: "sshd".to_string(),
+                parent: None,
+                sid: Some(7),
+                started: 81,
+            })
         );
         assert_eq!(
-            super::parse_proc_stat("2 (kthreadd) S 0 0 0"),
-            Some(("kthreadd".to_string(), None))
+            super::parse_proc_stat(&stat_line("2 (kthreadd) S 0 0 0", 82)),
+            Some(super::ProcStat {
+                name: "kthreadd".to_string(),
+                parent: None,
+                sid: None,
+                started: 82,
+            })
         );
         // malformed
         assert_eq!(super::parse_proc_stat(""), None);
         assert_eq!(super::parse_proc_stat("7 (ssh"), None);
         assert_eq!(super::parse_proc_stat("7 ssh) S 3"), None);
         assert_eq!(super::parse_proc_stat("7 (ssh) S"), None);
-        assert_eq!(
-            super::parse_proc_stat("7 (ssh) S nope"),
-            Some(("ssh".to_string(), None))
-        );
+        // a parent that isn't a number, and no start time
+        assert_eq!(super::parse_proc_stat("7 (ssh) S nope"), None);
+        assert_eq!(super::parse_proc_stat("7 (ssh) S 3 0 0 0"), None);
     }
 
     #[test]
     fn names_are_made_printable() {
         assert_eq!(super::printable("git", 64), "git");
+        assert_eq!(super::printable("Orca Agents", 64), "Orca Agents");
         assert_eq!(super::printable("caf\u{e9}", 64), "caf\u{e9}");
         assert_eq!(
             super::printable("ssh\nGETPIN\r\0\u{1b}[2J", 64),
             "ssh?GETPIN???[2J"
         );
-        // right-to-left override and zero width space
+        // line/paragraph separators and other non-space whitespace
         assert_eq!(
-            super::printable("\u{202e}hss\u{200b}x\u{feff}", 64),
-            "?hss?x?"
+            super::printable(
+                "ssh\u{2028}fake\u{2029}line\u{0085}x\u{00a0}y",
+                64
+            ),
+            "ssh?fake?line?x?y"
+        );
+        // right-to-left override, bidi isolate, arabic letter mark, zero width space
+        assert_eq!(
+            super::printable(
+                "\u{202e}hss\u{200b}x\u{feff}\u{061c}\u{2066}\u{e0001}",
+                64
+            ),
+            "?hss?x????"
         );
         assert_eq!(super::printable("abcdef", 3), "abc...");
         assert_eq!(super::printable("abc", 3), "abc");
