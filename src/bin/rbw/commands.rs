@@ -1425,7 +1425,9 @@ pub fn list(fields: &[String], raw: bool) -> anyhow::Result<()> {
         &db,
         fields.contains(&ListField::Collections),
     )?;
-    add_org_names(&names, &db.entries, &mut entries, &fields);
+    for (entry, listed) in db.entries.iter().zip(&mut entries) {
+        add_org_names(&names, entry, listed, &fields);
+    }
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     print_entry_list(&entries, &fields, raw)?;
@@ -1590,19 +1592,18 @@ pub fn search(
         .cloned()
         .collect();
 
-    let (found, mut entries): (
-        Vec<rbw::db::Entry>,
-        Vec<DecryptedListCipher>,
-    ) = in_scope
+    let mut entries: Vec<DecryptedListCipher> = in_scope
         .iter()
-        .cloned()
         .zip(batch_decrypt(&in_scope, |entry, decryptor| {
             decrypt_search_cipher(entry, decryptor)
         })?)
         .filter(|(_, decrypted)| decrypted.search_match(term, folder))
-        .map(|(entry, decrypted)| (entry, decrypted.into()))
-        .unzip();
-    add_org_names(&names, &found, &mut entries, &fields);
+        .map(|(entry, decrypted)| {
+            let mut listed = decrypted.into();
+            add_org_names(&names, entry, &mut listed, &fields);
+            listed
+        })
+        .collect();
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     print_entry_list(&entries, &fields, raw)?;
@@ -1835,7 +1836,7 @@ pub fn add(
         notes.as_deref(),
         folder_id.as_deref(),
         false,
-        target.as_ref().map(crate::orgs::Target::in_organization),
+        target.as_ref(),
     )?;
     after_server_write(written, |_| Ok(()))?;
 
@@ -1848,7 +1849,7 @@ fn new_entry_target(
     db: &rbw::db::Db,
     org: &str,
     collections: &[String],
-) -> anyhow::Result<crate::orgs::Target> {
+) -> anyhow::Result<rbw::api::InOrganization> {
     let names = crate::orgs::Names::load(db, true)?;
     crate::orgs::target(db, &names, org, collections, false)
 }
@@ -1974,7 +1975,7 @@ pub fn generate(
             None,
             folder_id.as_deref(),
             false,
-            target.as_ref().map(crate::orgs::Target::in_organization),
+            target.as_ref(),
         );
         // shown once the server has it, so that a password that wasn't
         // saved isn't used
@@ -2018,7 +2019,12 @@ pub fn edit(
         name
     );
 
-    let scope = scope(&db, org, collection, ignore_case)?;
+    let names = crate::orgs::Names::load(
+        &db,
+        collection.is_some() || !set_collections.is_empty(),
+    )?;
+    let scope =
+        crate::orgs::Scope::new(&db, &names, org, collection, ignore_case)?;
     if !set_collections.is_empty() {
         // no secret of the entry is needed
         let entry = find_db_entry(
@@ -2030,7 +2036,23 @@ pub fn edit(
             ignore_case,
         )
         .with_context(|| format!("couldn't find entry for '{desc}'"))?;
-        return edit_collections(&db, &entry, set_collections, ignore_case);
+        let change = crate::orgs::new_collections(
+            &db,
+            &names,
+            &entry,
+            set_collections,
+            ignore_case,
+        )?;
+        let (access_token, refresh_token) = crate::items::tokens(&db)?;
+        return after_server_write(
+            rbw::actions::set_collections(
+                &access_token,
+                &refresh_token,
+                &entry.id,
+                &change,
+            )?,
+            |()| Ok(()),
+        );
     }
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, &scope, ignore_case)
@@ -2063,39 +2085,6 @@ pub fn edit(
         },
         Err(err) => Err(err),
     }
-}
-
-fn edit_collections(
-    db: &rbw::db::Db,
-    entry: &rbw::db::Entry,
-    collections: &[String],
-    ignore_case: bool,
-) -> anyhow::Result<()> {
-    let names = crate::orgs::Names::load(db, true)?;
-    let change = crate::orgs::new_collections(
-        db,
-        &names,
-        entry,
-        collections,
-        ignore_case,
-    )?;
-    let (Some(access_token), Some(refresh_token)) =
-        (db.access_token.as_deref(), db.refresh_token.as_deref())
-    else {
-        return Err(rbw::error::coded(
-            rbw::protocol::ErrorCode::NotLoggedIn,
-            "not logged in",
-        ));
-    };
-    after_server_write(
-        rbw::actions::set_collections(
-            access_token,
-            refresh_token,
-            &entry.id,
-            change.of(entry),
-        )?,
-        |()| Ok(()),
-    )
 }
 
 fn write_edit(
@@ -3336,21 +3325,19 @@ fn scope(
     crate::orgs::Scope::new(db, &names, org, collection, ignore_case)
 }
 
-// Fills in the organization and collections of each listed entry, if
-// fields asks for them. listed: what was made of entries, in order.
+// Fills in the organization and collections of a listed entry, if fields
+// asks for them.
 fn add_org_names(
     names: &crate::orgs::Names,
-    entries: &[rbw::db::Entry],
-    listed: &mut [DecryptedListCipher],
+    entry: &rbw::db::Entry,
+    listed: &mut DecryptedListCipher,
     fields: &[ListField],
 ) {
-    for (entry, listed) in entries.iter().zip(listed) {
-        if fields.contains(&ListField::Org) {
-            listed.org = names.org_of(entry);
-        }
-        if fields.contains(&ListField::Collections) {
-            listed.collections = Some(names.collections_of(entry));
-        }
+    if fields.contains(&ListField::Org) {
+        listed.org = names.org_of(entry);
+    }
+    if fields.contains(&ListField::Collections) {
+        listed.collections = Some(names.collections_of(entry));
     }
 }
 

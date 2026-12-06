@@ -1291,14 +1291,14 @@ struct CiphersCollectionsReq<'a> {
 // A change of the collections of an organization's cipher. The server only
 // changes those that the account can write in, and leaves the cipher in its
 // read-only collections.
-#[derive(Debug, Clone, Copy)]
-pub struct CollectionChange<'a> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct CollectionChange {
     // the collections of the organization that the account can write in
-    pub writable: &'a [String],
+    pub writable: Vec<String>,
     // the cipher's collections as the last sync saw them
-    pub known: &'a [String],
+    pub known: Vec<String>,
     // the collections it is to be in, of those it can write in
-    pub collection_ids: &'a [String],
+    pub collection_ids: Vec<String>,
 }
 
 // Whether the server's copy of a cipher is in other collections than those
@@ -1311,7 +1311,7 @@ pub struct CollectionChange<'a> {
 // tell it, and fails.
 fn collections_changed(
     server: &serde_json::Value,
-    change: CollectionChange,
+    change: &CollectionChange,
 ) -> Result<bool> {
     let on_server = server
         .as_object()
@@ -1322,7 +1322,7 @@ fn collections_changed(
         ids.iter().map(|id| id.to_ascii_lowercase()).collect()
     };
     let (writable, known) =
-        (lowercase(change.writable), lowercase(change.known));
+        (lowercase(&change.writable), lowercase(&change.known));
     // an id that isn't a string can't be compared
     let Some(on_server): Option<std::collections::HashSet<_>> = on_server
         .iter()
@@ -1340,10 +1340,10 @@ fn collections_changed(
 // Where a new cipher goes when it isn't the account's own: an organization,
 // and the collections of it that the cipher is in. Its values must be
 // encrypted with the organization's key.
-#[derive(Debug, Clone, Copy)]
-pub struct InOrganization<'a> {
-    pub org_id: &'a str,
-    pub collection_ids: &'a [String],
+#[derive(Debug, PartialEq, Eq)]
+pub struct InOrganization {
+    pub org_id: String,
+    pub collection_ids: Vec<String>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -2029,11 +2029,11 @@ impl Client {
         notes: Option<&str>,
         folder_id: Option<&str>,
         favorite: bool,
-        org: Option<InOrganization>,
+        org: Option<&InOrganization>,
     ) -> Result<SavedCipher> {
         let req = ciphers_post_req(
             user_id,
-            org.map(|org| org.org_id),
+            org.map(|org| org.org_id.as_str()),
             name,
             data,
             fields,
@@ -2046,7 +2046,7 @@ impl Client {
             client.post(self.api_url("/ciphers/create")).json(
                 &CiphersCreateReq {
                     cipher: req,
-                    collection_ids: org.collection_ids.to_vec(),
+                    collection_ids: org.collection_ids.clone(),
                 },
             )
         } else {
@@ -2207,7 +2207,7 @@ impl Client {
         &self,
         access_token: &str,
         id: &str,
-        change: CollectionChange,
+        change: &CollectionChange,
     ) -> Result<()> {
         // unlike /ciphers/{id} on Bitwarden's server, /details always has
         // the collections
@@ -2216,7 +2216,7 @@ impl Client {
         if collections_changed(&server, change)? {
             return Err(Error::CipherOutOfDate);
         }
-        let collection_ids = change.collection_ids;
+        let collection_ids = &change.collection_ids;
         let client = self.blocking_reqwest_client()?;
         let res = client
             .put(self.api_url(&format!("/ciphers/{id}/collections")))
@@ -3598,45 +3598,40 @@ mod tests {
             ids.iter().map(|id| (*id).to_string()).collect()
         };
         // c3 is read-only
-        let writable = strings(&["C1", "c2", "c4"]);
-        let known = strings(&["c1", "C2", "c3"]);
-        let change = CollectionChange {
-            writable: &writable,
-            known: &known,
-            collection_ids: &[],
+        let mut change = CollectionChange {
+            writable: strings(&["C1", "c2", "c4"]),
+            known: strings(&["c1", "C2", "c3"]),
+            collection_ids: vec![],
         };
-        let changed = |server: &serde_json::Value, change| {
+        let changed = |server: &serde_json::Value,
+                       change: &CollectionChange| {
             collections_changed(server, change).unwrap()
         };
         let server =
             |ids: &[&str]| serde_json::json!({ "collectionIds": ids });
-        assert!(!changed(&server(&["c2", "c1", "c3"]), change));
-        assert!(!changed(&server(&["c2", "c1"]), change));
+        assert!(!changed(&server(&["c2", "c1", "c3"]), &change));
+        assert!(!changed(&server(&["c2", "c1"]), &change));
         assert!(!changed(
             &serde_json::json!({ "CollectionIds": ["c1", "c2"] }),
-            change
+            &change
         ));
-        assert!(changed(&server(&["c1", "c3"]), change));
-        assert!(changed(&server(&["c1", "c2", "c4"]), change));
+        assert!(changed(&server(&["c1", "c3"]), &change));
+        assert!(changed(&server(&["c1", "c2", "c4"]), &change));
         // a collection made since the sync
-        assert!(changed(&server(&["c1", "c2", "c9"]), change));
-        // the read-only one, which the sync didn't see it in
-        let known = strings(&["c1", "c2"]);
-        let change = CollectionChange {
-            known: &known,
-            ..change
-        };
-        assert!(!changed(&server(&["c1", "c2"]), change));
-        assert!(changed(&server(&["c1", "c2", "c3"]), change));
-        assert!(changed(&server(&[]), change));
+        assert!(changed(&server(&["c1", "c2", "c9"]), &change));
+        assert!(changed(&server(&[]), &change));
         assert!(changed(
             &serde_json::json!({ "collectionIds": ["c1", "c2", 2] }),
-            change
+            &change
         ));
         assert!(matches!(
-            collections_changed(&serde_json::json!({}), change),
+            collections_changed(&serde_json::json!({}), &change),
             Err(Error::CollectionsUnknown)
         ));
+        // the read-only one, which the sync didn't see it in
+        change.known = strings(&["c1", "c2"]);
+        assert!(!changed(&server(&["c1", "c2"]), &change));
+        assert!(changed(&server(&["c1", "c2", "c3"]), &change));
     }
 
     #[test]

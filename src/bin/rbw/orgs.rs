@@ -3,12 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rbw::api::{CollectionChange, InOrganization};
 use rbw::error::coded;
 use rbw::protocol::ErrorCode;
 
 // The names of the organizations and of their collections, by id. A
 // collection's name is encrypted with its organization's key; one that
-// can't be decrypted has no name here, and shows as its id.
+// can't be decrypted has no name here, and shows as its id. The default
+// knows no names, so that what it finds, it finds by id only, as programs
+// name organizations and collections.
 #[derive(Debug, Default)]
 pub struct Names {
     orgs: HashMap<String, String>,
@@ -67,15 +70,20 @@ impl Names {
         }
     }
 
+    fn org(&self, id: &str) -> Option<&str> {
+        self.orgs.get(id).map(String::as_str)
+    }
+
     pub fn collection(&self, id: &str) -> Option<&str> {
         self.collections.get(id).map(String::as_str)
     }
 
     // The entry's organization, by name, or by id if it has none.
     pub fn org_of(&self, entry: &rbw::db::Entry) -> Option<String> {
-        entry.org_id.as_ref().map(|id| {
-            self.orgs.get(id).map_or_else(|| id.clone(), String::clone)
-        })
+        entry
+            .org_id
+            .as_deref()
+            .map(|id| self.org(id).unwrap_or(id).to_string())
     }
 
     // The entry's collections, by name, or by id for those that have none.
@@ -96,55 +104,68 @@ fn same_name(name: &str, given: &str, ignore_case: bool) -> bool {
     }
 }
 
-fn known(names: &[&str], kind: &str) -> String {
-    if names.is_empty() {
-        format!("there are no {kind} in the local copy of the vault")
-    } else {
-        format!("the {kind} are: {}", names.join(", "))
+// What a name or an id stands for among the candidates: the one with this
+// id, or all of those with this name.
+fn find<'a, 'n, T>(
+    candidates: &[&'a T],
+    kind: &str,
+    given: &str,
+    ignore_case: bool,
+    id: fn(&T) -> &str,
+    name: impl Fn(&T) -> Option<&'n str>,
+) -> anyhow::Result<Vec<&'a T>> {
+    let by_id: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|item| id(item).eq_ignore_ascii_case(given))
+        .collect();
+    if !by_id.is_empty() {
+        return Ok(by_id);
     }
+    let by_name: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|item| {
+            name(item).is_some_and(|name| same_name(name, given, ignore_case))
+        })
+        .collect();
+    if !by_name.is_empty() {
+        return Ok(by_name);
+    }
+    let mut known: Vec<_> = candidates
+        .iter()
+        .map(|item| name(item).unwrap_or_else(|| id(item)))
+        .collect();
+    known.sort_unstable();
+    let known = if known.is_empty() {
+        format!("there are no {kind}s in the local copy of the vault")
+    } else {
+        format!("the {kind}s are: {}", known.join(", "))
+    };
+    Err(coded(
+        ErrorCode::NotFound,
+        format!("no {kind} named '{given}'; {known}"),
+    ))
 }
 
-// The organizations that a name or an id stands for: the one with this id,
-// or all of those with this name.
 pub fn find_orgs<'a>(
     db: &'a rbw::db::Db,
+    names: &Names,
     given: &str,
     ignore_case: bool,
 ) -> anyhow::Result<Vec<&'a rbw::db::Organization>> {
-    let found: Vec<_> = db
-        .organizations
-        .iter()
-        .filter(|org| org.id.eq_ignore_ascii_case(given))
-        .collect();
-    if !found.is_empty() {
-        return Ok(found);
-    }
-    let found: Vec<_> = db
-        .organizations
-        .iter()
-        .filter(|org| same_name(&org.name, given, ignore_case))
-        .collect();
-    if found.is_empty() {
-        return Err(coded(
-            ErrorCode::NotFound,
-            format!(
-                "no organization named '{given}'; {}",
-                known(
-                    &db.organizations
-                        .iter()
-                        .map(|org| org.name.as_str())
-                        .collect::<Vec<_>>(),
-                    "organizations"
-                )
-            ),
-        ));
-    }
-    Ok(found)
+    let orgs: Vec<_> = db.organizations.iter().collect();
+    find(
+        &orgs,
+        "organization",
+        given,
+        ignore_case,
+        |org| &org.id,
+        |org| names.org(&org.id),
+    )
 }
 
-// The collections that a name or an id stands for, among those of the
-// given organizations, or of all of them: the one with this id, or all of
-// those with this name.
+// Among the collections of the given organizations, or of all of them.
 pub fn find_collections<'a>(
     db: &'a rbw::db::Db,
     names: &Names,
@@ -159,40 +180,14 @@ pub fn find_collections<'a>(
             org_ids.is_none_or(|ids| ids.contains(collection.org_id.as_str()))
         })
         .collect();
-    let found: Vec<_> = candidates
-        .iter()
-        .copied()
-        .filter(|collection| collection.id.eq_ignore_ascii_case(given))
-        .collect();
-    if !found.is_empty() {
-        return Ok(found);
-    }
-    let found: Vec<_> = candidates
-        .iter()
-        .copied()
-        .filter(|collection| {
-            names
-                .collection(&collection.id)
-                .is_some_and(|name| same_name(name, given, ignore_case))
-        })
-        .collect();
-    if found.is_empty() {
-        let mut known_names: Vec<_> = candidates
-            .iter()
-            .map(|collection| {
-                names.collection(&collection.id).unwrap_or(&collection.id)
-            })
-            .collect();
-        known_names.sort_unstable();
-        return Err(coded(
-            ErrorCode::NotFound,
-            format!(
-                "no collection named '{given}'; {}",
-                known(&known_names, "collections")
-            ),
-        ));
-    }
-    Ok(found)
+    find(
+        &candidates,
+        "collection",
+        given,
+        ignore_case,
+        |collection| &collection.id,
+        |collection| names.collection(&collection.id),
+    )
 }
 
 // What a name stands for when it must be one thing only.
@@ -219,62 +214,31 @@ fn only<'a, T>(
     }
 }
 
-// Where a new entry goes in an organization: the organization, and the
-// collections of it that the entry is in.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Target {
-    pub org_id: String,
-    pub collection_ids: Vec<String>,
-}
-
-impl Target {
-    pub fn in_organization(&self) -> rbw::api::InOrganization<'_> {
-        rbw::api::InOrganization {
-            org_id: &self.org_id,
-            collection_ids: &self.collection_ids,
-        }
-    }
-}
-
-// The organization and collections that names or ids given on the command
-// line stand for. Each must stand for one only.
+// Where a new entry goes: the organization and collections that names or
+// ids stand for, each one only.
 pub fn target(
     db: &rbw::db::Db,
     names: &Names,
     org: &str,
     collections: &[String],
     ignore_case: bool,
-) -> anyhow::Result<Target> {
+) -> anyhow::Result<InOrganization> {
     let org = only(
-        &find_orgs(db, org, ignore_case)?,
+        &find_orgs(db, names, org, ignore_case)?,
         "organization",
         org,
         |org| &org.id,
     )?;
     let collection_ids =
         named_collections(db, names, &org.id, collections, ignore_case)?;
-    writable_target(db, names, &org.id, collection_ids)
+    Ok(InOrganization {
+        org_id: org.id.clone(),
+        collection_ids: checked_collections(db, names, &[], collection_ids)?,
+    })
 }
 
-// The organization and collections that ids from a program stand for.
-pub fn target_by_ids(
-    db: &rbw::db::Db,
-    org_id: &str,
-    collection_ids: &[String],
-) -> anyhow::Result<Target> {
-    let org = db
-        .organizations
-        .iter()
-        .find(|org| org.id.eq_ignore_ascii_case(org_id))
-        .ok_or_else(|| {
-            coded(ErrorCode::NotFound, format!("no organization {org_id}"))
-        })?;
-    let collection_ids = collections_by_ids(db, &org.id, collection_ids)?;
-    writable_target(db, &Names::default(), &org.id, collection_ids)
-}
-
-// The collections of an organization that names or ids given on the command
-// line stand for, each one only.
+// The collections of an organization that names or ids stand for, each one
+// only.
 fn named_collections(
     db: &rbw::db::Db,
     names: &Names,
@@ -303,190 +267,36 @@ fn named_collections(
         .collect()
 }
 
-fn collections_by_ids(
+fn collection<'a>(
+    db: &'a rbw::db::Db,
+    id: &str,
+) -> Option<&'a rbw::db::Collection> {
+    db.collections.iter().find(|collection| collection.id == id)
+}
+
+// The collections that an entry in an organization is to be in instead of
+// those it is in: each once, and one at least, as the official clients
+// require. The account only puts it in or takes it out of collections it can
+// write in.
+fn checked_collections(
     db: &rbw::db::Db,
-    org_id: &str,
-    ids: &[String],
+    names: &Names,
+    from: &[String],
+    mut to: Vec<String>,
 ) -> anyhow::Result<Vec<String>> {
-    ids.iter()
-        .map(|id| {
-            db.collections
-                .iter()
-                .find(|collection| {
-                    collection.org_id == org_id
-                        && collection.id.eq_ignore_ascii_case(id)
-                })
-                .map(|collection| collection.id.clone())
-                .ok_or_else(|| {
-                    coded(
-                        ErrorCode::NotFound,
-                        format!(
-                            "no collection {id} in organization {org_id}"
-                        ),
-                    )
-                })
-        })
-        .collect()
-}
-
-fn collection_label(
-    names: &Names,
-    collection: &rbw::db::Collection,
-) -> String {
-    names
-        .collection(&collection.id)
-        .map_or_else(|| collection.id.clone(), |name| format!("'{name}'"))
-}
-
-// An entry in an organization must be in one of its collections at least,
-// as the official clients require, and the account can only add entries to
-// collections it can write in.
-fn writable_target(
-    db: &rbw::db::Db,
-    names: &Names,
-    org_id: &str,
-    mut collection_ids: Vec<String>,
-) -> anyhow::Result<Target> {
     let mut seen = HashSet::new();
-    collection_ids.retain(|id| seen.insert(id.clone()));
-    if collection_ids.is_empty() {
+    to.retain(|id| seen.insert(id.clone()));
+    if to.is_empty() {
         return Err(coded(
             ErrorCode::InvalidInput,
             "an entry in an organization must be in one of its collections \
              at least",
         ));
     }
-    for id in &collection_ids {
-        if let Some(collection) = db
-            .collections
-            .iter()
-            .find(|collection| &collection.id == id && collection.read_only)
-        {
-            return Err(coded(
-                ErrorCode::Forbidden,
-                format!(
-                    "the collection {} is read-only for this account",
-                    collection_label(names, collection)
-                ),
-            ));
-        }
-    }
-    Ok(Target {
-        org_id: org_id.to_string(),
-        collection_ids,
-    })
-}
-
-// The collections that an entry of an organization is to be in instead of
-// its own, from names or ids given on the command line.
-pub fn new_collections(
-    db: &rbw::db::Db,
-    names: &Names,
-    entry: &rbw::db::Entry,
-    collections: &[String],
-    ignore_case: bool,
-) -> anyhow::Result<CollectionChange> {
-    let org_id = org_of_entry(entry)?;
-    let collection_ids =
-        named_collections(db, names, org_id, collections, ignore_case)?;
-    checked_change(db, names, entry, collection_ids)
-}
-
-// The same from ids that a program gives.
-pub fn new_collections_by_ids(
-    db: &rbw::db::Db,
-    entry: &rbw::db::Entry,
-    collection_ids: &[String],
-) -> anyhow::Result<CollectionChange> {
-    let org_id = org_of_entry(entry)?;
-    let collection_ids = collections_by_ids(db, org_id, collection_ids)?;
-    checked_change(db, &Names::default(), entry, collection_ids)
-}
-
-fn org_of_entry(entry: &rbw::db::Entry) -> anyhow::Result<&str> {
-    entry.org_id.as_deref().ok_or_else(|| {
-        coded(
-            ErrorCode::InvalidInput,
-            "the entry isn't in an organization, so it has no collections",
-        )
-    })
-}
-
-// A change of an entry's collections, as the server takes it: the server
-// changes only the collections the account can write in, and leaves the
-// entry in its read-only ones.
-#[derive(Debug, PartialEq, Eq)]
-pub struct CollectionChange {
-    // the collections of the entry's organization that the account can
-    // write in
-    writable: Vec<String>,
-    // those of them that the entry is to be in
-    collection_ids: Vec<String>,
-}
-
-impl CollectionChange {
-    pub fn of<'a>(
-        &'a self,
-        entry: &'a rbw::db::Entry,
-    ) -> rbw::api::CollectionChange<'a> {
-        rbw::api::CollectionChange {
-            writable: &self.writable,
-            known: &entry.collection_ids,
-            collection_ids: &self.collection_ids,
-        }
-    }
-}
-
-// As the server requires, the account changes the collections of an entry
-// it can edit and see the password of, or of one in a collection it
-// manages, and the entry only goes in or leaves collections the account
-// can write in. It stays in one at least, and the collections it stays in
-// are given too, read-only ones included, so that it ends up in those
-// given and no others.
-fn checked_change(
-    db: &rbw::db::Db,
-    names: &Names,
-    entry: &rbw::db::Entry,
-    mut collection_ids: Vec<String>,
-) -> anyhow::Result<CollectionChange> {
-    let mut seen = HashSet::new();
-    collection_ids.retain(|id| seen.insert(id.clone()));
-    if collection_ids.is_empty() {
-        return Err(coded(
-            ErrorCode::InvalidInput,
-            "an entry in an organization must be in one of its collections \
-             at least",
-        ));
-    }
-    let collection = |id: &str| {
-        db.collections.iter().find(|collection| collection.id == id)
-    };
-    // the password is hidden only if every collection of the entry hides
-    // it; one that the local vault doesn't have may not
-    let hidden = !entry.collection_ids.is_empty()
-        && entry.collection_ids.iter().all(|id| {
-            collection(id).is_some_and(|collection| collection.hide_passwords)
-        });
-    let manages = entry
-        .collection_ids
-        .iter()
-        .any(|id| collection(id).is_some_and(|collection| collection.manage));
-    if (entry.read_only || hidden) && !manages {
-        return Err(coded(
-            ErrorCode::Forbidden,
-            "the entry's collections can only be changed by those who can \
-             edit it and see its password",
-        ));
-    }
-    let joining = collection_ids
-        .iter()
-        .filter(|id| !entry.collection_ids.contains(id));
-    let leaving = entry
-        .collection_ids
-        .iter()
-        .filter(|id| !collection_ids.contains(id));
+    let joining = to.iter().filter(|id| !from.contains(id));
+    let leaving = from.iter().filter(|id| !to.contains(id));
     for id in joining.chain(leaving) {
-        let Some(changed) = collection(id) else {
+        let Some(changed) = collection(db, id) else {
             return Err(coded(
                 ErrorCode::NotFound,
                 format!(
@@ -496,35 +306,81 @@ fn checked_change(
             ));
         };
         if changed.read_only {
-            let label = collection_label(names, changed);
+            let label = names
+                .collection(id)
+                .map_or_else(|| id.clone(), |name| format!("'{name}'"));
+            let stay = if from.contains(id) {
+                "; the entry must stay in it"
+            } else {
+                ""
+            };
             return Err(coded(
                 ErrorCode::Forbidden,
-                if entry.collection_ids.contains(id) {
-                    format!(
-                        "the collection {label} is read-only for this \
-                         account; the entry must stay in it"
-                    )
-                } else {
-                    format!(
-                        "the collection {label} is read-only for this account"
-                    )
-                },
+                format!(
+                    "the collection {label} is read-only for this \
+                     account{stay}"
+                ),
             ));
         }
+    }
+    Ok(to)
+}
+
+// A change of an entry of an organization to the collections that names or
+// ids stand for. As the server requires, the account changes the
+// collections of an entry it can edit and see the password of, or of one in
+// a collection it manages. The collections the entry stays in are given
+// too, read-only ones included, so that it ends up in those given and no
+// others; the server takes the writable ones, and leaves the entry in its
+// read-only ones.
+pub fn new_collections(
+    db: &rbw::db::Db,
+    names: &Names,
+    entry: &rbw::db::Entry,
+    collections: &[String],
+    ignore_case: bool,
+) -> anyhow::Result<CollectionChange> {
+    let org_id = entry.org_id.as_deref().ok_or_else(|| {
+        coded(
+            ErrorCode::InvalidInput,
+            "the entry isn't in an organization, so it has no collections",
+        )
+    })?;
+    let collection_ids = checked_collections(
+        db,
+        names,
+        &entry.collection_ids,
+        named_collections(db, names, org_id, collections, ignore_case)?,
+    )?;
+    let of_entry =
+        || entry.collection_ids.iter().map(|id| collection(db, id));
+    // the password is hidden only if every collection of the entry hides
+    // it; one that the local vault doesn't have may not
+    let hidden = !entry.collection_ids.is_empty()
+        && of_entry().all(|c| c.is_some_and(|c| c.hide_passwords));
+    let manages = of_entry().any(|c| c.is_some_and(|c| c.manage));
+    if (entry.read_only || hidden) && !manages {
+        return Err(coded(
+            ErrorCode::Forbidden,
+            "the entry's collections can only be changed by those who can \
+             edit it and see its password",
+        ));
     }
     let writable: Vec<_> = db
         .collections
         .iter()
         .filter(|collection| {
-            Some(collection.org_id.as_str()) == entry.org_id.as_deref()
-                && !collection.read_only
+            collection.org_id == org_id && !collection.read_only
         })
         .map(|collection| collection.id.clone())
         .collect();
-    collection_ids.retain(|id| writable.contains(id));
     Ok(CollectionChange {
+        collection_ids: collection_ids
+            .into_iter()
+            .filter(|id| writable.contains(id))
+            .collect(),
         writable,
-        collection_ids,
+        known: entry.collection_ids.clone(),
     })
 }
 
@@ -548,7 +404,7 @@ impl Scope {
         ignore_case: bool,
     ) -> anyhow::Result<Self> {
         let orgs = org
-            .map(|org| find_orgs(db, org, ignore_case))
+            .map(|org| find_orgs(db, names, org, ignore_case))
             .transpose()?
             .map(|orgs| {
                 orgs.into_iter().map(|org| org.id.as_str()).collect()
@@ -708,29 +564,29 @@ pub mod test {
     #[test]
     fn organizations_are_found_by_id_or_name() {
         let db = db();
-        assert_eq!(
-            org_ids(&find_orgs(&db, "Family", false).unwrap()),
-            ["o1"]
-        );
-        assert_eq!(
-            org_ids(&find_orgs(&db, "Work", false).unwrap()),
-            ["o2", "o3"]
-        );
-        assert_eq!(org_ids(&find_orgs(&db, "O3", false).unwrap()), ["o3"]);
-        assert_eq!(
-            org_ids(&find_orgs(&db, "work", true).unwrap()),
-            ["o2", "o3"]
-        );
+        let names = names(&db);
+        let find = |given, ignore_case| {
+            find_orgs(&db, &names, given, ignore_case)
+                .map(|found| org_ids(&found))
+        };
+        assert_eq!(find("Family", false).unwrap(), ["o1"]);
+        assert_eq!(find("Work", false).unwrap(), ["o2", "o3"]);
+        assert_eq!(find("O3", false).unwrap(), ["o3"]);
+        assert_eq!(find("work", true).unwrap(), ["o2", "o3"]);
         for given in ["work", "Fam", ""] {
-            let error = find_orgs(&db, given, false).unwrap_err();
+            let error = find(given, false).unwrap_err();
             assert_eq!(rbw::error::code(&error), ErrorCode::NotFound);
             assert!(
                 error.to_string().contains("Family, Work, Work"),
                 "{error}"
             );
         }
+        // what programs give is an id
         let error =
-            find_orgs(&rbw::db::Db::new(), "Family", false).unwrap_err();
+            find_orgs(&db, &Names::default(), "Family", false).unwrap_err();
+        assert!(error.to_string().contains("o1, o2, o3"), "{error}");
+        let error = find_orgs(&rbw::db::Db::new(), &names, "Family", false)
+            .unwrap_err();
         assert!(error.to_string().contains("no organizations"), "{error}");
     }
 
@@ -786,7 +642,7 @@ pub mod test {
         };
         assert_eq!(
             target("Family", &["Shared", "c5", "c1"]).unwrap(),
-            Target {
+            InOrganization {
                 org_id: "o1".to_string(),
                 collection_ids: ids(&["c1", "c5"]),
             }
@@ -795,7 +651,7 @@ pub mod test {
             target("o2", &["c3"]).unwrap().collection_ids,
             ids(&["c3"])
         );
-        let code = |result: anyhow::Result<Target>| {
+        let code = |result: anyhow::Result<InOrganization>| {
             rbw::error::code(&result.unwrap_err())
         };
         // two organizations, or two of its collections, have this name
@@ -819,19 +675,20 @@ pub mod test {
     #[test]
     fn programs_name_organizations_and_collections_by_id() {
         let db = db();
+        let target = |org: &str, collections: &[&str]| {
+            let collections: Vec<String> =
+                collections.iter().map(|c| (*c).to_string()).collect();
+            super::target(&db, &Names::default(), org, &collections, false)
+        };
         assert_eq!(
-            target_by_ids(&db, "O1", &["C5".to_string()]).unwrap(),
-            Target {
+            target("O1", &["C5"]).unwrap(),
+            InOrganization {
                 org_id: "o1".to_string(),
                 collection_ids: vec!["c5".to_string()],
             }
         );
         let code = |org: &str, collections: &[&str]| {
-            let collections: Vec<String> =
-                collections.iter().map(|c| (*c).to_string()).collect();
-            rbw::error::code(
-                &target_by_ids(&db, org, &collections).unwrap_err(),
-            )
+            rbw::error::code(&target(org, collections).unwrap_err())
         };
         assert_eq!(code("Family", &["c1"]), ErrorCode::NotFound);
         assert_eq!(code("o1", &["Shared"]), ErrorCode::NotFound);
@@ -859,17 +716,24 @@ pub mod test {
             rbw::error::code(&result.unwrap_err())
         };
         let family = entry(Some("o1"), &["c1"]);
+        let by_ids = |entry: &rbw::db::Entry, to: &[&str]| {
+            new_collections(
+                &db,
+                &Names::default(),
+                entry,
+                &strings(to),
+                false,
+            )
+        };
         assert_eq!(
             change(&db, &family, &["c5", "Shared", "c5"]).unwrap(),
             CollectionChange {
                 writable: strings(&["c1", "c5"]),
+                known: strings(&["c1"]),
                 collection_ids: strings(&["c5", "c1"]),
             }
         );
-        assert_eq!(
-            sent(new_collections_by_ids(&db, &family, &strings(&["C5"]))),
-            strings(&["c5"])
-        );
+        assert_eq!(sent(by_ids(&family, &["C5"])), strings(&["c5"]));
         assert_eq!(
             code(change(&db, &entry(None, &[]), &["c1"])),
             ErrorCode::InvalidInput
@@ -877,10 +741,7 @@ pub mod test {
         assert_eq!(code(change(&db, &family, &[])), ErrorCode::InvalidInput);
         // another organization's collection, or none
         assert_eq!(code(change(&db, &family, &["c3"])), ErrorCode::NotFound);
-        assert_eq!(
-            code(new_collections_by_ids(&db, &family, &strings(&["Shared"]))),
-            ErrorCode::NotFound
-        );
+        assert_eq!(code(by_ids(&family, &["Shared"])), ErrorCode::NotFound);
         // into a read-only collection, or out of one
         assert_eq!(
             code(change(&db, &family, &["c1", "c2"])),

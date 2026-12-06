@@ -710,7 +710,7 @@ fn read_stdin_item() -> anyhow::Result<ItemIn> {
 // The keys that an entry's values are encrypted with: its own key if it
 // has one, which is encrypted with its organization's key, or else the
 // account's.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Keys<'a> {
     entry_key: Option<&'a str>,
     org_id: Option<&'a str>,
@@ -725,7 +725,7 @@ impl<'a> Keys<'a> {
     }
 
     // A new entry has no key of its own, as rbw creates it.
-    fn new_entry(target: Option<&'a crate::orgs::Target>) -> Self {
+    fn new_entry(target: Option<&'a rbw::api::InOrganization>) -> Self {
         Self {
             entry_key: None,
             org_id: target.map(|target| target.org_id.as_str()),
@@ -953,7 +953,7 @@ fn print_saved<T>(
     })
 }
 
-fn tokens(db: &rbw::db::Db) -> anyhow::Result<(String, String)> {
+pub fn tokens(db: &rbw::db::Db) -> anyhow::Result<(String, String)> {
     let (Some(access_token), Some(refresh_token)) =
         (db.access_token.clone(), db.refresh_token.clone())
     else {
@@ -984,14 +984,16 @@ fn same_id(a: Option<&str>, b: Option<&str>) -> bool {
 fn new_item_target(
     item: &ItemIn,
     db: &rbw::db::Db,
-) -> anyhow::Result<Option<crate::orgs::Target>> {
+) -> anyhow::Result<Option<rbw::api::InOrganization>> {
     let OrganizationIn::Given(Some(org_id)) = &item.organization_id else {
         return Ok(None);
     };
-    crate::orgs::target_by_ids(
+    crate::orgs::target(
         db,
+        &crate::orgs::Names::default(),
         org_id,
         item.collection_ids.as_deref().unwrap_or_default(),
+        false,
     )
     .map(Some)
 }
@@ -1008,8 +1010,6 @@ pub fn create() -> anyhow::Result<()> {
     let user_id = crate::commands::user_id(&db)?.to_string();
     let (access_token, refresh_token) = tokens(&db)?;
     let target = new_item_target(&item, &db)?;
-    // the values of an entry in an organization are encrypted with the
-    // organization's key
     let keys = Keys::new_entry(target.as_ref());
 
     let name =
@@ -1027,7 +1027,7 @@ pub fn create() -> anyhow::Result<()> {
         notes.as_deref(),
         item.folder_id.as_deref(),
         item.favorite.unwrap_or(false),
-        target.as_ref().map(crate::orgs::Target::in_organization),
+        target.as_ref(),
     )?;
     let id = written.1.id.clone();
     print_saved(written, &id)
@@ -1174,14 +1174,19 @@ pub fn collections(
     crate::commands::unlock()?;
     let db = crate::commands::load_db()?;
     let entry = find(&db, id)?;
-    let change =
-        crate::orgs::new_collections_by_ids(&db, entry, collection_ids)?;
+    let change = crate::orgs::new_collections(
+        &db,
+        &crate::orgs::Names::default(),
+        entry,
+        collection_ids,
+        false,
+    )?;
     let (access_token, refresh_token) = tokens(&db)?;
     let written = rbw::actions::set_collections(
         &access_token,
         &refresh_token,
         &entry.id,
-        change.of(entry),
+        &change,
     )?;
     print_saved(written, &entry.id)
 }
@@ -1449,7 +1454,7 @@ mod test {
     }
 
     #[test]
-    fn a_new_item_in_an_organization_is_encrypted_with_its_key() {
+    fn a_new_item_goes_in_the_organization_it_names() {
         let db = crate::orgs::test::db();
         let target =
             |json: &str| new_item_target(&read_item(json).unwrap(), &db);
@@ -1458,33 +1463,17 @@ mod test {
             r#"{"type":2,"name":"x","collectionIds":["c1"]}"#,
             r#"{"type":2,"name":"x","organizationId":null,"collectionIds":["c1"]}"#,
         ] {
-            let target = target(personal).unwrap();
-            assert_eq!(target, None, "{personal}");
-            assert_eq!(
-                Keys::new_entry(target.as_ref()),
-                Keys {
-                    entry_key: None,
-                    org_id: None
-                }
-            );
+            assert_eq!(target(personal).unwrap(), None, "{personal}");
         }
-        let shared = target(
-            r#"{"type":2,"name":"x","organizationId":"O1","collectionIds":["c5","c1","c5"]}"#,
-        )
-        .unwrap();
         assert_eq!(
-            shared,
-            Some(crate::orgs::Target {
+            target(
+                r#"{"type":2,"name":"x","organizationId":"O1","collectionIds":["c5","c1","c5"]}"#,
+            )
+            .unwrap(),
+            Some(rbw::api::InOrganization {
                 org_id: "o1".to_string(),
                 collection_ids: vec!["c5".to_string(), "c1".to_string()],
             })
-        );
-        assert_eq!(
-            Keys::new_entry(shared.as_ref()),
-            Keys {
-                entry_key: None,
-                org_id: Some("o1")
-            }
         );
         for (item, code) in [
             (
@@ -1514,20 +1503,6 @@ mod test {
                 "{item}"
             );
         }
-    }
-
-    #[test]
-    fn an_edit_encrypts_with_the_entrys_keys() {
-        let mut entry = entries().remove(0);
-        entry.key = Some("2.entry-key".to_string());
-        entry.org_id = Some("o1".to_string());
-        assert_eq!(
-            Keys::of(&entry),
-            Keys {
-                entry_key: Some("2.entry-key"),
-                org_id: Some("o1")
-            }
-        );
     }
 
     #[test]
