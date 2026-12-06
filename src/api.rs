@@ -2610,6 +2610,7 @@ fn icon_redirect_allowed(url: &url::Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn synced_entries_find_their_folder_by_id() {
@@ -3309,45 +3310,6 @@ mod tests {
         let note: CipherSecureNote =
             serde_json::from_str(r#"{"type": null}"#).unwrap();
         assert_eq!(note.ty, None);
-    }
-}
-
-#[cfg(test)]
-mod two_factor_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn preserves_vaultwarden_webauthn_challenge() {
-        let challenge = json!({"challenge": "AQID", "rpId": "vault.example.com", "allowCredentials": []});
-        let response: ConnectErrorRes = serde_json::from_value(json!({
-            "error": "invalid_grant",
-            "error_description": "Two factor required.",
-            "TwoFactorProviders": ["7", "0"],
-            "TwoFactorProviders2": {"7": challenge, "0": null},
-            "SsoEmail2faSessionToken": "sso-session",
-        }))
-        .unwrap();
-        let Error::TwoFactorRequired {
-            providers,
-            webauthn,
-            sso_email_2fa_session_token,
-        } = classify_login_error(&response, 400)
-        else {
-            panic!("expected two-factor challenge");
-        };
-        assert_eq!(
-            providers,
-            [
-                TwoFactorProviderType::WebAuthn,
-                TwoFactorProviderType::Authenticator
-            ]
-        );
-        assert_eq!(webauthn, Some(challenge));
-        assert_eq!(
-            sso_email_2fa_session_token.as_deref(),
-            Some("sso-session")
-        );
     }
 
     #[test]

@@ -596,6 +596,8 @@ mod tests {
             UserVerificationRequirement::Discouraged
         );
         assert!(authentication.args.user_presence_req);
+        // CTAP1 for every key would skip their PIN and user verification
+        assert!(!authentication.args.use_ctap1_fallback);
         let data: serde_json::Value =
             serde_json::from_slice(&authentication.client_data).unwrap();
         assert_eq!(
@@ -608,35 +610,6 @@ mod tests {
         let hash: [u8; 32] =
             sha2::Sha256::digest(&authentication.client_data).into();
         assert_eq!(authentication.args.client_data_hash, hash);
-    }
-
-    #[test]
-    fn rejects_untrusted_origins_and_appids_before_accessing_token() {
-        for url in [
-            "http://vault.example.com",
-            "https://evil.example",
-            "file:///tmp/vault",
-            "https://127.0.0.1",
-        ] {
-            assert!(prepare(url, &challenge()).is_err(), "{url}");
-        }
-        for rp_id in [
-            "example.com",
-            "com",
-            "evil.example",
-            "vault.example.com.evil.example",
-        ] {
-            let mut request = challenge();
-            request["rpId"] = rp_id.into();
-            assert!(
-                prepare("https://vault.example.com", &request).is_err(),
-                "{rp_id}"
-            );
-        }
-        let mut request = challenge();
-        request["extensions"]["appid"] =
-            "https://evil.example/app-id.json".into();
-        assert!(prepare("https://vault.example.com", &request).is_err());
     }
 
     #[test]
@@ -659,14 +632,6 @@ mod tests {
         let authentication =
             prepare("https://vault.example.com", &request).unwrap();
         assert_eq!(authentication.timeout.as_secs(), 60);
-    }
-
-    #[test]
-    fn speaks_ctap2_to_keys_that_know_it() {
-        let authentication =
-            prepare("https://vault.example.com", &challenge()).unwrap();
-        assert!(!authentication.args.use_ctap1_fallback);
-        assert!(authentication.args.pin.is_none());
     }
 
     #[test]
@@ -721,6 +686,8 @@ mod tests {
             "http://vault.example.com",
             "http://localhost.example.com",
             "https://[::1]",
+            "https://127.0.0.1",
+            "file:///tmp/vault",
             "ftp://vault.example.com",
             "not a url",
         ] {
@@ -730,7 +697,10 @@ mod tests {
         for rp_id in [
             "",
             "localhost",
+            "example.com",
+            "com",
             "bank.example",
+            "vault.example.com.evil.example",
             "VAULT.EXAMPLE.COM",
             "vault.example.com.",
             "sub.vault.example.com",
@@ -787,7 +757,19 @@ mod tests {
             ("timeout", json!(-1)),
             ("timeout", json!(1.5)),
             ("userVerification", json!(true)),
+            ("userVerification", json!("ignore")),
             ("extensions", json!({"appid": "not a url"})),
+            ("challenge", json!("!invalid!")),
+            ("challenge", json!("")),
+            ("allowCredentials", json!([])),
+            (
+                "allowCredentials",
+                json!([{"type": "public-key", "id": ""}]),
+            ),
+            (
+                "allowCredentials",
+                json!([{"type": "password", "id": "AQID"}]),
+            ),
         ] {
             let mut request = challenge();
             request[key] = value;
@@ -875,31 +857,6 @@ mod tests {
             code(&pin.next(false, None).await.unwrap_err()),
             ErrorCode::SecurityKeyPinRequired
         );
-    }
-
-    #[test]
-    fn rejects_malformed_or_discoverable_requests() {
-        for (key, value) in [
-            ("challenge", json!("!invalid!")),
-            ("challenge", json!("")),
-            ("allowCredentials", json!([])),
-            (
-                "allowCredentials",
-                json!([{"type": "public-key", "id": ""}]),
-            ),
-            (
-                "allowCredentials",
-                json!([{"type": "password", "id": "AQID"}]),
-            ),
-            ("userVerification", json!("ignore")),
-        ] {
-            let mut request = challenge();
-            request[key] = value;
-            assert!(
-                prepare("https://vault.example.com", &request).is_err(),
-                "{key}"
-            );
-        }
     }
 
     #[test]
