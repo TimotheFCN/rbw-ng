@@ -27,6 +27,10 @@ pub struct Config {
     // confirms_ssh_signatures(), which honours touch_id_ssh too.
     #[serde(default)]
     pub ssh_confirm: bool,
+    // How long an SSH signature approval is cached (in seconds); 0 asks
+    // every time.
+    #[serde(default)]
+    pub ssh_confirm_ttl: u64,
     // The macOS-only name of ssh_confirm in 1.17.0, still read so those
     // configs keep asking. `rbw config` keeps it equal to ssh_confirm, so
     // that going back to 1.17.0, which only knows this key, keeps asking
@@ -60,6 +64,7 @@ impl Default for Config {
             pinentry_timeout: default_pinentry_timeout(),
             touch_id_unlock: false,
             ssh_confirm: false,
+            ssh_confirm_ttl: 0,
             touch_id_ssh: false,
             client_cert_path: None,
             device_id: None,
@@ -639,6 +644,7 @@ mod tests {
         assert!(!config.touch_id_unlock);
         assert!(!config.touch_id_ssh);
         assert!(!config.confirms_ssh_signatures());
+        assert_eq!(config.ssh_confirm_ttl, 0);
         assert_eq!(config.pinentry_timeout, 120);
     }
 

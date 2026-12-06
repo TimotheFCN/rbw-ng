@@ -161,9 +161,9 @@ After that, a command with the old key fails with `session_invalid`.
 
 `rbw config show` prints the profile's settings as JSON, and
 `rbw config set KEY VALUE` changes one. A change to `lock_timeout` (in
-seconds), `sync_interval`, `pinentry`, `pinentry_timeout`, `touch_id_unlock`
-or `ssh_confirm` applies to a running agent at once, without locking the
-vault; any other change stops the agent.
+seconds), `sync_interval`, `pinentry`, `pinentry_timeout`, `touch_id_unlock`,
+`ssh_confirm` or `ssh_confirm_ttl` applies to a running agent at once, without
+locking the vault; any other change stops the agent.
 
 ## Status
 
