@@ -268,6 +268,7 @@ never by name.
 | `rbw item delete ID` | moves the entry to the trash, where the official clients can restore it |
 | `rbw item favorite ID true\|false` | marks or unmarks the entry as a favorite and prints it as saved |
 | `rbw item move ID [FOLDER_ID]` | moves the entry into a folder, or out of any folder without one, and prints it as saved |
+| `rbw item collections ID COLLECTION_ID...` | puts an entry of an organization in these collections instead of its own, and prints it as saved |
 
 Without secrets, an entry has no `notes`, `fields` or `passwordHistory`. A
 login has its username and addresses, and `login.hasTotp`, which isn't part
@@ -279,6 +280,11 @@ these values are decrypted.
 `edit`, from Bitwarden's sync data, is `false` for an entry in a collection
 that the account can only read: editing or deleting it fails with
 `forbidden`.
+
+`collectionIds` lists the collections of an entry in an organization (see
+[Organizations and collections](#organizations-and-collections)), and is
+empty for the others. A local vault from before rbw-ng 1.21 has no
+collections until its next sync.
 
 The folder and the favorite flag belong to the account, not to the entry.
 `rbw item favorite` and `rbw item move` change only them, with Bitwarden's
@@ -306,9 +312,11 @@ They print the entry as the server saved it, without secrets. They save:
   public key and the fingerprint are taken from it;
 * custom fields.
 
-Other keys, such as `id`, `object` or `collectionIds`, are ignored. `edit`
-replaces each of the values above, so send the whole entry: a missing password
-removes it, except for `favorite`, which stays as it is when it is left out.
+Other keys, such as `id` or `object`, are ignored, and so is
+`collectionIds`, except when `create` makes an entry in an organization
+(below). `edit` replaces each of the values above, so send the whole entry: a
+missing password removes it, except for `favorite`, which stays as it is when
+it is left out.
 An edit that changes the password moves the old one into the history, as the
 official clients do. It keeps what `rbw` doesn't save, such as passkeys and
 attachments. If the entry changed on the server since the `revisionDate` of
@@ -322,10 +330,36 @@ again.
 Entries shared through an organization are read, edited and deleted like the
 others; an edit keeps the entry's `organizationId`, also when the item on stdin
 leaves the key out. An `organizationId` that is there, `null` included, must be
-the entry's. These aren't supported
-yet:
+the entry's.
 
-* creating an entry in an organization, or moving one into or out of it;
+`create` makes an entry in an organization when the item has its
+`organizationId`, and puts it in the collections of `collectionIds`, ids from
+`rbw collection list`. Its values are encrypted with the organization's key.
+As in the official clients, it must go in one collection at least, which
+fails with `invalid_input` otherwise. An organization or a collection that
+`rbw` doesn't know, or a collection of another organization, fails with
+`not_found`, and a collection that is `readOnly` for the account with
+`forbidden`. An organization or collection made since the last sync is
+known after `rbw sync`.
+
+`rbw item collections` changes the collections of an entry in an
+organization, and nothing else; the entry stays in its organization. It takes
+the ids of every collection the entry is to be in, which must be collections
+of its organization, one at least. Like the official clients, `rbw` lets an
+account change the collections of an entry it can edit and see the password
+of, or of an entry in a collection it manages, and only put it in or take it
+out of collections that aren't `readOnly`; the entry stays in its read-only
+collections, so give their ids too. It fails with `forbidden` otherwise,
+`not_found` for an unknown collection or one of another organization, and
+`invalid_input` for a personal entry or no collection. If the entry's
+collections changed on the server since the last sync, it fails with
+`conflict`: run `rbw sync`, look at `collectionIds` again, and retry. A
+server that doesn't say which collections the entry is in fails with
+`server`, as the change couldn't be checked.
+
+These aren't supported yet:
+
+* moving an entry into or out of an organization;
 * saving passkeys (`login.fido2Credentials`).
 
 ### Entries that ask for the master password again
@@ -383,6 +417,26 @@ can still:
 
 A folder is `{"object":"folder","id":"...","name":"..."}`, as in Bitwarden's
 format. An entry's `folderId` puts it in a folder.
+
+## Organizations and collections
+
+| Command | Prints |
+| --- | --- |
+| `rbw organization list` | every organization the account is in |
+| `rbw collection list` | every collection of them that the account can see |
+
+An organization is `{"object":"organization","id":"...","name":"..."}`, and
+a collection is:
+
+```json
+{"object":"collection","id":"...","organizationId":"...","name":"Shared","readOnly":false,"hidePasswords":false,"manage":false}
+```
+
+`readOnly`, `hidePasswords` and `manage` are what the server says the
+account may do with the collection's entries. A collection's name is
+encrypted with its organization's key; when it can't be decrypted, the
+collection is listed with a `null` name. An organization the server sends
+without a name has its id as its name.
 
 ## Icons
 

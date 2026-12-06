@@ -122,8 +122,10 @@ mod tests {
     #[tokio::test]
     async fn expires_after_its_duration() {
         let (timeout, mut timer_r) = super::Timeout::new();
-        timeout.set(std::time::Duration::from_millis(10));
+        // a deadline far enough away that a stalled runner can't reach it
+        timeout.set(std::time::Duration::from_secs(3600));
         assert!(!timeout.expired());
+        timeout.set(std::time::Duration::from_millis(10));
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             timer_r.recv(),

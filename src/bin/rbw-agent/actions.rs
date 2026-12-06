@@ -981,17 +981,7 @@ async fn sync_once(
     } else {
         return Err(anyhow::anyhow!("failed to find refresh token in db"));
     };
-    let (
-        tokens,
-        (
-            protected_key,
-            protected_private_key,
-            protected_org_keys,
-            entries,
-            folders,
-            user_id,
-        ),
-    ) = rbw::actions::sync(&access_token, &refresh_token)
+    let (tokens, synced) = rbw::actions::sync(&access_token, &refresh_token)
         .await
         .context("failed to sync database from server")?;
     // the rbw command line can write the db while the sync is in flight, for
@@ -1002,21 +992,23 @@ async fn sync_once(
     let protected_key_changed = db
         .protected_key
         .as_deref()
-        .is_some_and(|old_protected_key| old_protected_key != protected_key);
+        .is_some_and(|old| old != synced.protected_key);
     let reprompt_mac = {
         let mut state = state.lock().await;
-        state.set_master_password_reprompt(&entries);
+        state.set_master_password_reprompt(&synced.entries);
         state.master_password_reprompt_mac()
     };
     if let Some(tokens) = tokens {
         tokens.store_in(&mut db);
     }
-    db.protected_key = Some(protected_key);
-    db.protected_private_key = Some(protected_private_key);
-    db.protected_org_keys = protected_org_keys;
-    db.user_id = Some(user_id);
-    db.entries = entries;
-    db.folders = folders;
+    db.protected_key = Some(synced.protected_key);
+    db.protected_private_key = Some(synced.protected_private_key);
+    db.protected_org_keys = synced.protected_org_keys;
+    db.user_id = Some(synced.user_id);
+    db.entries = synced.entries;
+    db.folders = synced.folders;
+    db.organizations = synced.organizations;
+    db.collections = synced.collections;
     // a locked vault can't vouch for the new flags; the old MAC still does
     // if they didn't change, as it is checked against the entries
     if let Some(reprompt_mac) = reprompt_mac {

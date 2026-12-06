@@ -6,6 +6,7 @@ use clap::{CommandFactory as _, Parser as _};
 mod actions;
 mod commands;
 mod items;
+mod orgs;
 mod scripting;
 mod service;
 mod sock;
@@ -18,6 +19,10 @@ struct FindArgs {
     user: Option<String>,
     #[arg(long, help = "Folder name to search in")]
     folder: Option<String>,
+    #[arg(long, help = "Organization name or id to search in")]
+    org: Option<String>,
+    #[arg(long, help = "Collection name or id to search in")]
+    collection: Option<String>,
     #[arg(short, long, help = "Ignore case")]
     ignorecase: bool,
 }
@@ -140,6 +145,28 @@ enum Opt {
     },
 
     #[command(
+        about = "List the organizations as JSON, for other programs",
+        long_about = "List the organizations as JSON, for other programs\n\n\
+            Organizations are in Bitwarden's format, the format of the \
+            official CLI."
+    )]
+    Organization {
+        #[command(subcommand)]
+        organization: Organization,
+    },
+
+    #[command(
+        about = "List the collections as JSON, for other programs",
+        long_about = "List the collections as JSON, for other programs\n\n\
+            Collections are in Bitwarden's format, the format of the \
+            official CLI, with what the account may do with their entries."
+    )]
+    Collection {
+        #[command(subcommand)]
+        collection: Collection,
+    },
+
+    #[command(
         about = "Print a website's icon from the server's icon service",
         long_about = "Print a website's icon from the server's icon service\n\n\
             Writes the image the service sends to stdout, for programs that \
@@ -164,7 +191,8 @@ enum Opt {
         #[arg(
             long,
             help = "Fields to display. \
-                Available options are id, name, user, folder, type. \
+                Available options are id, name, user, folder, org, \
+                collection, type. \
                 Multiple fields will be separated by tabs.",
             default_value = "name",
             use_value_delimiter = true
@@ -206,7 +234,8 @@ enum Opt {
         #[arg(
             long,
             help = "Fields to display. \
-                Available options are id, name, user, folder. \
+                Available options are id, name, user, folder, org, \
+                collection. \
                 Multiple fields will be separated by tabs.",
             default_value = "name",
             use_value_delimiter = true
@@ -214,6 +243,10 @@ enum Opt {
         fields: Vec<String>,
         #[arg(long, help = "Folder name to search in")]
         folder: Option<String>,
+        #[arg(long, help = "Organization name or id to search in")]
+        org: Option<String>,
+        #[arg(long, help = "Collection name or id to search in")]
+        collection: Option<String>,
         #[structopt(long, help = "Display output as JSON")]
         raw: bool,
     },
@@ -252,6 +285,21 @@ enum Opt {
         uri: Vec<String>,
         #[arg(long, help = "Folder for the password entry")]
         folder: Option<String>,
+        #[arg(
+            long,
+            requires = "collection",
+            help = "Organization (name or id) to create the entry in; \
+                needs --collection"
+        )]
+        org: Option<String>,
+        #[arg(
+            long,
+            requires = "org",
+            number_of_values = 1,
+            help = "Collection (name or id) of --org to put the entry in \
+                (may be repeated)"
+        )]
+        collection: Vec<String>,
         #[arg(
             long,
             conflicts_with_all = ["user", "uri"],
@@ -317,6 +365,21 @@ enum Opt {
         uri: Vec<String>,
         #[arg(long, help = "Folder for the password entry")]
         folder: Option<String>,
+        #[arg(
+            long,
+            requires_all = ["name", "collection"],
+            help = "Organization (name or id) to create the entry in; \
+                needs --collection"
+        )]
+        org: Option<String>,
+        #[arg(
+            long,
+            requires = "org",
+            number_of_values = 1,
+            help = "Collection (name or id) of --org to put the entry in \
+                (may be repeated)"
+        )]
+        collection: Vec<String>,
         #[arg(
             long = "no-uppercase",
             help = "Generate a password without upper-case letters"
@@ -399,7 +462,10 @@ enum Opt {
             notes, a login's username, password, totp or uris (one per \
             line), or a custom field. When stdin is not a terminal, the \
             new value is read from it as is, without the trailing \
-            newline; otherwise the editor opens with the current value."
+            newline; otherwise the editor opens with the current value.\n\n\
+            With --set-collection, the entry of an organization is put in \
+            those of its collections instead of its own, and nothing else \
+            changes."
     )]
     Edit {
         #[command(flatten)]
@@ -418,6 +484,15 @@ enum Opt {
                     doesn't have it"
         )]
         create: bool,
+        #[arg(
+            long = "set-collection",
+            value_name = "COLLECTION",
+            conflicts_with = "field",
+            number_of_values = 1,
+            help = "Put the entry in this collection (name or id) of its \
+                organization instead of its own (may be repeated)"
+        )]
+        set_collections: Vec<String>,
     },
 
     #[command(about = "Remove a given entry", visible_alias = "rm")]
@@ -552,6 +627,12 @@ enum Item {
         about = "Move an entry into a folder, or out of folders without one"
     )]
     Move { id: String, folder: Option<String> },
+    #[command(about = "Put an entry of an organization in these of its \
+            collections instead of its own")]
+    Collections {
+        id: String,
+        collection_ids: Vec<String>,
+    },
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -571,6 +652,18 @@ impl Folder {
     }
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum Organization {
+    #[command(about = "List the organizations the account is in")]
+    List,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Collection {
+    #[command(about = "List the collections the account can see")]
+    List,
+}
+
 impl Item {
     const fn subcommand_name(&self) -> &'static str {
         match self {
@@ -583,6 +676,7 @@ impl Item {
             Self::Unlock { .. } => "unlock",
             Self::Favorite { .. } => "favorite",
             Self::Move { .. } => "move",
+            Self::Collections { .. } => "collections",
         }
     }
 }
@@ -601,6 +695,12 @@ impl Opt {
             Self::Folder { folder } => {
                 format!("folder {}", folder.subcommand_name())
             }
+            Self::Organization {
+                organization: Organization::List,
+            } => "organization list".to_string(),
+            Self::Collection {
+                collection: Collection::List,
+            } => "collection list".to_string(),
             Self::Icon { .. } => "icon".to_string(),
             Self::Unlocked => "unlocked".to_string(),
             Self::Sync => "sync".to_string(),
@@ -819,11 +919,20 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             Item::Move { id, folder } => {
                 items::move_to(&id, folder.as_deref())
             }
+            Item::Collections { id, collection_ids } => {
+                items::collections(&id, &collection_ids)
+            }
         },
         Opt::Folder { folder } => match folder {
             Folder::List => items::folder_list(),
             Folder::Create { name } => items::folder_create(&name),
         },
+        Opt::Organization {
+            organization: Organization::List,
+        } => items::organization_list(),
+        Opt::Collection {
+            collection: Collection::List,
+        } => items::collection_list(),
         Opt::Icon { host } => scripting::icon(&host),
         Opt::Unlocked => commands::unlocked(),
         Opt::Sync => commands::sync(),
@@ -841,6 +950,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.needle.clone(),
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             field.as_deref(),
             full,
             raw,
@@ -856,8 +967,17 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             term,
             fields,
             folder,
+            org,
+            collection,
             raw,
-        } => commands::search(&term, &fields, folder.as_deref(), raw),
+        } => commands::search(
+            &term,
+            &fields,
+            folder.as_deref(),
+            org.as_deref(),
+            collection.as_deref(),
+            raw,
+        ),
         Opt::Code {
             find_args,
             #[cfg(feature = "clipboard")]
@@ -866,6 +986,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.needle,
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             #[cfg(feature = "clipboard")]
             clipboard,
             #[cfg(not(feature = "clipboard"))]
@@ -877,6 +999,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             user,
             uri,
             folder,
+            org,
+            collection,
             secure_note,
             field,
             hidden_field,
@@ -889,6 +1013,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
                 .map(|uri| (uri.clone(), None))
                 .collect::<Vec<_>>(),
             folder.as_deref(),
+            org.as_deref(),
+            &collection,
             secure_note,
             &field
                 .into_iter()
@@ -904,6 +1030,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             user,
             uri,
             folder,
+            org,
+            collection,
             no_uppercase,
             no_lowercase,
             no_numbers,
@@ -949,6 +1077,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
                     .map(|uri| (uri.clone(), None))
                     .collect::<Vec<_>>(),
                 folder.as_deref(),
+                org.as_deref(),
+                &collection,
                 &options,
             )
         }
@@ -956,24 +1086,32 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args,
             field,
             create,
+            set_collections,
         } => commands::edit(
             find_args.needle,
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             field.as_deref(),
             create,
+            &set_collections,
             find_args.ignorecase,
         ),
         Opt::Remove { find_args } => commands::remove(
             find_args.needle,
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             find_args.ignorecase,
         ),
         Opt::History { find_args } => commands::history(
             find_args.needle,
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
+            find_args.org.as_deref(),
+            find_args.collection.as_deref(),
             find_args.ignorecase,
         ),
         Opt::Lock => commands::lock(),
@@ -1129,6 +1267,91 @@ mod test {
             &["rbw", "add", "entry", "user", "--secure-note"][..],
             &["rbw", "add", "entry", "--secure-note", "--uri", "x"][..],
             &["rbw", "add", "entry", "--field", "novalue"][..],
+        ] {
+            assert!(Opt::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn edit_sets_collections_without_a_field() {
+        let Ok(Opt::Edit {
+            set_collections, ..
+        }) = Opt::try_parse_from([
+            "rbw",
+            "edit",
+            "entry",
+            "--set-collection",
+            "A",
+            "--set-collection",
+            "B",
+        ])
+        else {
+            panic!("failed to parse");
+        };
+        assert_eq!(set_collections, ["A", "B"]);
+        assert!(Opt::try_parse_from([
+            "rbw",
+            "edit",
+            "entry",
+            "--set-collection",
+            "A",
+            "-f",
+            "password",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn an_entry_in_an_organization_needs_a_collection() {
+        for args in [
+            &[
+                "rbw",
+                "add",
+                "x",
+                "--org",
+                "Family",
+                "--collection",
+                "Shared",
+            ][..],
+            &[
+                "rbw",
+                "add",
+                "x",
+                "--org",
+                "Family",
+                "--collection",
+                "Shared",
+                "--collection",
+                "Other",
+            ][..],
+            &[
+                "rbw",
+                "generate",
+                "12",
+                "x",
+                "--org",
+                "Family",
+                "--collection",
+                "Shared",
+            ][..],
+        ] {
+            assert!(Opt::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["rbw", "add", "x", "--org", "Family"][..],
+            &["rbw", "add", "x", "--collection", "Shared"][..],
+            &["rbw", "generate", "12", "x", "--org", "Family"][..],
+            &["rbw", "generate", "12", "x", "--collection", "Shared"][..],
+            // without a name, generate saves nothing
+            &[
+                "rbw",
+                "generate",
+                "12",
+                "--org",
+                "Family",
+                "--collection",
+                "Shared",
+            ][..],
         ] {
             assert!(Opt::try_parse_from(args).is_err(), "{args:?}");
         }

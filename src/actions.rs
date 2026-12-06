@@ -163,17 +163,7 @@ pub fn unlock_with_key<S: std::hash::BuildHasher>(
 pub async fn sync(
     access_token: &str,
     refresh_token: &str,
-) -> Result<(
-    Option<RefreshedTokens>,
-    (
-        String,
-        String,
-        std::collections::HashMap<String, String>,
-        Vec<crate::db::Entry>,
-        Vec<crate::db::Folder>,
-        String,
-    ),
-)> {
+) -> Result<(Option<RefreshedTokens>, crate::api::SyncData)> {
     with_exchange_refresh_token_async(
         access_token,
         refresh_token,
@@ -185,16 +175,7 @@ pub async fn sync(
     .await
 }
 
-async fn sync_once(
-    access_token: &str,
-) -> Result<(
-    String,
-    String,
-    std::collections::HashMap<String, String>,
-    Vec<crate::db::Entry>,
-    Vec<crate::db::Folder>,
-    String,
-)> {
+async fn sync_once(access_token: &str) -> Result<crate::api::SyncData> {
     let (client, _) = api_client_async().await?;
     client.sync(access_token).await
 }
@@ -209,6 +190,7 @@ pub fn add(
     notes: Option<&str>,
     folder_id: Option<&str>,
     favorite: bool,
+    org: Option<&crate::api::InOrganization>,
 ) -> Result<(Option<RefreshedTokens>, crate::api::SavedCipher)> {
     with_exchange_refresh_token(access_token, refresh_token, |access_token| {
         add_once(
@@ -220,6 +202,7 @@ pub fn add(
             notes,
             folder_id,
             favorite,
+            org,
         )
     })
 }
@@ -233,6 +216,7 @@ fn add_once(
     notes: Option<&str>,
     folder_id: Option<&str>,
     favorite: bool,
+    org: Option<&crate::api::InOrganization>,
 ) -> Result<crate::api::SavedCipher> {
     let (client, _) = api_client()?;
     client.add(
@@ -244,6 +228,7 @@ fn add_once(
         notes,
         folder_id,
         favorite,
+        org,
     )
 }
 
@@ -351,6 +336,18 @@ pub fn partial(
     with_exchange_refresh_token(access_token, refresh_token, |access_token| {
         let (client, _) = api_client()?;
         client.partial(access_token, id, change)
+    })
+}
+
+pub fn set_collections(
+    access_token: &str,
+    refresh_token: &str,
+    id: &str,
+    change: &crate::api::CollectionChange,
+) -> Result<(Option<RefreshedTokens>, ())> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.set_collections(access_token, id, change)
     })
 }
 
