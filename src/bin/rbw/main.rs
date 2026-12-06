@@ -9,6 +9,7 @@ mod items;
 mod scripting;
 mod service;
 mod sock;
+mod text;
 
 #[derive(Debug, clap::Args)]
 struct FindArgs {
@@ -768,7 +769,16 @@ fn main() {
         if json_errors() {
             print_json_error(rbw::error::code(&e), &format!("{e:#}"));
         } else {
-            eprintln!("{e:#}");
+            // the message can quote something from the vault, such as an
+            // entry name or a TOTP algorithm, and a terminal acts on the
+            // control characters in it
+            eprintln!(
+                "{}",
+                text::printable_value(
+                    &format!("{e:#}"),
+                    text::stderr_is_terminal(),
+                )
+            );
         }
         std::process::exit(status);
     }
