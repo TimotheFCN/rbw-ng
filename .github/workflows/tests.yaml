@@ -47,6 +47,8 @@ jobs:
       - run: sudo apt-get update -q && sudo apt-get install -y -q libudev-dev
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      # the default build leaves out fido2, and its stand-ins
+      - run: cargo clippy --all-targets --locked -- -D warnings
       - name: The macOS code, checked from Linux
         run: tools/check-macos aarch64-apple-darwin
       - run: cargo deny check
@@ -73,9 +75,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust
-      - run: cargo build --bins --locked
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libudev-dev
       - id: vaultwarden
         uses: ./.github/actions/vaultwarden
+      # the default build, as the Linux release has it, then with fido2, as
+      # the macOS one has it
+      - run: cargo build --bins --locked
+      - run: tools/scripting-check --server "$SERVER"
+        env:
+          SERVER: ${{ steps.vaultwarden.outputs.url }}
+          PYTHONDONTWRITEBYTECODE: 1
+      - run: cargo build --bins --locked --features fido2
       - run: tools/scripting-check --server "$SERVER"
         env:
           SERVER: ${{ steps.vaultwarden.outputs.url }}
