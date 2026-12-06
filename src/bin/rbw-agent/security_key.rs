@@ -1,6 +1,8 @@
 // Security keys as the second step of a login. Talking to a key needs the
 // fido2 feature (webauthn.rs); without it, a login with one is unsupported.
 
+use anyhow::Context as _;
+
 // Where the key's PIN comes from, when it asks for one.
 #[cfg_attr(not(feature = "fido2"), allow(dead_code))]
 pub enum Pin<'a> {
@@ -62,9 +64,71 @@ pub async fn skip(
     .await
 }
 
+// The security key crate logs a hash of the PIN when tracing, so its
+// records stop at warnings, whatever RUST_LOG says.
+pub struct Logger(env_logger::Logger);
+
+impl Logger {
+    pub fn init(logger: env_logger::Logger) -> anyhow::Result<()> {
+        log::set_max_level(logger.filter());
+        log::set_boxed_logger(Box::new(Self(logger)))
+            .context("failed to set up logging")
+    }
+}
+
+impl log::Log for Logger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        !too_verbose(metadata) && self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !too_verbose(record.metadata()) {
+            self.0.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+fn too_verbose(metadata: &log::Metadata) -> bool {
+    let target = metadata.target();
+    metadata.level() > log::Level::Warn
+        && (target == "authenticator"
+            || target.starts_with("authenticator::"))
+}
+
 #[cfg(test)]
 mod tests {
     use rbw::protocol::ErrorCode;
+
+    #[test]
+    fn the_key_crate_logs_warnings_at_most() {
+        let metadata = |target, level| {
+            log::Metadata::builder().target(target).level(level).build()
+        };
+        assert!(super::too_verbose(&metadata(
+            "authenticator::ctap2::commands::client_pin",
+            log::Level::Trace
+        )));
+        assert!(super::too_verbose(&metadata(
+            "authenticator",
+            log::Level::Info
+        )));
+        assert!(!super::too_verbose(&metadata(
+            "authenticator::transport",
+            log::Level::Warn
+        )));
+        assert!(!super::too_verbose(&metadata(
+            "authenticators",
+            log::Level::Trace
+        )));
+        assert!(!super::too_verbose(&metadata(
+            "rbw_agent::actions",
+            log::Level::Trace
+        )));
+    }
 
     #[test]
     fn a_login_goes_on_without_a_key_that_nobody_used() {

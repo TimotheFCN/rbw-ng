@@ -107,12 +107,12 @@ fn real_main() -> anyhow::Result<()> {
         return crate::biometric::helper_main();
     }
 
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info"),
-    )
-    // the security key crate logs a hash of the PIN when tracing
-    .filter_module("authenticator", log::LevelFilter::Warn)
-    .init();
+    crate::security_key::Logger::init(
+        env_logger::Builder::from_env(
+            env_logger::Env::default().default_filter_or("info"),
+        )
+        .build(),
+    )?;
 
     rbw::dirs::check_profile()?;
 

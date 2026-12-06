@@ -355,41 +355,6 @@ fn timed_out() -> anyhow::Error {
     )
 }
 
-// Stops asking the key, also when the request goes away. Cancelling waits
-// for the key's threads, so it happens off the async workers.
-struct Service(Option<AuthenticatorService>);
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        if let Some(mut service) = self.0.take() {
-            tokio::task::spawn_blocking(move || {
-                let _ = service.cancel();
-            });
-        }
-    }
-}
-
-async fn progress(
-    sock: &mut crate::sock::Sock,
-    message: &str,
-) -> anyhow::Result<()> {
-    sock.send(&rbw::protocol::Response::Progress {
-        message: message.to_owned(),
-    })
-    .await
-}
-
-enum Event {
-    Done(
-        Result<
-            authenticator::Result<authenticator::SignResult>,
-            tokio::sync::oneshot::error::RecvError,
-        >,
-    ),
-    Status(StatusUpdate),
-    HungUp,
-}
-
 pub async fn login(
     sock: &mut crate::sock::Sock,
     email: &str,
@@ -430,18 +395,66 @@ pub async fn login(
     })
 }
 
+// Stops asking the key, also when the request goes away. Cancelling waits
+// for the key's threads, so it happens off the async workers.
+struct Service(Option<AuthenticatorService>);
+
+impl Service {
+    fn new() -> anyhow::Result<Self> {
+        let service = AuthenticatorService::new()
+            .context("failed to look for security keys")?;
+        Ok(Self(Some(service)))
+    }
+
+    fn get(&mut self) -> &mut AuthenticatorService {
+        self.0.as_mut().expect("only dropping takes the service")
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if let Some(mut service) = self.0.take() {
+            tokio::task::spawn_blocking(move || {
+                let _ = service.cancel();
+            });
+        }
+    }
+}
+
+async fn progress(
+    sock: &mut crate::sock::Sock,
+    message: &str,
+) -> anyhow::Result<()> {
+    sock.send(&rbw::protocol::Response::Progress {
+        message: message.to_owned(),
+    })
+    .await
+}
+
 // Has a security key sign the server's WebAuthn challenge, and returns the
 // assertion as the server takes it for two-step login.
 async fn sign(
     sock: &mut crate::sock::Sock,
     ui_url: &str,
     challenge: &serde_json::Value,
-    mut pin: Pin<'_>,
+    pin: Pin<'_>,
 ) -> anyhow::Result<String> {
     let authentication = prepare(ui_url, challenge)?;
-    let mut service = AuthenticatorService::new()
-        .context("failed to look for security keys")?;
-    service.add_detected_transports();
+    // wrapped before it opens any key, so that every way out cancels
+    let mut service = Service::new()?;
+    service.get().add_detected_transports();
+    let result = ask(sock, service, &authentication, pin).await?;
+    assertion_token(result, &authentication)
+}
+
+// Asks the keys of the service, answering what they ask on the way, until
+// one signs, fails, the time runs out or the client hangs up.
+async fn ask(
+    sock: &mut crate::sock::Sock,
+    mut service: Service,
+    authentication: &Authentication,
+    mut pin: Pin<'_>,
+) -> anyhow::Result<authenticator::SignResult> {
     let (status_tx, status_rx) = std::sync::mpsc::channel();
     let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
     // Forward the synchronous status channel without blocking the executor.
@@ -453,10 +466,10 @@ async fn sign(
         }
     });
     let (result_tx, mut result_rx) = tokio::sync::oneshot::channel();
-    if pin.interactive() {
-        progress(sock, "Touch your security key.").await?;
-    }
+    let mut touch = Touch::default();
+    touch.ask(sock, &pin).await?;
     service
+        .get()
         .sign(
             u64::try_from(authentication.timeout.as_millis())?,
             authentication.args.clone(),
@@ -466,49 +479,63 @@ async fn sign(
             })),
         )
         .context("failed to ask the security key")?;
-    let _service = Service(Some(service));
-    let result = tokio::time::timeout(authentication.timeout, async {
+    tokio::time::timeout(authentication.timeout, async {
         loop {
-            let event = tokio::select! {
-                result = &mut result_rx => Event::Done(result),
-                Some(status) = updates_rx.recv() => Event::Status(status),
-                () = sock.closed() => Event::HungUp,
-            };
-            match event {
-                Event::Done(result) => {
+            tokio::select! {
+                result = &mut result_rx => {
                     return result
                         .context("the security key gave no answer")?
                         .map_err(failure);
                 }
-                Event::Status(status) => {
-                    handle_status(status, sock, &mut pin).await?;
+                Some(status) = updates_rx.recv() => {
+                    handle_status(status, sock, &mut pin, &mut touch).await?;
                 }
-                Event::HungUp => {
+                () = sock.closed() => {
                     anyhow::bail!("the client stopped waiting for the key")
                 }
             }
         }
     })
     .await
-    .map_err(|_| timed_out())??;
-    assertion_token(result, &authentication)
+    .map_err(|_| timed_out())?
+}
+
+// Asks the person at the terminal to touch the key: once, and once more
+// after they typed its PIN, however many times the keys say they wait.
+#[derive(Default)]
+struct Touch {
+    asked: bool,
+}
+
+impl Touch {
+    async fn ask(
+        &mut self,
+        sock: &mut crate::sock::Sock,
+        pin: &Pin<'_>,
+    ) -> anyhow::Result<()> {
+        if pin.interactive() && !self.asked {
+            self.asked = true;
+            progress(sock, "Touch your security key.").await?;
+        }
+        Ok(())
+    }
 }
 
 async fn handle_status(
     status: StatusUpdate,
     sock: &mut crate::sock::Sock,
     pin: &mut Pin<'_>,
+    touch: &mut Touch,
 ) -> anyhow::Result<()> {
     match status {
         StatusUpdate::PresenceRequired | StatusUpdate::SelectDeviceNotice => {
-            if pin.interactive() {
-                progress(sock, "Touch your security key.").await?;
-            }
+            touch.ask(sock, pin).await?;
         }
         StatusUpdate::PinUvError(StatusPinUv::PinRequired(sender)) => {
             sender
                 .send(pin.next(false, None).await?)
                 .context("the security key stopped waiting for its PIN")?;
+            touch.asked = false;
         }
         StatusUpdate::PinUvError(StatusPinUv::InvalidPin(
             sender,
@@ -517,6 +544,7 @@ async fn handle_status(
             sender
                 .send(pin.next(true, retries).await?)
                 .context("the security key stopped waiting for its PIN")?;
+            touch.asked = false;
         }
         StatusUpdate::PinUvError(StatusPinUv::InvalidUv(_)) => {
             if pin.interactive() {
