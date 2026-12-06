@@ -707,7 +707,24 @@ pub async fn reload_config(
     } else {
         state.sync_timeout.clear();
     }
-    state.ssh_confirm = config.confirms_ssh_signatures();
+    let new_ssh_confirm = config.confirms_ssh_signatures();
+    let new_ssh_confirm_ttl =
+        std::time::Duration::from_secs(config.ssh_confirm_ttl);
+    if (state.ssh_confirm && !new_ssh_confirm)
+        || state.ssh_confirm_ttl != new_ssh_confirm_ttl
+    {
+        // asking again from now on, or under a different ttl, says nothing
+        // about approvals given before
+        if !state.ssh_approvals.is_empty() {
+            log::info!(
+                "dropped the approvals to sign with ssh keys: ssh_confirm \
+                 settings changed"
+            );
+        }
+        state.ssh_approvals.clear();
+    }
+    state.ssh_confirm = new_ssh_confirm;
+    state.ssh_confirm_ttl = new_ssh_confirm_ttl;
     #[cfg(target_os = "macos")]
     {
         state.touch_id_unlock = config.touch_id_unlock;

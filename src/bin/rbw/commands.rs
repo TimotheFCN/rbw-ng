@@ -1229,6 +1229,11 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
             }
             config.set_ssh_confirm(enabled);
         }
+        "ssh_confirm_ttl" => {
+            config.ssh_confirm_ttl = value
+                .parse()
+                .context("failed to parse value for ssh_confirm_ttl")?;
+        }
         "extra_headers" => return Err(extra_headers_key_error()),
         _ => {
             let Some(name) = key.strip_prefix(EXTRA_HEADERS_PREFIX) else {
@@ -1255,6 +1260,7 @@ const AGENT_SETTINGS: &[&str] = &[
     "pinentry_timeout",
     "touch_id_unlock",
     "ssh_confirm",
+    "ssh_confirm_ttl",
     "touch_id_ssh",
 ];
 
@@ -1292,6 +1298,7 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         }
         "touch_id_unlock" => config.touch_id_unlock = false,
         "ssh_confirm" | "touch_id_ssh" => config.set_ssh_confirm(false),
+        "ssh_confirm_ttl" => config.ssh_confirm_ttl = 0,
         "extra_headers" => config.extra_headers.clear(),
         _ => {
             let Some(name) = key.strip_prefix(EXTRA_HEADERS_PREFIX) else {

@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Added
+
+* The `ssh_confirm` prompt lists the programs behind a signature request,
+  one per line under the program that asked, instead of naming only the
+  parent of the `ssh` that connected. Each is named by what it was run as
+  (plus the kernel process name when it differs), so a CLI that runs on node
+  or Python is named after its script alongside its runtime. The list walks
+  through another user's process (such as macOS's root-owned `login`) to name
+  the terminal the session runs in, without ever covering another user's
+  process.
+* `ssh_confirm_ttl` (seconds, default `0`) lets `ssh_confirm` remember an
+  approval instead of asking for every signature. Keeping it at `0` preserves
+  the default ask-every-time behaviour. When set above `0`, an approval holds
+  for that duration or until the vault locks, keyed by the SSH key's
+  fingerprint and each covered program's pid and start time, for local
+  non-forwarded OpenSSH sessions verified via `session-bind@openssh.com`
+  (forwarded connections and connections without a verified binding always
+  prompt). Covered programs stop below the session's shell (and below
+  multiplexers such as `tmux`, `screen`, `zellij`, `dtach`, `abduco`, `dvtm`),
+  matched by kernel name; when no session shell is recognised, coverage fails
+  closed to at most the asking program and its immediate parent (never the top
+  process or a session leader). Changing `ssh_confirm_ttl` applies to a
+  running agent without locking the vault and clears existing approvals.
+
 ## [1.20.0] - 2026-12-01
 
 ### Added

@@ -56,7 +56,9 @@ impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
     ) -> impl ssh_agent_lib::agent::Session {
         SshSession {
             state: self.state.clone(),
-            peer: crate::peer::describe(socket),
+            peer_pid: crate::peer::peer_pid(socket),
+            chain: None,
+            binding: SessionBinding::Unbound,
         }
     }
 }
@@ -69,29 +71,184 @@ static PROMPT_LOCK: tokio::sync::Mutex<()> =
 // Entry names come from the vault, which can be shared with others.
 const MAX_KEY_NAME_CHARS: usize = 100;
 
+// A step is short enough for the dialog to keep it on one line.
+const MAX_PROMPT_NAME_CHARS: usize = 32;
+
+// Whether this agent connection is known to be a local user authentication
+// or a forwarded agent connection, from OpenSSH's session-bind@openssh.com
+// extension. Forwarded connections, and connections where we can't tell
+// (older OpenSSH, non-OpenSSH clients, or raw socket forwarding), never use
+// or store cached approvals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionBinding {
+    Unbound,
+    LocalAuth,
+    Forwarded,
+    Invalid,
+}
+
 // One connection from an ssh client.
 pub struct SshSession {
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    // Who is asking, for the confirmation prompt.
-    peer: String,
+    // Connecting process id, captured when the socket is accepted without
+    // walking its parents.
+    peer_pid: Option<libc::pid_t>,
+    // Walked lazily when signing with ssh_confirm enabled.
+    chain: Option<crate::peer::Chain>,
+    // Session binding state from session-bind@openssh.com.
+    binding: SessionBinding,
 }
 
 impl SshSession {
+    fn ensure_chain(&mut self) -> &crate::peer::Chain {
+        self.chain
+            .get_or_insert_with(|| crate::peer::describe_chain(self.peer_pid))
+    }
+
+    fn handle_session_bind(
+        &mut self,
+        extension: &ssh_agent_lib::proto::Extension,
+    ) -> ssh_agent_lib::proto::Response {
+        use ssh_agent_lib::proto::extension::SessionBind;
+        use ssh_agent_lib::proto::Response;
+
+        let Ok(Some(bind)) = extension.parse_message::<SessionBind>() else {
+            log::warn!("ignoring malformed session-bind@openssh.com");
+            if self.binding != SessionBinding::Forwarded {
+                self.binding = SessionBinding::Invalid;
+            }
+            return Response::Failure;
+        };
+        if let Err(e) = bind.verify_signature() {
+            log::warn!(
+                "session-bind@openssh.com signature check failed: {e}"
+            );
+            if self.binding != SessionBinding::Forwarded {
+                self.binding = SessionBinding::Invalid;
+            }
+            return Response::Failure;
+        }
+        match self.binding {
+            SessionBinding::Unbound => {
+                if bind.is_forwarding {
+                    self.binding = SessionBinding::Forwarded;
+                } else {
+                    self.binding = SessionBinding::LocalAuth;
+                }
+                Response::Success
+            }
+            SessionBinding::Forwarded => {
+                // Multi-hop forwarding sends another session-bind on the
+                // same forwarded connection; it stays forwarded.
+                Response::Success
+            }
+            SessionBinding::LocalAuth | SessionBinding::Invalid => {
+                // OpenSSH PROTOCOL.agent forbids rebinding a connection
+                // already bound for user authentication.
+                self.binding = SessionBinding::Invalid;
+                Response::Failure
+            }
+        }
+    }
+
     // With ssh_confirm on, asks the person to approve the signature: Touch
     // ID, an Apple Watch or the login password on macOS, a pinentry dialog
     // elsewhere. Anything but an approval refuses the signature.
+    //
+    // When ssh_confirm_ttl > 0 and this is a verified local (non-forwarded)
+    // SSH authentication, an approval holds for the listed programs and that
+    // key for ssh_confirm_ttl or until the vault locks.
     async fn confirm_sign(
-        &self,
+        &mut self,
         key_name: &str,
+        key: &str,
     ) -> Result<(), ssh_agent_lib::error::AgentError> {
-        if !self.state.lock().await.ssh_confirm {
+        let (ssh_confirm, ttl) = {
+            let state = self.state.lock().await;
+            (state.ssh_confirm, state.ssh_confirm_ttl)
+        };
+        if !ssh_confirm {
             return Ok(());
         }
-        let key_name = crate::peer::printable(key_name, MAX_KEY_NAME_CHARS);
+
+        let (programs, one_line) = {
+            let chain = self.ensure_chain();
+            (chain.ids(), chain.one_line())
+        };
+        let local_auth = self.binding == SessionBinding::LocalAuth;
+        let description =
+            crate::peer::printable(key_name, MAX_KEY_NAME_CHARS);
+
+        if local_auth && !ttl.is_zero() && !programs.is_empty() {
+            let mut state = self.state.lock().await;
+            state.lock_if_expired();
+            if state.needs_unlock() {
+                return Err(locked_while_waiting(key));
+            }
+            if !state.ssh_confirm {
+                return Ok(());
+            }
+            if !state.ssh_confirm_ttl.is_zero()
+                && state.ssh_approvals.allows(key, &programs)
+            {
+                log::info!(
+                    "signing with {key} for {one_line} without asking: \
+                     approved earlier"
+                );
+                return Ok(());
+            }
+        }
 
         let _guard = PROMPT_LOCK.lock().await;
-        self.ask(&key_name).await.map_err(|e| {
-            log::warn!("refused to sign with \"{key_name}\": {e:#}");
+
+        // Re-check vault lock (the machine may have slept while waiting for
+        // another prompt), settings, and cached approvals.
+        let (generation, effective_ttl) = {
+            let mut state = self.state.lock().await;
+            state.lock_if_expired();
+            if state.needs_unlock() {
+                return Err(locked_while_waiting(key));
+            }
+            if !state.ssh_confirm {
+                return Ok(());
+            }
+            let current_ttl = state.ssh_confirm_ttl;
+            if local_auth
+                && !current_ttl.is_zero()
+                && !programs.is_empty()
+                && state.ssh_approvals.allows(key, &programs)
+            {
+                log::info!(
+                    "signing with {key} for {one_line} without asking: \
+                     approved while it waited"
+                );
+                return Ok(());
+            }
+            (state.ssh_approvals.generation(), current_ttl)
+        };
+
+        let cache_ttl =
+            (local_auth && !effective_ttl.is_zero() && !programs.is_empty())
+                .then_some(effective_ttl);
+        let forwarded = self.binding == SessionBinding::Forwarded;
+
+        // an approval answers with nothing, so say what is being asked. The
+        // name of the entry is for the person reading the prompt: the log
+        // keeps the key's fingerprint and the programs.
+        log::info!("asking to sign with {key} for {one_line}");
+        let (text, shown) = {
+            let chain = self.ensure_chain();
+            prompt_text(
+                chain,
+                &description,
+                PROMPT_STYLE,
+                cache_ttl,
+                forwarded,
+                PROMPT_BUDGET,
+            )
+        };
+        self.ask(&text).await.map_err(|e| {
+            log::warn!("refused to sign with {key}: {e:#}");
             ssh_agent_lib::error::AgentError::Other(e.into())
         })?;
 
@@ -101,52 +258,251 @@ impl SshSession {
         let mut state = self.state.lock().await;
         state.lock_if_expired();
         if state.needs_unlock() {
-            log::warn!(
-                "refused to sign with \"{key_name}\": the agent locked \
-                 while waiting for approval"
-            );
-            return Err(ssh_agent_lib::error::AgentError::Other(
-                anyhow::anyhow!(
-                    "the agent locked while waiting for approval"
+            return Err(locked_while_waiting(key));
+        }
+        // asking again from now on says nothing about an approval the person
+        // gave while the prompt was on, and neither does a prompt that the
+        // approvals were dropped behind
+        if !state.ssh_confirm {
+            return Ok(());
+        }
+        if let Some(ttl) = cache_ttl {
+            if shown > 0
+                && !state.ssh_approvals.add(
+                    generation,
+                    key,
+                    &programs[..shown],
+                    ttl,
                 )
-                .into(),
-            ));
+            {
+                log::info!(
+                    "not keeping the approval for {key}: the approvals were \
+                     dropped while the prompt was up"
+                );
+            }
         }
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    async fn ask(&self, key_name: &str) -> anyhow::Result<()> {
+    async fn ask(&self, text: &str) -> anyhow::Result<()> {
         // macOS shows this as "rbw-agent is trying to <reason>."
-        let reason =
-            format!("sign with the SSH key \"{key_name}\" for {}", self.peer);
-        crate::presence::confirm(&reason).await?;
+        crate::presence::confirm(text).await?;
         Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
-    async fn ask(&self, key_name: &str) -> anyhow::Result<()> {
+    async fn ask(&self, text: &str) -> anyhow::Result<()> {
         let pinentry = crate::actions::config_pinentry().await?;
         // ssh requests carry no environment, so use the last one an rbw
         // command sent, like the unlock prompt does
         let environment = self.state.lock().await.last_environment().clone();
-        let desc = format!(
-            "Allow {} to sign with the SSH key \"{key_name}\"?",
-            self.peer
-        );
-        rbw::pinentry::confirm(&pinentry, &desc, &environment).await?;
+        rbw::pinentry::confirm(&pinentry, text, &environment).await?;
         Ok(())
     }
 }
 
+fn locked_while_waiting(key: &str) -> ssh_agent_lib::error::AgentError {
+    log::warn!(
+        "refused to sign with {key}: the agent locked while waiting for \
+         approval"
+    );
+    ssh_agent_lib::error::AgentError::Other(
+        anyhow::anyhow!("the agent locked while waiting for approval").into(),
+    )
+}
+
+// How long an approval lasts, in the words of the prompt.
+fn approval_window(ttl: std::time::Duration) -> String {
+    let total = ttl.as_secs();
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(if hours == 1 {
+            "1 hour".to_string()
+        } else {
+            format!("{hours} hours")
+        });
+    }
+    if minutes > 0 {
+        parts.push(if minutes == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{minutes} minutes")
+        });
+    }
+    if seconds > 0 || parts.is_empty() {
+        parts.push(if seconds == 1 {
+            "1 second".to_string()
+        } else {
+            format!("{seconds} seconds")
+        });
+    }
+    parts.join(" ")
+}
+
+#[allow(dead_code)] // Each platform constructs its own variant; tests cover both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptStyle {
+    // macOS shows "rbw-agent is trying to <reason>."
+    Macos,
+    // pinentry shows SETDESC as a standalone question.
+    Pinentry,
+}
+
+// The longest prompt text the dialog shows. macOS's own dialog has no such
+// limit; a pinentry is sent one Assuan line, and anything past this is cut
+// off -- so the prompt is cut here instead, and what is cut is not covered.
+#[cfg(target_os = "macos")]
+const PROMPT_BUDGET: Option<usize> = None;
+#[cfg(not(target_os = "macos"))]
+const PROMPT_BUDGET: Option<usize> = Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT);
+
+#[cfg(target_os = "macos")]
+const PROMPT_STYLE: PromptStyle = PromptStyle::Macos;
+#[cfg(not(target_os = "macos"))]
+const PROMPT_STYLE: PromptStyle = PromptStyle::Pinentry;
+
+// What the prompt shows: the programs behind the request, one under the one
+// that started it, plus how long an approval lasts when caching applies.
+// Returns the text and how many of the covered programs it fit, which is all
+// an approval can be for (or 0 when not caching).
+fn prompt_text(
+    chain: &crate::peer::Chain,
+    key_name: &str,
+    style: PromptStyle,
+    cache_ttl: Option<std::time::Duration>,
+    forwarded: bool,
+    budget: Option<usize>,
+) -> (String, usize) {
+    let steps = chain.covered();
+    if steps.is_empty() {
+        let who = chain
+            .started_from()
+            .map(|name| crate::peer::printable(name, MAX_PROMPT_NAME_CHARS));
+        let text = match (style, forwarded, who) {
+            (PromptStyle::Macos, true, Some(who)) => format!(
+                "sign with the SSH key \"{key_name}\" for a forwarded SSH \
+                 connection from {who}"
+            ),
+            (PromptStyle::Macos, true, None) => format!(
+                "sign with the SSH key \"{key_name}\" for a forwarded SSH \
+                 connection"
+            ),
+            (PromptStyle::Macos, false, Some(who)) => {
+                format!("sign with the SSH key \"{key_name}\" for {who}")
+            }
+            (PromptStyle::Macos, false, None) => format!(
+                "sign with the SSH key \"{key_name}\" for an unknown program"
+            ),
+            (PromptStyle::Pinentry, true, Some(who)) => format!(
+                "Allow a forwarded SSH connection from {who} to sign with \
+                 the SSH key \"{key_name}\"?"
+            ),
+            (PromptStyle::Pinentry, true, None) => format!(
+                "Allow a forwarded SSH connection to sign with the SSH key \
+                 \"{key_name}\"?"
+            ),
+            (PromptStyle::Pinentry, false, Some(who)) => format!(
+                "Allow {who} to sign with the SSH key \"{key_name}\"?"
+            ),
+            (PromptStyle::Pinentry, false, None) => format!(
+                "Allow an unknown program to sign with the SSH key \
+                 \"{key_name}\"?"
+            ),
+        };
+        return (text, 0);
+    }
+
+    let mut lines = match (style, cache_ttl, forwarded) {
+        (PromptStyle::Macos, Some(ttl), _) => vec![
+            format!(
+                "sign with the SSH key \"{key_name}\" for these programs \
+                 (and any they start):"
+            ),
+            format!(
+                "(no prompt for {}, or until the vault locks)",
+                approval_window(ttl)
+            ),
+        ],
+        (PromptStyle::Macos, None, true) => vec![format!(
+            "sign with the SSH key \"{key_name}\" for a forwarded SSH \
+             connection through:"
+        )],
+        (PromptStyle::Macos, None, false) => {
+            vec![format!("sign with the SSH key \"{key_name}\" for:")]
+        }
+        (PromptStyle::Pinentry, Some(ttl), _) => vec![
+            format!(
+                "Allow these programs (and any they start) to sign with the \
+                 SSH key \"{key_name}\"?"
+            ),
+            format!(
+                "(no prompt for {}, or until the vault locks)",
+                approval_window(ttl)
+            ),
+        ],
+        (PromptStyle::Pinentry, None, true) => vec![format!(
+            "Allow a forwarded SSH connection to sign with the SSH key \
+             \"{key_name}\"?"
+        )],
+        (PromptStyle::Pinentry, None, false) => {
+            let subject = if steps.len() == 1 {
+                "this program"
+            } else {
+                "these programs"
+            };
+            vec![format!(
+                "Allow {subject} to sign with the SSH key \"{key_name}\"?"
+            )]
+        }
+    };
+
+    let inside = chain.started_from().map(|started_from| {
+        format!(
+            "(inside {})",
+            crate::peer::printable(started_from, MAX_PROMPT_NAME_CHARS)
+        )
+    });
+    let mut shown = 0;
+    for (i, step) in steps.iter().enumerate() {
+        let indent = " ".repeat(2 + 3 * i);
+        let label = step.prompt_label(MAX_PROMPT_NAME_CHARS);
+        let branch = if i == 0 { "" } else { "└─ " };
+        let line = format!("{indent}{branch}{label}");
+        // only what fits is covered, so that the person sees every program
+        // their approval will sign for. Measured before the escaping would
+        // cut the text, and with the last line counted, since that is where
+        // a cut would land.
+        if let Some(budget) = budget {
+            let mut whole = lines.join("\n");
+            whole.push('\n');
+            whole.push_str(&line);
+            if let Some(inside) = &inside {
+                whole.push('\n');
+                whole.push_str(inside);
+            }
+            if rbw::pinentry::assuan_escaped_len(&whole) > budget {
+                break;
+            }
+        }
+        lines.push(line);
+        shown += 1;
+    }
+    if let Some(inside) = inside {
+        lines.push(inside);
+    }
+    let covered_shown = if cache_ttl.is_some() { shown } else { 0 };
+    (lines.join("\n"), covered_shown)
+}
+
 #[ssh_agent_lib::async_trait]
 impl ssh_agent_lib::agent::Session for SshSession {
-    // Lists keys and signs; the keys come from the vault, so adding,
-    // removing and locking them through SSH doesn't apply. Anything else
-    // gets SSH_AGENT_FAILURE, as the protocol asks of an extension the
-    // agent doesn't know, such as session-bind@openssh.com, which ssh sends
-    // before every authentication: an error in the log for each would hide
-    // the real ones.
+    // Lists keys, signs, and handles OpenSSH's session-bind@openssh.com and
+    // query extensions; adding, removing and locking keys through SSH
+    // doesn't apply. Anything else gets SSH_AGENT_FAILURE.
     async fn handle(
         &mut self,
         message: ssh_agent_lib::proto::Request,
@@ -154,7 +510,8 @@ impl ssh_agent_lib::agent::Session for SshSession {
         ssh_agent_lib::proto::Response,
         ssh_agent_lib::error::AgentError,
     > {
-        use ssh_agent_lib::proto::{Request, Response};
+        use ssh_agent_lib::proto::extension::QueryResponse;
+        use ssh_agent_lib::proto::{Extension, Request, Response};
 
         match message {
             Request::RequestIdentities => Ok(Response::IdentitiesAnswer(
@@ -163,13 +520,28 @@ impl ssh_agent_lib::agent::Session for SshSession {
             Request::SignRequest(request) => {
                 Ok(Response::SignResponse(self.sign(request).await?))
             }
-            Request::Extension(extension) => {
-                log::debug!(
-                    "unsupported SSH agent extension {}",
-                    extension.name
-                );
-                Ok(Response::Failure)
-            }
+            Request::Extension(extension) => match extension.name.as_str() {
+                "query" => {
+                    let response = Extension::new_message(QueryResponse {
+                        extensions: vec![
+                            "query".into(),
+                            "session-bind@openssh.com".into(),
+                        ],
+                    })
+                    .map_err(ssh_agent_lib::error::AgentError::other)?;
+                    Ok(Response::ExtensionResponse(response))
+                }
+                "session-bind@openssh.com" => {
+                    Ok(self.handle_session_bind(&extension))
+                }
+                _ => {
+                    log::debug!(
+                        "unsupported SSH agent extension {}",
+                        extension.name
+                    );
+                    Ok(Response::Failure)
+                }
+            },
             other => {
                 log::debug!(
                     "unsupported SSH agent request {}",
@@ -197,7 +569,7 @@ impl ssh_agent_lib::agent::Session for SshSession {
                         "{} asked for SSH keys while the vault was locked, \
                          and it couldn't be unlocked: {e:#}. Unlock the \
                          vault (rbw unlock) and try again",
-                        self.peer
+                        crate::peer::describe_pid(self.peer_pid)
                     );
                 }
                 Err(ssh_agent_lib::error::AgentError::Other(e.into()))
@@ -222,7 +594,13 @@ impl ssh_agent_lib::agent::Session for SshSession {
                     ssh_agent_lib::error::AgentError::Other(e.into())
                 })?;
 
-        self.confirm_sign(&key_name).await?;
+        // the name of the entry is for the person reading the prompt; what
+        // an approval is for has to be the key itself, since two entries can
+        // have one name
+        let key = private_key
+            .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+            .to_string();
+        self.confirm_sign(&key_name, &key).await?;
 
         match private_key.key_data() {
             ssh_agent_lib::ssh_key::private::KeypairData::Ed25519(key) => key
@@ -283,5 +661,273 @@ impl ssh_agent_lib::agent::Session for SshSession {
                 format!("Unsupported key type: {other:?}").into(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_session_bind_extension(
+        is_forwarding: bool,
+        corrupt_sig: bool,
+    ) -> ssh_agent_lib::proto::Extension {
+        let keypair =
+            ssh_agent_lib::ssh_key::private::Ed25519Keypair::from_seed(
+                &[42u8; 32],
+            );
+        let session_id = b"test-session-id".to_vec();
+        let mut sig = keypair.try_sign(&session_id).unwrap();
+        if corrupt_sig {
+            let mut bytes = sig.as_bytes().to_vec();
+            bytes[0] ^= 0xff;
+            sig = ssh_agent_lib::ssh_key::Signature::new(
+                sig.algorithm(),
+                bytes,
+            )
+            .unwrap();
+        }
+        let bind = ssh_agent_lib::proto::extension::SessionBind {
+            host_key: ssh_agent_lib::ssh_key::public::KeyData::Ed25519(
+                keypair.public,
+            ),
+            session_id,
+            signature: sig,
+            is_forwarding,
+        };
+        ssh_agent_lib::proto::Extension::new_message(bind).unwrap()
+    }
+
+    fn dummy_session() -> SshSession {
+        let (timeout, _r) = crate::timeout::Timeout::new();
+        let (sync_timeout, _sr) = crate::timeout::Timeout::new();
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::state::State {
+                priv_key: None,
+                org_keys: None,
+                timeout,
+                timeout_duration: std::time::Duration::from_secs(60),
+                sync_timeout,
+                sync_timeout_duration: std::time::Duration::ZERO,
+                notifications_handler: crate::notifications::Handler::new(),
+                master_password_reprompt: None,
+                unlocked_entries: std::collections::HashMap::new(),
+                ssh_approvals: crate::state::SshApprovals::default(),
+                unlock_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                sync_flight: std::sync::Arc::default(),
+                #[cfg(target_os = "macos")]
+                touch_id_unlock: false,
+                ssh_confirm: true,
+                ssh_confirm_ttl: std::time::Duration::from_secs(3600),
+                service_socket: None,
+                #[cfg(target_os = "macos")]
+                biometric_unlock: None,
+                last_environment: rbw::protocol::Environment::default(),
+                #[cfg(feature = "clipboard")]
+                clipboard: None,
+            },
+        ));
+        SshSession {
+            state,
+            peer_pid: None,
+            chain: None,
+            binding: SessionBinding::Unbound,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_bind_tracks_local_vs_forwarded_connections() {
+        use ssh_agent_lib::proto::Response;
+
+        // Valid local user authentication
+        let mut session = dummy_session();
+        assert_eq!(session.binding, SessionBinding::Unbound);
+        let resp = session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        assert!(matches!(resp, Response::Success));
+        assert_eq!(session.binding, SessionBinding::LocalAuth);
+
+        // Rebinding a LocalAuth session is rejected and becomes Invalid
+        let resp = session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        assert!(matches!(resp, Response::Failure));
+        assert_eq!(session.binding, SessionBinding::Invalid);
+
+        // Valid forwarded session stays Forwarded even across multi-hop binds
+        let mut session = dummy_session();
+        let resp = session
+            .handle_session_bind(&make_session_bind_extension(true, false));
+        assert!(matches!(resp, Response::Success));
+        assert_eq!(session.binding, SessionBinding::Forwarded);
+        let resp = session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        assert!(matches!(resp, Response::Success));
+        assert_eq!(session.binding, SessionBinding::Forwarded);
+
+        // Invalid signature fails closed
+        let mut session = dummy_session();
+        let resp = session
+            .handle_session_bind(&make_session_bind_extension(false, true));
+        assert!(matches!(resp, Response::Failure));
+        assert_eq!(session.binding, SessionBinding::Invalid);
+    }
+
+    #[tokio::test]
+    async fn locked_vault_refuses_even_with_cached_approval() {
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        let mut session = dummy_session();
+        session.peer_pid = crate::peer::peer_pid(&a);
+        session.binding = SessionBinding::LocalAuth;
+        let ids = session.ensure_chain().ids();
+        assert_ne!(ids, Vec::new());
+        {
+            let mut state = session.state.lock().await;
+            let generation = state.ssh_approvals.generation();
+            assert!(state.ssh_approvals.add(
+                generation,
+                "SHA256:test",
+                &ids,
+                std::time::Duration::from_secs(3600),
+            ));
+        }
+        // priv_key is None (vault locked), so confirm_sign must refuse
+        // instead of using the cached approval
+        let err = session
+            .confirm_sign("test-key", "SHA256:test")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("locked while waiting for approval"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn approval_window_formats_durations() {
+        assert_eq!(
+            approval_window(std::time::Duration::from_secs(8 * 3600)),
+            "8 hours"
+        );
+        assert_eq!(
+            approval_window(std::time::Duration::from_secs(3600)),
+            "1 hour"
+        );
+        assert_eq!(
+            approval_window(std::time::Duration::from_secs(5400)),
+            "1 hour 30 minutes"
+        );
+        assert_eq!(
+            approval_window(std::time::Duration::from_secs(300)),
+            "5 minutes"
+        );
+        assert_eq!(
+            approval_window(std::time::Duration::from_secs(60)),
+            "1 minute"
+        );
+        assert_eq!(
+            approval_window(std::time::Duration::from_secs(45)),
+            "45 seconds"
+        );
+        assert_eq!(
+            approval_window(std::time::Duration::from_secs(1)),
+            "1 second"
+        );
+    }
+
+    // The prompt is one line of text in the system dialog, so the chain has
+    // to be one program per line.
+    #[tokio::test]
+    async fn the_prompt_lists_the_programs_one_under_another() {
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        let chain = crate::peer::describe_chain(crate::peer::peer_pid(&a));
+        let ttl = std::time::Duration::from_secs(8 * 3600);
+        let pid = std::process::id();
+
+        // macOS cached prompt
+        let (text, shown) = prompt_text(
+            &chain,
+            "yzd-first",
+            PromptStyle::Macos,
+            Some(ttl),
+            false,
+            None,
+        );
+        assert_eq!(
+            text.lines().next(),
+            Some(
+                "sign with the SSH key \"yzd-first\" for these programs (and \
+                 any they start):"
+            )
+        );
+        assert_eq!(
+            text.lines().nth(1),
+            Some("(no prompt for 8 hours, or until the vault locks)")
+        );
+        let first = text.lines().nth(2).unwrap();
+        assert!(first.starts_with("  "), "{first}");
+        assert!(first.ends_with(&format!("pid {pid})")), "{first}");
+        assert!(shown >= 1, "{shown}");
+
+        // macOS uncached (ask every time) prompt omits the cache line
+        let (text, shown) = prompt_text(
+            &chain,
+            "yzd-first",
+            PromptStyle::Macos,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(
+            text.lines().next(),
+            Some("sign with the SSH key \"yzd-first\" for:")
+        );
+        assert!(!text.contains("no prompt for"), "{text}");
+        assert_eq!(shown, 0);
+
+        // Pinentry (Linux) gets a full question
+        let (text, shown) = prompt_text(
+            &chain,
+            "yzd-first",
+            PromptStyle::Pinentry,
+            Some(ttl),
+            false,
+            Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+        );
+        assert_eq!(
+            text.lines().next(),
+            Some(
+                "Allow these programs (and any they start) to sign with the \
+                 SSH key \"yzd-first\"?"
+            )
+        );
+        assert_eq!(
+            text.lines().nth(1),
+            Some("(no prompt for 8 hours, or until the vault locks)")
+        );
+        assert!(
+            rbw::pinentry::assuan_escaped_len(&text)
+                <= rbw::pinentry::MAX_ASSUAN_ARGUMENT
+        );
+        assert!(shown >= 1, "{shown}");
+
+        // Pinentry uncached forwarded prompt
+        let (text, shown) = prompt_text(
+            &chain,
+            "yzd-first",
+            PromptStyle::Pinentry,
+            None,
+            true,
+            Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+        );
+        assert_eq!(
+            text.lines().next(),
+            Some(
+                "Allow a forwarded SSH connection to sign with the SSH key \
+                 \"yzd-first\"?"
+            )
+        );
+        assert!(!text.contains("no prompt for"), "{text}");
+        assert_eq!(shown, 0);
     }
 }
