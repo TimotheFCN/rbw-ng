@@ -421,6 +421,23 @@ struct SyncRes {
     profile: SyncResProfile,
     #[serde(rename = "Folders", alias = "folders")]
     folders: Vec<SyncResFolder>,
+    // each one read on its own, so that one the server sends wrong costs
+    // only itself
+    #[serde(rename = "Collections", alias = "collections", default)]
+    collections: Option<Vec<serde_json::Value>>,
+}
+
+// What a sync brings: the account's keys and id, and its vault.
+#[derive(Debug)]
+pub struct SyncData {
+    pub protected_key: String,
+    pub protected_private_key: String,
+    pub protected_org_keys: std::collections::HashMap<String, String>,
+    pub user_id: String,
+    pub entries: Vec<crate::db::Entry>,
+    pub folders: Vec<crate::db::Folder>,
+    pub organizations: Vec<crate::db::Organization>,
+    pub collections: Vec<crate::db::Collection>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -431,6 +448,8 @@ struct SyncResCipher {
     folder_id: Option<String>,
     #[serde(rename = "OrganizationId", alias = "organizationId")]
     organization_id: Option<String>,
+    #[serde(rename = "CollectionIds", alias = "collectionIds", default)]
+    collection_ids: Option<Vec<String>>,
     #[serde(rename = "Name", alias = "name")]
     name: String,
     #[serde(rename = "Login", alias = "login")]
@@ -605,6 +624,11 @@ impl SyncResCipher {
         Some(crate::db::Entry {
             id: self.id.clone(),
             org_id: self.organization_id.clone(),
+            collection_ids: self
+                .organization_id
+                .as_ref()
+                .and_then(|_| self.collection_ids.clone())
+                .unwrap_or_default(),
             folder,
             folder_id: folder_id.map(std::string::ToString::to_string),
             name: self.name.clone(),
@@ -640,6 +664,70 @@ struct SyncResProfileOrganization {
     id: String,
     #[serde(rename = "Key", alias = "key")]
     key: String,
+    #[serde(rename = "Name", alias = "name", default)]
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct SyncResCollection {
+    #[serde(rename = "Id", alias = "id")]
+    id: String,
+    #[serde(rename = "OrganizationId", alias = "organizationId")]
+    organization_id: String,
+    #[serde(rename = "Name", alias = "name")]
+    name: String,
+    #[serde(rename = "ReadOnly", alias = "readOnly", default)]
+    read_only: Option<bool>,
+    #[serde(rename = "HidePasswords", alias = "hidePasswords", default)]
+    hide_passwords: Option<bool>,
+    #[serde(rename = "Manage", alias = "manage", default)]
+    manage: Option<bool>,
+}
+
+impl SyncRes {
+    // The organizations, named by their id when the server sends no name.
+    fn organizations(&self) -> Vec<crate::db::Organization> {
+        self.profile
+            .organizations
+            .iter()
+            .map(|org| crate::db::Organization {
+                id: org.id.clone(),
+                name: org
+                    .name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| org.id.clone()),
+            })
+            .collect()
+    }
+
+    // The collections the server sent, leaving out any it sent wrong.
+    fn collections(&self) -> Vec<crate::db::Collection> {
+        self.collections
+            .iter()
+            .flatten()
+            .filter_map(|collection| {
+                match <SyncResCollection as serde::Deserialize>::deserialize(
+                    collection,
+                ) {
+                    Ok(collection) => Some(crate::db::Collection {
+                        id: collection.id,
+                        org_id: collection.organization_id,
+                        name: collection.name,
+                        read_only: collection.read_only.unwrap_or(false),
+                        hide_passwords: collection
+                            .hide_passwords
+                            .unwrap_or(false),
+                        manage: collection.manage.unwrap_or(false),
+                    }),
+                    Err(e) => {
+                        log::warn!("ignoring a collection from sync: {e}");
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(serde::Deserialize, Debug, Clone)]
@@ -1001,6 +1089,7 @@ fn cipher_req_data(data: &crate::db::EntryData) -> CipherReqData {
 
 fn ciphers_post_req(
     user_id: &str,
+    org_id: Option<&str>,
     name: &str,
     data: &crate::db::EntryData,
     fields: &[crate::db::Field],
@@ -1012,6 +1101,7 @@ fn ciphers_post_req(
     CiphersPostReq {
         ty: cipher_type(data),
         folder_id: folder_id.map(std::string::ToString::to_string),
+        organization_id: org_id.map(std::string::ToString::to_string),
         name: name.to_string(),
         notes: notes.map(std::string::ToString::to_string),
         login: data_req.login,
@@ -1163,6 +1253,11 @@ struct CiphersPostReq {
     ty: u32,
     #[serde(rename = "folderId")]
     folder_id: Option<String>,
+    #[serde(
+        rename = "organizationId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    organization_id: Option<String>,
     name: String,
     notes: Option<String>,
     login: Option<CipherLogin>,
@@ -1176,6 +1271,79 @@ struct CiphersPostReq {
     #[serde(rename = "encryptedFor")]
     encrypted_for: String,
     fields: Vec<CipherField>,
+}
+
+// A cipher created in an organization, with the collections it goes in.
+#[derive(serde::Serialize, Debug)]
+struct CiphersCreateReq {
+    cipher: CiphersPostReq,
+    #[serde(rename = "collectionIds")]
+    collection_ids: Vec<String>,
+}
+
+// The collections an organization's cipher is to be in.
+#[derive(serde::Serialize, Debug)]
+struct CiphersCollectionsReq<'a> {
+    #[serde(rename = "collectionIds")]
+    collection_ids: &'a [String],
+}
+
+// A change of the collections of an organization's cipher. The server only
+// changes those that the account can write in, and leaves the cipher in its
+// read-only collections.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CollectionChange {
+    // the collections of the organization that the account can write in
+    pub writable: Vec<String>,
+    // the cipher's collections as the last sync saw them
+    pub known: Vec<String>,
+    // the collections it is to be in, of those it can write in
+    pub collection_ids: Vec<String>,
+}
+
+// Whether the server's copy of a cipher is in other collections than those
+// the last sync saw. A change of collections doesn't move a cipher's
+// revision date on Vaultwarden, so this is what tells that another change
+// came first. Any collection the cipher wasn't in is a change, also one
+// made since the sync; some servers leave read-only collections out of a
+// cipher's collectionIds, so only the writable ones it was in must still be
+// there. A copy that doesn't say which collections the cipher is in can't
+// tell it, and fails.
+fn collections_changed(
+    server: &serde_json::Value,
+    change: &CollectionChange,
+) -> Result<bool> {
+    let on_server = server
+        .as_object()
+        .and_then(|server| get_ignore_case(server, "collectionIds"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or(Error::CollectionsUnknown)?;
+    let lowercase = |ids: &[String]| -> std::collections::HashSet<String> {
+        ids.iter().map(|id| id.to_ascii_lowercase()).collect()
+    };
+    let (writable, known) =
+        (lowercase(&change.writable), lowercase(&change.known));
+    // an id that isn't a string can't be compared
+    let Some(on_server): Option<std::collections::HashSet<_>> = on_server
+        .iter()
+        .map(|id| id.as_str().map(str::to_ascii_lowercase))
+        .collect()
+    else {
+        return Ok(true);
+    };
+    Ok(on_server.iter().any(|id| !known.contains(id))
+        || known
+            .iter()
+            .any(|id| writable.contains(id) && !on_server.contains(id)))
+}
+
+// Where a new cipher goes when it isn't the account's own: an organization,
+// and the collections of it that the cipher is in. Its values must be
+// encrypted with the organization's key.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InOrganization {
+    pub org_id: String,
+    pub collection_ids: Vec<String>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -1788,17 +1956,7 @@ impl Client {
         Ok((sso_code, sso_code_verifier, callback_url))
     }
 
-    pub async fn sync(
-        &self,
-        access_token: &str,
-    ) -> Result<(
-        String,
-        String,
-        std::collections::HashMap<String, String>,
-        Vec<crate::db::Entry>,
-        Vec<crate::db::Folder>,
-        String,
-    )> {
+    pub async fn sync(&self, access_token: &str) -> Result<SyncData> {
         let client = self.reqwest_client().await?;
         let res = client
             .get(self.api_url("/sync"))
@@ -1811,7 +1969,7 @@ impl Client {
         match res.status() {
             reqwest::StatusCode::OK => {
                 let sync_res: SyncRes = res.json_with_path().await?;
-                let ciphers = {
+                let entries = {
                     // the last folder with an id wins, as it always did
                     let folders: std::collections::HashMap<_, _> = sync_res
                         .folders
@@ -1826,27 +1984,31 @@ impl Client {
                         .filter_map(|cipher| cipher.to_entry(&folders))
                         .collect()
                 };
-                let folders = sync_res.folders;
-                let org_keys = sync_res
+                let organizations = sync_res.organizations();
+                let collections = sync_res.collections();
+                let protected_org_keys = sync_res
                     .profile
                     .organizations
                     .iter()
                     .map(|org| (org.id.clone(), org.key.clone()))
                     .collect();
-                Ok((
-                    sync_res.profile.key,
-                    sync_res.profile.private_key,
-                    org_keys,
-                    ciphers,
-                    folders
+                Ok(SyncData {
+                    protected_key: sync_res.profile.key,
+                    protected_private_key: sync_res.profile.private_key,
+                    protected_org_keys,
+                    user_id: sync_res.profile.id,
+                    entries,
+                    folders: sync_res
+                        .folders
                         .into_iter()
                         .map(|folder| crate::db::Folder {
                             id: folder.id,
                             name: folder.name,
                         })
                         .collect(),
-                    sync_res.profile.id,
-                ))
+                    organizations,
+                    collections,
+                })
             }
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
@@ -1867,15 +2029,31 @@ impl Client {
         notes: Option<&str>,
         folder_id: Option<&str>,
         favorite: bool,
+        org: Option<&InOrganization>,
     ) -> Result<SavedCipher> {
         let req = ciphers_post_req(
-            user_id, name, data, fields, notes, folder_id, favorite,
+            user_id,
+            org.map(|org| org.org_id.as_str()),
+            name,
+            data,
+            fields,
+            notes,
+            folder_id,
+            favorite,
         );
         let client = self.blocking_reqwest_client()?;
-        let res = client
-            .post(self.api_url("/ciphers"))
+        let req = if let Some(org) = org {
+            client.post(self.api_url("/ciphers/create")).json(
+                &CiphersCreateReq {
+                    cipher: req,
+                    collection_ids: org.collection_ids.clone(),
+                },
+            )
+        } else {
+            client.post(self.api_url("/ciphers")).json(&req)
+        };
+        let res = req
             .header("Authorization", format!("Bearer {access_token}"))
-            .json(&req)
             .send()
             .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
@@ -1902,9 +2080,17 @@ impl Client {
         access_token: &str,
         id: &str,
     ) -> Result<serde_json::Value> {
+        self.get_json(access_token, &format!("/ciphers/{id}"))
+    }
+
+    fn get_json(
+        &self,
+        access_token: &str,
+        path: &str,
+    ) -> Result<serde_json::Value> {
         let client = self.blocking_reqwest_client()?;
         let res = client
-            .get(self.api_url(&format!("/ciphers/{id}")))
+            .get(self.api_url(path))
             .header("Authorization", format!("Bearer {access_token}"))
             .send()
             .map_err(|source| Error::Reqwest { source })?;
@@ -2008,6 +2194,42 @@ impl Client {
                 } else {
                     Err(Error::RequestFailed { status: 400 })
                 }
+            }
+            _ => Err(Error::RequestFailed {
+                status: res.status().as_u16(),
+            }),
+        }
+    }
+
+    // Puts an organization's cipher in other collections, refusing it if
+    // it isn't in those the last sync saw anymore.
+    pub fn set_collections(
+        &self,
+        access_token: &str,
+        id: &str,
+        change: &CollectionChange,
+    ) -> Result<()> {
+        // unlike /ciphers/{id} on Bitwarden's server, /details always has
+        // the collections
+        let server =
+            self.get_json(access_token, &format!("/ciphers/{id}/details"))?;
+        if collections_changed(&server, change)? {
+            return Err(Error::CipherOutOfDate);
+        }
+        let collection_ids = &change.collection_ids;
+        let client = self.blocking_reqwest_client()?;
+        let res = client
+            .put(self.api_url(&format!("/ciphers/{id}/collections")))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(&CiphersCollectionsReq { collection_ids })
+            .send()
+            .map_err(|source| Error::Reqwest { source })?;
+        match res.status() {
+            reqwest::StatusCode::OK | reqwest::StatusCode::NO_CONTENT => {
+                Ok(())
+            }
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(Error::RequestUnauthorized)
             }
             _ => Err(Error::RequestFailed {
                 status: res.status().as_u16(),
@@ -2605,6 +2827,93 @@ mod tests {
     }
 
     #[test]
+    fn sync_keeps_organizations_and_collections() {
+        let sync_res: SyncRes = serde_json::from_str(
+            r#"{
+                "profile": {"id": "u", "key": "2.k", "privateKey": "2.p",
+                    "organizations": [
+                        {"id": "o1", "key": "4.k1", "name": "Family"},
+                        {"id": "o2", "key": "4.k2"},
+                        {"id": "o3", "key": "4.k3", "name": ""}
+                    ]},
+                "folders": [],
+                "collections": [
+                    {"id": "c1", "organizationId": "o1", "name": "2.shared",
+                     "readOnly": false, "hidePasswords": false, "manage": true},
+                    {"id": "c2", "organizationId": "o1", "name": "2.ro",
+                     "readOnly": true},
+                    {"id": "c3", "organizationId": "o2", "name": 7},
+                    {"id": "c4", "name": "2.orphan"},
+                    {"id": "c5", "organizationId": "o2", "name": "2.bare"}
+                ],
+                "ciphers": [
+                    {"id": "e1", "name": "2.n", "reprompt": 0,
+                     "organizationId": "o1", "collectionIds": ["c1", "c2"],
+                     "secureNote": {"type": 0}},
+                    {"id": "e2", "name": "2.n", "reprompt": 0,
+                     "secureNote": {"type": 0}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let org = |id: &str, name: &str| crate::db::Organization {
+            id: id.to_string(),
+            name: name.to_string(),
+        };
+        assert_eq!(
+            sync_res.organizations(),
+            [org("o1", "Family"), org("o2", "o2"), org("o3", "o3")]
+        );
+        let collections = sync_res.collections();
+        let ids: Vec<_> = collections.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["c1", "c2", "c5"]);
+        assert!(collections[0].manage && !collections[0].read_only);
+        assert!(collections[1].read_only && !collections[1].manage);
+        assert_eq!(collections[2].name, "2.bare");
+        assert_eq!(collections[2].org_id, "o2");
+        assert!(!collections[2].read_only && !collections[2].hide_passwords);
+
+        let folders = std::collections::HashMap::new();
+        let entry = sync_res.ciphers[0].to_entry(&folders).unwrap();
+        assert_eq!(entry.collection_ids, ["c1", "c2"]);
+        let entry = sync_res.ciphers[1].to_entry(&folders).unwrap();
+        assert_eq!(entry.collection_ids, Vec::<String>::new());
+    }
+
+    #[test]
+    fn sync_takes_pascal_case_and_no_collections() {
+        let sync_res: SyncRes = serde_json::from_str(
+            r#"{
+                "Profile": {"Id": "u", "Key": "2.k", "PrivateKey": "2.p",
+                    "Organizations": [{"Id": "o1", "Key": "4.k", "Name": "Work"}]},
+                "Folders": [],
+                "Collections": [{"Id": "c1", "OrganizationId": "o1",
+                    "Name": "2.c", "ReadOnly": true}],
+                "Ciphers": [{"Id": "e1", "Name": "2.n", "Reprompt": 0,
+                    "OrganizationId": "o1", "CollectionIds": ["c1"],
+                    "SecureNote": {"Type": 0}}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(sync_res.organizations()[0].name, "Work");
+        assert!(sync_res.collections()[0].read_only);
+        let entry = sync_res.ciphers[0]
+            .to_entry(&std::collections::HashMap::new())
+            .unwrap();
+        assert_eq!(entry.collection_ids, ["c1"]);
+
+        for collections in ["", r#""collections": null,"#] {
+            let sync_res: SyncRes = serde_json::from_str(&format!(
+                r#"{{{collections} "folders": [], "ciphers": [],
+                    "profile": {{"id": "u", "key": "k", "privateKey": "p",
+                        "organizations": []}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(sync_res.collections(), []);
+        }
+    }
+
+    #[test]
     fn a_shared_http_client_is_for_the_same_settings_only() {
         let client = |cert: Option<&str>, header: Option<&'static str>| {
             let mut headers = axum::http::HeaderMap::new();
@@ -3191,6 +3500,7 @@ mod tests {
         }];
         let req = ciphers_post_req(
             "user-id",
+            None,
             "2.entry",
             &crate::db::EntryData::SecureNote,
             &fields,
@@ -3223,6 +3533,7 @@ mod tests {
 
         let req = ciphers_post_req(
             "user-id",
+            None,
             "2.entry",
             &crate::db::EntryData::Login {
                 username: Some("2.user".to_string()),
@@ -3257,6 +3568,70 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn a_cipher_for_an_organization_goes_with_its_collections() {
+        let req = CiphersCreateReq {
+            cipher: ciphers_post_req(
+                "user-id",
+                Some("org-id"),
+                "2.entry",
+                &crate::db::EntryData::SecureNote,
+                &[],
+                None,
+                None,
+                false,
+            ),
+            collection_ids: vec!["c1".to_string(), "c2".to_string()],
+        };
+        let req = serde_json::to_value(&req).unwrap();
+        assert_eq!(req["collectionIds"], serde_json::json!(["c1", "c2"]));
+        assert_eq!(req["cipher"]["organizationId"], "org-id");
+        assert_eq!(req["cipher"]["encryptedFor"], "user-id");
+        assert_eq!(req["cipher"]["name"], "2.entry");
+    }
+
+    #[test]
+    fn a_collection_change_elsewhere_is_seen() {
+        let strings = |ids: &[&str]| -> Vec<String> {
+            ids.iter().map(|id| (*id).to_string()).collect()
+        };
+        // c3 is read-only
+        let mut change = CollectionChange {
+            writable: strings(&["C1", "c2", "c4"]),
+            known: strings(&["c1", "C2", "c3"]),
+            collection_ids: vec![],
+        };
+        let changed = |server: &serde_json::Value,
+                       change: &CollectionChange| {
+            collections_changed(server, change).unwrap()
+        };
+        let server =
+            |ids: &[&str]| serde_json::json!({ "collectionIds": ids });
+        assert!(!changed(&server(&["c2", "c1", "c3"]), &change));
+        assert!(!changed(&server(&["c2", "c1"]), &change));
+        assert!(!changed(
+            &serde_json::json!({ "CollectionIds": ["c1", "c2"] }),
+            &change
+        ));
+        assert!(changed(&server(&["c1", "c3"]), &change));
+        assert!(changed(&server(&["c1", "c2", "c4"]), &change));
+        // a collection made since the sync
+        assert!(changed(&server(&["c1", "c2", "c9"]), &change));
+        assert!(changed(&server(&[]), &change));
+        assert!(changed(
+            &serde_json::json!({ "collectionIds": ["c1", "c2", 2] }),
+            &change
+        ));
+        assert!(matches!(
+            collections_changed(&serde_json::json!({}), &change),
+            Err(Error::CollectionsUnknown)
+        ));
+        // the read-only one, which the sync didn't see it in
+        change.known = strings(&["c1", "c2"]);
+        assert!(!changed(&server(&["c1", "c2"]), &change));
+        assert!(changed(&server(&["c1", "c2", "c3"]), &change));
     }
 
     #[test]

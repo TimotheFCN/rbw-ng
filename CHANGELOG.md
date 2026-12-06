@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+### Added
+
+* `rbw list` and `rbw search` show the organization and collections of
+  each entry with `--fields org,collection`, and `rbw get --raw` adds `org`
+  and `collections`. `--org` and `--collection` find entries in an
+  organization or collection on `get`, `code`, `edit`, `remove`, `history`
+  and `search`, which tells apart entries of the same name. Both take a
+  name or an id. A name that two organizations or collections share finds
+  the entries of both, and when that is more than one entry, `rbw` fails
+  and lists them, as for any ambiguous name; their ids tell them apart. A
+  collection whose name can't be decrypted shows as its id
+  (Arthur Andersen, doy/rbw#379; Lars Karlslund proposed the same in
+  doy/rbw#390).
+* Entries in `rbw item` JSON have `collectionIds`, as in Bitwarden's
+  format, and `rbw organization list` and `rbw collection list` list the
+  organizations and collections as JSON, each collection with the
+  account's `readOnly`, `hidePasswords` and `manage`, for programs that
+  show or pick them.
+* Entries can be created in an organization: `rbw add` and `rbw generate`
+  take `--org` with one `--collection` or more, and `rbw item create` an
+  item with `organizationId` and `collectionIds`. The entry is encrypted
+  with the organization's key. It must go in one collection at least, and
+  `rbw` refuses a collection that the account can only read, as well as a
+  name that more than one organization or collection of the organization
+  has; their ids tell them apart (Arthur Andersen, doy/rbw#379; Lars
+  Karlslund proposed the same in doy/rbw#390).
+* The collections of an entry in an organization can be changed:
+  `rbw edit --set-collection`, once for each collection, and
+  `rbw item collections ID COLLECTION_ID...`. The entry only goes in or
+  leaves collections the account can write in, and the change fails with a
+  conflict if the entry's collections changed elsewhere since the last
+  sync (Arthur Andersen, doy/rbw#379).
+
+### Changed
+
+* `rbw generate` with a name prints the password once the server has saved
+  the entry, instead of before anything else, so that a password that
+  wasn't saved is never shown.
+
 ## [1.20.0] - 2026-12-01
 
 ### Added
