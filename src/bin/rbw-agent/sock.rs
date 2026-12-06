@@ -189,6 +189,30 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fido2")]
+    #[tokio::test]
+    async fn a_client_that_hangs_up_is_noticed() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut client, agent) = tokio::net::UnixStream::pair().unwrap();
+        let sock = super::Sock::new(agent);
+        // a stray byte isn't a hang-up
+        client.write_all(b"x").await.unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            sock.closed()
+        )
+        .await
+        .is_err());
+        drop(client);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sock.closed(),
+        )
+        .await
+        .unwrap();
+    }
+
     fn error(line: &str) -> String {
         let error = serde_json::from_str::<rbw::protocol::Request>(line)
             .expect_err(line);

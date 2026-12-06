@@ -993,4 +993,263 @@ mod tests {
             });
         assert!(assertion_token(result(), &authentication).is_err());
     }
+
+    // What a key does when asked: the statuses it sends and its answer. It
+    // gets a receiver that says when the request is cancelled.
+    type Script = Box<
+        dyn FnOnce(
+                std::sync::mpsc::Sender<StatusUpdate>,
+                StateCallback<
+                    authenticator::Result<authenticator::SignResult>,
+                >,
+                std::sync::mpsc::Receiver<()>,
+            ) + Send,
+    >;
+
+    // A security key that follows a script, in place of the USB keys.
+    struct FakeKey {
+        script: Option<Script>,
+        cancel: Option<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl authenticator::authenticatorservice::AuthenticatorTransport for FakeKey {
+        fn sign(
+            &mut self,
+            _timeout: u64,
+            _args: SignArgs,
+            status: std::sync::mpsc::Sender<StatusUpdate>,
+            callback: StateCallback<
+                authenticator::Result<authenticator::SignResult>,
+            >,
+        ) -> authenticator::Result<()> {
+            let script = self.script.take().unwrap();
+            let (cancel, cancelled) = std::sync::mpsc::channel();
+            self.cancel = Some(cancel);
+            std::thread::spawn(move || script(status, callback, cancelled));
+            Ok(())
+        }
+
+        fn cancel(&mut self) -> authenticator::Result<()> {
+            if let Some(cancel) = self.cancel.take() {
+                let _ = cancel.send(());
+            }
+            Ok(())
+        }
+
+        fn register(
+            &mut self,
+            _: u64,
+            _: authenticator::authenticatorservice::RegisterArgs,
+            _: std::sync::mpsc::Sender<StatusUpdate>,
+            _: StateCallback<
+                authenticator::Result<authenticator::RegisterResult>,
+            >,
+        ) -> authenticator::Result<()> {
+            unimplemented!()
+        }
+
+        fn reset(
+            &mut self,
+            _: u64,
+            _: std::sync::mpsc::Sender<StatusUpdate>,
+            _: StateCallback<
+                authenticator::Result<authenticator::ResetResult>,
+            >,
+        ) -> authenticator::Result<()> {
+            unimplemented!()
+        }
+
+        fn set_pin(
+            &mut self,
+            _: u64,
+            _: authenticator::Pin,
+            _: std::sync::mpsc::Sender<StatusUpdate>,
+            _: StateCallback<
+                authenticator::Result<authenticator::ResetResult>,
+            >,
+        ) -> authenticator::Result<()> {
+            unimplemented!()
+        }
+
+        fn manage(
+            &mut self,
+            _: u64,
+            _: std::sync::mpsc::Sender<StatusUpdate>,
+            _: StateCallback<
+                authenticator::Result<authenticator::ManageResult>,
+            >,
+        ) -> authenticator::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    // Asks a fake key, as the agent asks the USB keys, with a short
+    // timeout. Returns the result and the lines the client got.
+    async fn ask_fake(
+        script: Script,
+        pin: Pin<'_>,
+        hang_up: bool,
+    ) -> (anyhow::Result<authenticator::SignResult>, Vec<String>) {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let (agent, client) = tokio::net::UnixStream::pair().unwrap();
+        let mut sock = crate::sock::Sock::new(agent);
+        let mut client = Some(client);
+        if hang_up {
+            client = None;
+        }
+        let mut service = Service::new().unwrap();
+        service.get().add_transport(Box::new(FakeKey {
+            script: Some(script),
+            cancel: None,
+        }));
+        let mut authentication =
+            prepare("https://vault.example.com", &challenge()).unwrap();
+        authentication.timeout = std::time::Duration::from_millis(500);
+        let result = ask(&mut sock, service, &authentication, pin).await;
+        drop(sock);
+        let mut lines = vec![];
+        if let Some(client) = client {
+            let mut reader = tokio::io::BufReader::new(client).lines();
+            while let Some(line) = reader.next_line().await.unwrap() {
+                lines.push(line);
+            }
+        }
+        (result, lines)
+    }
+
+    // A key that asks for its PIN until it gets the right one, with two
+    // tries left after a wrong one, then signs.
+    fn key_with_pin(right: &'static str) -> Script {
+        Box::new(move |status, callback, _| {
+            let (pin_tx, mut pin_rx) = std::sync::mpsc::channel();
+            status
+                .send(StatusUpdate::PinUvError(StatusPinUv::PinRequired(
+                    pin_tx,
+                )))
+                .unwrap();
+            loop {
+                let Ok(pin) = pin_rx.recv() else { return };
+                if pin.as_bytes() == right.as_bytes() {
+                    status.send(StatusUpdate::PresenceRequired).unwrap();
+                    callback.call(Ok(result()));
+                    return;
+                }
+                let (pin_tx, next) = std::sync::mpsc::channel();
+                status
+                    .send(StatusUpdate::PinUvError(StatusPinUv::InvalidPin(
+                        pin_tx,
+                        Some(2),
+                    )))
+                    .unwrap();
+                pin_rx = next;
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_key_gets_the_pin_it_asks_for() {
+        let (result, lines) =
+            ask_fake(key_with_pin("1234"), Pin::Given(Some("1234")), false)
+                .await;
+        result.unwrap();
+        // a program gets no progress lines
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_given_pin_that_the_key_refuses_is_not_tried_again() {
+        let (result, _) =
+            ask_fake(key_with_pin("1234"), Pin::Given(Some("0000")), false)
+                .await;
+        assert_eq!(
+            code(&result.unwrap_err()),
+            ErrorCode::SecurityKeyPinIncorrect { retries: Some(2) }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_that_asks_for_a_pin_needs_one() {
+        let (result, _) =
+            ask_fake(key_with_pin("1234"), Pin::Given(None), false).await;
+        assert_eq!(
+            code(&result.unwrap_err()),
+            ErrorCode::SecurityKeyPinRequired
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_that_fails_says_why() {
+        let (result, _) = ask_fake(
+            Box::new(|_, callback, _| {
+                callback.call(Err(AuthenticatorError::HIDError(
+                    HIDError::Command(CommandError::StatusCode(
+                        StatusCode::NoCredentials,
+                        None,
+                    )),
+                )));
+            }),
+            Pin::Given(None),
+            false,
+        )
+        .await;
+        assert_eq!(
+            code(&result.unwrap_err()),
+            ErrorCode::SecurityKeyNotRegistered
+        );
+    }
+
+    // A key that nobody touches, which stops when the request is cancelled.
+    fn untouched() -> Script {
+        Box::new(|status, _, cancelled| {
+            status.send(StatusUpdate::PresenceRequired).unwrap();
+            let _ = cancelled.recv();
+        })
+    }
+
+    #[tokio::test]
+    async fn a_key_that_nobody_touches_times_out() {
+        let started = std::time::Instant::now();
+        let (result, _) =
+            ask_fake(untouched(), Pin::Given(None), false).await;
+        assert_eq!(code(&result.unwrap_err()), ErrorCode::SecurityKeyTimeout);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn the_agent_stops_waiting_when_the_client_hangs_up() {
+        let (result, _) = ask_fake(untouched(), Pin::Given(None), true).await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("stopped waiting"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn the_person_is_asked_to_touch_the_key_once() {
+        let environment = rbw::protocol::Environment::default();
+        let (result, lines) = ask_fake(
+            Box::new(|status, callback, _| {
+                status.send(StatusUpdate::SelectDeviceNotice).unwrap();
+                status.send(StatusUpdate::SelectDeviceNotice).unwrap();
+                status.send(StatusUpdate::PresenceRequired).unwrap();
+                // let the agent handle them before the answer
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                callback.call(Ok(result()));
+            }),
+            Pin::Ask {
+                // never run: the key asks for no PIN
+                pinentry: rbw::pinentry::Pinentry {
+                    program: "false".to_string(),
+                    timeout: 1,
+                },
+                environment: &environment,
+            },
+            false,
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            lines,
+            [r#"{"type":"Progress","message":"Touch your security key."}"#]
+        );
+    }
 }
