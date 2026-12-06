@@ -544,6 +544,15 @@ def member(server, password):
         check("and the change goes through after a sync",
               rbw.json("item", "collections", made["id"], shared, env=quiet)["collectionIds"]
               == [shared])
+        later = call(f"/api/organizations/{org_id}/collections", {
+            "name": seal("Later"), "groups": [], "externalId": None,
+            "users": [{**access(None), "id": member_id}]})["id"]
+        call(f"/api/ciphers/{made['id']}/collections", {"collectionIds": [shared, later]})
+        error = rbw.error("item", "collections", made["id"], shared, projects)
+        check("so is a collection made since the sync, which the entry stays in",
+              error["code"] == "conflict"
+              and sorted(call(f"/api/ciphers/{made['id']}")["collectionIds"])
+              == sorted([shared, later]), str(error))
 
         personal = rbw.json("item", "create", env=quiet, stdin=json.dumps(
             {"type": 2, "name": "Mine", "secureNote": {"type": 0}}))
