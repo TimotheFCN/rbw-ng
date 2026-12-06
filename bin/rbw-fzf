@@ -2,9 +2,26 @@
 set -eu
 set -o pipefail
 
-rbw ls --fields name,user,folder | \
-    perl -plE'/^([^\t]*)\t([^\t]*)\t([^\t]*)$/; $_ = join("/", grep { length } ($3, $1, $2)) . "\0$_"' | \
-    sort | \
-    fzf --with-nth=1 -d '\x00' | \
-    perl -ple'/^([^\0]*)\0([^\t]*)\t([^\t]*)\t([^\t]*)$/; $_ = "$2 $3"; $_ .= " --folder=\"$4\"" if length $4' | \
+# `rbw list --raw` escapes the vault's text, so a name that holds a tab, a
+# quote or a newline can't shift the columns as it would in the plain list.
+# The id after the NUL picks the entry (`--with-nth=1` keeps it out of sight),
+# and the text fzf draws is made printable first, since a terminal acts on the
+# control characters in it.
+rbw list --raw | perl -MJSON::PP -e '
+    use strict;
+    use warnings;
+
+    binmode STDOUT, ":encoding(UTF-8)";
+    my $items = decode_json(do { local $/; <STDIN> });
+    for my $item (@$items) {
+        my $display = join(
+            "/",
+            grep { length }
+                map { $_ // "" } @{$item}{qw(folder name user)}
+        );
+        $display =~ s/[\x00-\x1f\x7f-\x{9f}\x{202a}-\x{202e}\x{2066}-\x{2069}]/?/g;
+        print $display, "\0", $item->{id}, "\n";
+    }
+' | sort | fzf --with-nth=1 -d '\x00' | \
+    perl -ple'/^[^\0]*\0(.*)$/; $_ = $1' | \
     xargs -r rbw get

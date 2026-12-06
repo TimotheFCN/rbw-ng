@@ -489,7 +489,13 @@ pub fn get(
     if matches!(field, Field::Totp) {
         value = rbw::totp::current(&value)?.code;
     }
-    println!("{value}");
+    println!(
+        "{}",
+        crate::text::printable_value(
+            &value,
+            crate::text::stdout_is_terminal(),
+        )
+    );
     Ok(())
 }
 

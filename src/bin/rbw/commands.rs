@@ -5,6 +5,10 @@ use std::{
 
 use anyhow::Context as _;
 
+use crate::text::{
+    printable, printable_value, stderr_is_terminal, stdout_is_terminal,
+};
+
 // The default number of seconds the generated TOTP
 // code lasts for before a new one must be generated
 
@@ -351,6 +355,9 @@ struct DecryptedCipher {
 
 impl DecryptedCipher {
     fn display_short(&self, desc: &str, clipboard: bool) -> bool {
+        // desc names the entry the person asked for, which may have come
+        // back from a list in a pipe, so it can hold control characters
+        let desc = printable(desc, stderr_is_terminal());
         match &self.data {
             DecryptedData::Login { password, .. } => {
                 password.as_ref().map_or_else(
@@ -730,7 +737,10 @@ impl DecryptedCipher {
                     if displayed {
                         println!();
                     }
-                    println!("{notes}");
+                    println!(
+                        "{}",
+                        printable_value(notes, stdout_is_terminal())
+                    );
                 }
             }
             DecryptedData::Card {
@@ -747,7 +757,12 @@ impl DecryptedCipher {
                 if let (Some(exp_month), Some(exp_year)) =
                     (exp_month, exp_year)
                 {
-                    println!("Expiration: {exp_month}/{exp_year}");
+                    let to_terminal = stdout_is_terminal();
+                    println!(
+                        "Expiration: {}/{}",
+                        printable(exp_month, to_terminal),
+                        printable(exp_year, to_terminal),
+                    );
                     displayed = true;
                 }
                 displayed |= display_field("CVV", code.as_deref(), clipboard);
@@ -763,7 +778,10 @@ impl DecryptedCipher {
                     if displayed {
                         println!();
                     }
-                    println!("{notes}");
+                    println!(
+                        "{}",
+                        printable_value(notes, stdout_is_terminal())
+                    );
                 }
             }
             DecryptedData::Identity {
@@ -823,7 +841,10 @@ impl DecryptedCipher {
                     if displayed {
                         println!();
                     }
-                    println!("{notes}");
+                    println!(
+                        "{}",
+                        printable_value(notes, stdout_is_terminal())
+                    );
                 }
             }
             DecryptedData::SecureNote => {
@@ -849,7 +870,10 @@ impl DecryptedCipher {
                     if displayed {
                         println!();
                     }
-                    println!("{notes}");
+                    println!(
+                        "{}",
+                        printable_value(notes, stdout_is_terminal())
+                    );
                 }
             }
         }
@@ -991,7 +1015,7 @@ impl DecryptedCipher {
         }
         for f in &self.fields {
             if let Some(name) = &f.name {
-                println!("{name}");
+                println!("{}", printable(name, stdout_is_terminal()));
             }
         }
     }
@@ -1015,7 +1039,7 @@ fn val_display_or_store(clipboard: bool, password: &str) -> bool {
             }
         }
     } else {
-        println!("{password}");
+        println!("{}", printable_value(password, stdout_is_terminal()));
         true
     }
 }
@@ -1446,6 +1470,17 @@ pub fn get(
     Ok(())
 }
 
+// One line of `rbw list`: the fields, separated by tabs. The fields come from
+// the vault, so they are made printable first (see text.rs); a tab inside one
+// would also shift the columns of the plain list.
+fn list_line(values: &[String], to_terminal: bool) -> String {
+    values
+        .iter()
+        .map(|value| printable(value, to_terminal))
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
 fn print_entry_list(
     entries: &[DecryptedListCipher],
     fields: &[ListField],
@@ -1456,6 +1491,7 @@ fn print_entry_list(
             .context("failed to write entries to stdout".to_string())?;
         println!();
     } else {
+        let to_terminal = stdout_is_terminal();
         for entry in entries {
             let values: Vec<String> = fields
                 .iter()
@@ -1492,7 +1528,11 @@ fn print_entry_list(
 
             // write to stdout but don't panic when pipe get's closed
             // this happens when piping stdout in a shell
-            match writeln!(&mut std::io::stdout(), "{}", values.join("\t")) {
+            match writeln!(
+                &mut std::io::stdout(),
+                "{}",
+                list_line(&values, to_terminal),
+            ) {
                 Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                     Ok(())
                 }
@@ -1914,7 +1954,8 @@ pub fn edit(
         (Some(edited), typed)
     };
     let Some(edited) = edited else {
-        eprintln!("'{}' is unchanged, nothing to save", field.unwrap_or(""));
+        let field = printable(field.unwrap_or(""), stderr_is_terminal());
+        eprintln!("'{field}' is unchanged, nothing to save");
         return Ok(());
     };
 
@@ -2112,9 +2153,9 @@ fn retry_after_conflict(
     };
     if build(typed)?.is_none() {
         // the other change saved the same value
+        let field = printable(field.unwrap_or(""), stderr_is_terminal());
         eprintln!(
-            "'{}' already has this value on the server, nothing to save",
-            field.unwrap_or("")
+            "'{field}' already has this value on the server, nothing to save"
         );
         return Ok(());
     }
@@ -2138,7 +2179,8 @@ fn retry_after_conflict(
     };
 
     let Some(edited) = build(&replayed)? else {
-        eprintln!("'{}' is unchanged, nothing to save", field.unwrap_or(""));
+        let field = printable(field.unwrap_or(""), stderr_is_terminal());
+        eprintln!("'{field}' is unchanged, nothing to save");
         return Ok(());
     };
     match write_edit(&db, user_id, &entry, &edited) {
@@ -2864,7 +2906,12 @@ pub fn history(
     let (_, decrypted) = find_entry(&db, name, username, folder, ignore_case)
         .with_context(|| format!("couldn't find entry for '{desc}'"))?;
     for history in decrypted.history {
-        println!("{}: {}", history.last_used_date, history.password);
+        let to_terminal = stdout_is_terminal();
+        println!(
+            "{}: {}",
+            printable(&history.last_used_date, to_terminal),
+            printable_value(&history.password, to_terminal),
+        );
     }
 
     Ok(())
@@ -3045,7 +3092,7 @@ fn version_or_quit() -> anyhow::Result<u32> {
 // of prompting; one opened with `rbw item unlock` lists them.
 fn print_editable_field_names(entry: &rbw::db::Entry) -> anyhow::Result<()> {
     for name in editable_field_names(entry)? {
-        println!("{name}");
+        println!("{}", printable(&name, stdout_is_terminal()));
     }
     Ok(())
 }
@@ -4062,13 +4109,43 @@ fn remove_db() -> anyhow::Result<()> {
 fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
     field.map_or_else(
         || false,
-        |field| val_display_or_store(clipboard, &format!("{name}: {field}")),
+        |field| {
+            // the clipboard keeps the exact bytes of a field name too
+            let name = printable(name, !clipboard && stdout_is_terminal());
+            val_display_or_store(clipboard, &format!("{name}: {field}"))
+        },
     )
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    // A name written by someone else, as the agent would return it.
+    const PAYLOAD: &str =
+        "AUDIT\u{1b}]52;c;RVZJTA==\u{7}\rspoofed\u{1b}[2KEND";
+
+    #[test]
+    fn a_list_line_cannot_carry_terminal_commands() {
+        let line = super::list_line(&[PAYLOAD.to_string()], true);
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\u{7}'), "{line:?}");
+        assert!(!line.contains('\r'), "{line:?}");
+        assert!(line.starts_with("AUDIT"), "{line:?}");
+    }
+
+    #[test]
+    fn a_tab_in_a_field_cannot_make_a_column() {
+        let line =
+            super::list_line(&["a\tb".to_string(), "c".to_string()], true);
+        assert_eq!(line, "a?b\tc");
+    }
+
+    #[test]
+    fn a_piped_list_line_keeps_the_exact_bytes() {
+        let line = super::list_line(&[PAYLOAD.to_string()], false);
+        assert_eq!(line, PAYLOAD);
+    }
 
     #[test]
     fn the_agent_beside_rbw_is_found_through_links() {
