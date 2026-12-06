@@ -13,11 +13,9 @@ pub async fn register(
     Ok(())
 }
 
-pub async fn login(
-    email: &str,
-    password: crate::locked::Password,
-    code: Option<crate::api::LoginCode<'_>>,
-) -> Result<(
+// What a login gets: the access and refresh tokens, the KDF with its
+// iterations, memory and parallelism, and the protected key.
+pub type LoginTokens = (
     String,
     String,
     crate::api::KdfType,
@@ -25,7 +23,13 @@ pub async fn login(
     Option<u32>,
     Option<u32>,
     String,
-)> {
+);
+
+pub async fn login(
+    email: &str,
+    password: crate::locked::Password,
+    code: Option<crate::api::LoginCode<'_>>,
+) -> Result<LoginTokens> {
     let (client, config) = api_client_async().await?;
     let (kdf, iterations, memory, parallelism) =
         client.prelogin(email).await?;

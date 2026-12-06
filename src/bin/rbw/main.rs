@@ -65,11 +65,15 @@ enum Opt {
             long,
             value_name = "ID",
             help = "Two-step login method of --code: 0 authenticator app, \
-                1 email, 3 YubiKey OTP. Without it, --code is the new \
-                device verification code Bitwarden emails"
+                1 email, 3 YubiKey OTP, 7 security key. Without it, --code \
+                is the new device verification code Bitwarden emails"
         )]
         method: Option<u8>,
-        #[arg(long, help = "Two-step login or new device code")]
+        #[arg(
+            long,
+            help = "Two-step login or new device code; for a security key, \
+                its PIN, or empty"
+        )]
         code: Option<String>,
         #[arg(
             long,

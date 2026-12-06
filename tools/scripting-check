@@ -843,6 +843,68 @@ def enable_authenticator(server, email, password):
     return secret
 
 
+def cbor(value):
+    """The CBOR of ints, byte and text strings and maps, as WebAuthn needs."""
+    import struct
+
+    def head(major, n):
+        if n < 24:
+            return bytes([major << 5 | n])
+        if n < 256:
+            return bytes([major << 5 | 24, n])
+        return bytes([major << 5 | 25]) + struct.pack(">H", n)
+    if isinstance(value, int):
+        return head(0, value) if value >= 0 else head(1, -1 - value)
+    if isinstance(value, bytes):
+        return head(2, len(value)) + value
+    if isinstance(value, str):
+        return head(3, len(value.encode())) + value.encode()
+    return head(5, len(value)) + b"".join(cbor(k) + cbor(v) for k, v in value.items())
+
+
+def enable_webauthn(server, email, password):
+    """Registers a security key for two-step login, made up in software: the
+    check only needs the server to ask for one."""
+    import hashlib
+    import struct
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    def b64url(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    post, master_hash = api(server, email, password)
+    token = post("/api/two-factor/get-webauthn",
+                 {"masterPasswordHash": master_hash})["userVerificationToken"]
+    options = post("/api/two-factor/get-webauthn-challenge",
+                   {"userVerificationToken": token})["options"]
+    public = ec.generate_private_key(ec.SECP256R1()).public_key().public_numbers()
+    credential_id = secrets.token_bytes(32)
+    auth_data = (
+        hashlib.sha256(options["rp"]["id"].encode()).digest()
+        + b"\x41" + struct.pack(">I", 0) + bytes(16)  # user present, attested
+        + struct.pack(">H", len(credential_id)) + credential_id
+        + cbor({1: 2, 3: -7, -1: 1, -2: public.x.to_bytes(32, "big"),
+                -3: public.y.to_bytes(32, "big")})
+    )
+    # Vaultwarden names the relying party after its DOMAIN, the origin
+    client_data = json.dumps({
+        "type": "webauthn.create", "challenge": options["challenge"],
+        "origin": options["rp"]["name"].rstrip("/"), "crossOrigin": False,
+    }).encode()
+    post("/api/two-factor/webauthn", {
+        "id": 1, "name": "scripting-check", "userVerificationToken": token,
+        "deviceResponse": {
+            "id": b64url(credential_id), "rawId": b64url(credential_id),
+            "type": "public-key",
+            "response": {
+                "attestationObject": b64url(cbor(
+                    {"fmt": "none", "attStmt": {}, "authData": auth_data})),
+                "clientDataJson": b64url(client_data),
+            },
+        },
+    })
+
 
 class Rbw:
     """rbw with a private HOME, as a program would run it."""
@@ -1146,6 +1208,32 @@ def two_step(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def security_key(server, password):
+    """An account whose only second step is a security key. With the fido2
+    feature, the login offers it as method 7; without, it says why it can't
+    go on. Touching a key needs hardware, which the check doesn't have."""
+    email = f"scripting-key2fa-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    enable_webauthn(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, email)
+    try:
+        error = rbw.error("login", "--password-stdin", stdin=password)
+        if error["code"] == "two_step_required":
+            check("login offers the security key", error["methods"] == [7], str(error))
+        else:
+            check("without fido2, login says that security keys need it",
+                  error["code"] == "two_step_unsupported"
+                  and "fido2 feature" in error["message"], str(error))
+            error = rbw.error("login", "--password-stdin", "--method", "7", "--code", "",
+                              stdin=password)
+            check("without fido2, --method 7 is unsupported",
+                  error["code"] == "unsupported", str(error))
+    finally:
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def registering(server, password):
     """Registering the device with the personal API key, then logging in."""
     email = f"scripting-key-{secrets.token_hex(4)}@example.com"
@@ -1200,6 +1288,7 @@ def main():
         scenario(args.server, args.password)
         member(args.server, args.password)
         two_step(args.server, args.password)
+        security_key(args.server, args.password)
         registering(args.server, args.password)
         wrong_server(args.server, args.password)
     except AssertionError as e:

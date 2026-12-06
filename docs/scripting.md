@@ -51,6 +51,12 @@ The message is for people and can change. Some codes carry more:
 | `session_invalid` | `RBW_SESSION` no longer unlocks the vault |
 | `touch_id_canceled` | the person canceled Touch ID |
 | `touch_id_unavailable` | Touch ID can't unlock the vault now |
+| `security_key_pin_required` | the security key asks for its PIN |
+| `security_key_pin_incorrect` | the security key's PIN is wrong; `retries` is how many tries the key has left, or `null` |
+| `security_key_blocked` | the security key takes no more PINs, until it is plugged in again or for good |
+| `security_key_not_registered` | the security key that was touched isn't one of the account's |
+| `security_key_timeout` | no security key was touched in time, or none that `rbw-agent` can open is plugged in |
+| `security_key_canceled` | the person declined on the security key |
 | `reprompt_required` | the entry asks for the master password again; open it with `rbw item unlock` |
 | `not_found` | no entry or folder with this id, or the entry has no such field |
 | `conflict` | the entry changed on the server since the last sync |
@@ -108,9 +114,63 @@ When the server asks for more, the login fails with one of these errors:
 | `incorrect_code` | ask for a new code |
 
 The method ids are Bitwarden's: `0` authenticator app, `1` email, `3` YubiKey
-OTP. A login that succeeds also unlocks. `--code CODE` works too, but every
-user of the computer can see a program's arguments, and only the same user
-its environment.
+OTP, `7` security key (see below). A login that succeeds also unlocks.
+`--code CODE` works too, but every user of the computer can see a program's
+arguments, and only the same user its environment.
+
+### Security keys
+
+With method `7`, the person touches a security key (FIDO2, or U2F for older
+keys, over USB) instead of typing a code. `RBW_CODE` holds the key's PIN, or
+nothing:
+
+```sh
+RBW_CODE= rbw login --password-stdin --method 7 --code-env < password
+```
+
+The command returns once a key was touched, failed or the time ran out: the
+server's timeout (one minute on Bitwarden and Vaultwarden), within 30 seconds
+and 2 minutes. Tell the person to touch their key while it runs. This is the
+person's answer, not a prompt, so `RBW_NONINTERACTIVE` doesn't prevent it;
+nothing opens pinentry, and nothing is printed while it waits. To cancel, end
+the `rbw` process: the agent then stops asking the key.
+
+| Code | Next step |
+| --- | --- |
+| `security_key_pin_required` | ask for the key's PIN, then log in again with it in `RBW_CODE` |
+| `security_key_pin_incorrect` | ask again, saying how many `retries` are left: the key blocks its PIN after the last |
+| `security_key_blocked` | ask the person to unplug the key and plug it in again; a key blocked for good has to be reset |
+| `security_key_not_registered` | ask for another key |
+| `security_key_timeout` | ask whether the key is plugged in, then log in again |
+| `security_key_canceled` | the person declined on the key |
+| `incorrect_code` | the server refused the key's answer; log in again |
+
+Each try is a new login, with a new challenge to sign. Bitwarden and
+Vaultwarden ask the key for no PIN, so a key asks for one only when it is set
+to always.
+
+Security keys need an `rbw` built with the `fido2` feature, which the macOS
+release archives have and the Linux ones don't. Without it, `methods` never
+lists `7`, an account whose only second step is a security key fails with
+`two_step_unsupported`, and `--method 7` with `unsupported`. A server that
+offers a security key without a challenge to sign fails with `unsupported`
+too.
+
+The key signs for the web vault, at `ui_url`: `base_url` unless set, or
+Bitwarden's web vault. A browser makes sure that a page only asks a key to
+sign for its own site; `rbw` does the same with the web vault's address. It
+refuses a challenge whose relying party isn't the web vault's host, or whose
+U2F AppID is outside its origin, before it asks the key, so that a server
+can't have the key sign in to another site. The web vault must be on
+`https`, or `http://localhost`. When it has another address than `base_url`,
+set it with `rbw config set ui_url`, to the address you open the web vault
+at: never to the one that such an error names, as a server that names
+another site may be standing in for it.
+
+On Linux, `rbw-agent` opens the key through `/dev/hidraw*`. systemd 244 and
+later let the person logged in at the computer open security keys; on other
+systems, install the udev rules of libfido2. A key that the agent can't open
+counts as no key.
 
 Bitwarden servers from before mid-2025 may refuse a password login from a
 device they don't know by asking for a captcha, which `rbw` can't show: the

@@ -130,7 +130,10 @@ pub fn login(
     }
     let password = password_from_stdin()?;
     crate::commands::ensure_agent()?;
-    let code = code.map(|code| rbw::protocol::LoginCode { method, code });
+    let code = code.map(|code| rbw::protocol::LoginCode {
+        method,
+        code: code.into(),
+    });
     print_session(crate::actions::login_with(password, code, session)?);
     Ok(())
 }

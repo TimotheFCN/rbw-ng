@@ -40,6 +40,27 @@ impl Sock {
             .context("failed to read message from socket")?;
         Ok(serde_json::from_slice(&line).map_err(|e| unparsable(&line, &e)))
     }
+
+    // Returns once the client hangs up, such as a program that gave up
+    // waiting. A client sends nothing after its request, so whatever else
+    // comes is dropped.
+    #[cfg(feature = "fido2")]
+    pub async fn closed(&self) {
+        let Self(sock) = self;
+        let mut byte = [0; 1];
+        loop {
+            if sock.readable().await.is_err() {
+                return;
+            }
+            match sock.try_read(&mut byte) {
+                Ok(0) => return,
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => {
+                    return
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 // Reads a request, the one line a client sends, into memory that is wiped
@@ -166,6 +187,30 @@ mod tests {
             let (line, ()) = tokio::join!(read_line(&mut agent), write);
             assert_eq!(*line.unwrap(), read.as_bytes());
         }
+    }
+
+    #[cfg(feature = "fido2")]
+    #[tokio::test]
+    async fn a_client_that_hangs_up_is_noticed() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut client, agent) = tokio::net::UnixStream::pair().unwrap();
+        let sock = super::Sock::new(agent);
+        // a stray byte isn't a hang-up
+        client.write_all(b"x").await.unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            sock.closed()
+        )
+        .await
+        .is_err());
+        drop(client);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sock.closed(),
+        )
+        .await
+        .unwrap();
     }
 
     fn error(line: &str) -> String {

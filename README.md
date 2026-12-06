@@ -37,9 +37,9 @@ separate install of rbw-ng.
   ask before every signature.
 * Touch ID unlock on macOS, backed by a Secure Enclave key that never leaves
   the chip.
-* Self-hosted servers and Vaultwarden, SSO login, email, authenticator app and
-  YubiKey OTP two-factor, client certificates and extra HTTP headers for
-  servers behind Cloudflare Access or another proxy.
+* Self-hosted servers and Vaultwarden, SSO login, email, authenticator app,
+  YubiKey OTP and security key (FIDO2/U2F) two-factor, client certificates and
+  extra HTTP headers for servers behind Cloudflare Access or another proxy.
 * Profiles, to use several accounts side by side.
 * An interface for other programs: logging in and unlocking without a
   terminal, sessions, and entries as JSON in Bitwarden's item format
@@ -62,6 +62,13 @@ The [releases page](https://github.com/TimotheFCN/rbw-ng/releases) also has
 archives for Linux (x86_64 and arm64, statically linked) and macOS (Intel and
 Apple Silicon). The [Installation](https://github.com/TimotheFCN/rbw-ng/wiki/Installation)
 page covers each method and building from source.
+
+Security keys as the second step of a login need the `fido2` feature. The
+macOS archives, and so Homebrew on macOS, have it. The Linux archives and
+packages are linked statically and can't, since it needs the system's
+libudev: build with `cargo install --locked rbw-ng --features fido2`, with
+`libudev-dev` (or your distribution's libudev headers) and `pkg-config`
+installed.
 
 Coming from `rbw`? Uninstall it first, since both packages install `rbw` and
 `rbw-agent`, then run `rbw stop-agent` so the new agent starts. Your
@@ -105,7 +112,9 @@ To go further, see
 
 ## Development
 
-You need Rust 1.88 or newer, and a pinentry to try commands by hand.
+You need Rust 1.88 or newer, and a pinentry to try commands by hand. On
+Linux, `--all-features` includes `fido2`, which needs libudev's headers
+(`libudev-dev`) and `pkg-config`.
 
 ```sh
 git clone https://github.com/TimotheFCN/rbw-ng

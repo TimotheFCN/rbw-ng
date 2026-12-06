@@ -50,6 +50,11 @@ tools/check-macos                 # the macOS code, linted from Linux
 shellcheck packaging/*.sh packaging/*/*.sh tools/check-macos tools/generate_wordlist tools/release
 ```
 
+`--all-features` includes `fido2`, which on Linux needs `libudev-dev` and
+`pkg-config`. The musl build leaves it out, as the release does. CI also
+runs clippy on the default build, which has stand-ins for what `fido2`
+leaves out, and tools/scripting-check on both builds.
+
 `tools/check-macos` needs the `aarch64-apple-darwin` target (it adds it with
 rustup if missing). It type-checks and lints everything behind
 `cfg(target_os = "macos")`, but links and runs nothing; the macOS CI job is

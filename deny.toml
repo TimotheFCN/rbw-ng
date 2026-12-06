@@ -1,4 +1,6 @@
 [graph]
+# fido2 is off by default, and its crates count too
+all-features = true
 targets = [
     { triple = "x86_64-unknown-linux-musl" },
     { triple = "x86_64-unknown-linux-gnu" },
@@ -35,6 +37,9 @@ deny = [
     { name = "openssl-sys" },
 ]
 skip = [
+    # authenticator 0.5 still uses these older versions.
+    { name = "base64", version = "0.21.7" },
+    { name = "core-foundation", version = "0.9.4" },
     # https://github.com/darfink/region-rs/pull/25
     { name = "bitflags", version = "1.3.2" },
     { name = "bitflags", version = "2.4.1" },

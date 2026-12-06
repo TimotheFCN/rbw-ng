@@ -13,11 +13,14 @@ mod peer;
 mod presence;
 mod reprompt;
 mod scripted;
+mod security_key;
 mod session;
 mod sock;
 mod ssh_agent;
 mod state;
 mod timeout;
+#[cfg(feature = "fido2")]
+mod webauthn;
 
 async fn tokio_main(
     startup_ack: Option<crate::daemon::StartupAck>,
@@ -104,10 +107,12 @@ fn real_main() -> anyhow::Result<()> {
         return crate::biometric::helper_main();
     }
 
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info"),
-    )
-    .init();
+    crate::security_key::Logger::init(
+        env_logger::Builder::from_env(
+            env_logger::Env::default().default_filter_or("info"),
+        )
+        .build(),
+    )?;
 
     rbw::dirs::check_profile()?;
 
