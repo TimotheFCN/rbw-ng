@@ -9,10 +9,12 @@
   key, and for its PIN through pinentry when the key wants one; an account
   with an authenticator app or YubiKey OTP too still asks for that code
   first, and one with email too goes on with an emailed code when no key is
-  touched in time or the person cancels. Programs log in with `--method 7`, with the PIN, if any, in
-  `RBW_CODE`; new error codes say when the key wants its PIN, the PIN is
-  wrong or blocked, the key isn't the account's or nobody touched one in
-  time (see [docs/scripting.md](docs/scripting.md)). The key only signs for
+  touched in time or the person cancels. Programs log in with `--method 7`,
+  with the PIN, if any, in `RBW_CODE`; new error codes say when the key
+  wants its PIN, the PIN is wrong or blocked, the key isn't the account's or
+  nobody touched one in time (see [docs/scripting.md](docs/scripting.md)).
+  With the feature, `methods` in `two_step_required` can list `7`, which a
+  program that doesn't handle it should leave out. The key only signs for
   the web vault's own host and origin, whatever the server asks. It needs
   the new `fido2` feature, which the macOS archives have; the static Linux
   archives and packages can't, as it links libudev, so on Linux build with
