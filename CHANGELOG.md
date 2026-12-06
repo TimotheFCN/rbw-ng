@@ -26,9 +26,7 @@
   with the organization's key. It must go in one collection at least, and
   `rbw` refuses a collection that the account can only read, as well as a
   name that more than one organization or collection of the organization
-  has; their ids tell them apart. `rbw generate` with a name prints the
-  password once the entry is encrypted for where it goes, so that a
-  password it can't save isn't shown (Arthur Andersen, doy/rbw#379; Lars
+  has; their ids tell them apart (Arthur Andersen, doy/rbw#379; Lars
   Karlslund proposed the same in doy/rbw#390).
 * The collections of an entry in an organization can be changed:
   `rbw edit --set-collection`, once for each collection, and
@@ -36,6 +34,12 @@
   leaves collections the account can write in, and the change fails with a
   conflict if the entry's collections changed elsewhere since the last
   sync (Arthur Andersen, doy/rbw#379).
+
+### Changed
+
+* `rbw generate` with a name prints the password once the server has saved
+  the entry, instead of before anything else, so that a password that
+  wasn't saved is never shown.
 
 ## [1.20.0] - 2026-12-01
 

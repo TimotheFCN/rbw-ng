@@ -1923,10 +1923,6 @@ pub fn generate(
         let mut access_token = db.access_token.as_ref().unwrap().clone();
         let mut refresh_token = db.refresh_token.as_ref().unwrap().clone();
 
-        // the values of an entry in an organization are encrypted with
-        // the organization's key. they are encrypted before the password
-        // is shown, so that one that can't be saved where it was asked for
-        // isn't.
         let org_id = target.as_ref().map(|target| target.org_id.as_str());
         let name = crate::actions::encrypt(name, None, org_id)?;
         let username = username
@@ -1939,7 +1935,6 @@ pub fn generate(
                 encrypt_uri(uri, *match_type, None, org_id)
             })
             .collect::<anyhow::Result<_>>()?;
-        println!("{password}");
 
         let mut folder_id = None;
         if let Some(folder_name) = folder {
@@ -1959,8 +1954,7 @@ pub fn generate(
                     &mut access_token,
                     &mut refresh_token,
                     folder_name,
-                    "the password printed above was not saved, run the \
-                     command again to generate and add a new one",
+                    "run the command again to generate and add it",
                 )?);
             }
         }
@@ -1981,8 +1975,16 @@ pub fn generate(
             folder_id.as_deref(),
             false,
             target.as_ref().map(crate::orgs::Target::in_organization),
-        )?;
-        after_server_write(written, |_| Ok(()))?;
+        );
+        // shown once the server has it, so that a password that wasn't
+        // saved isn't used
+        if matches!(
+            written,
+            Ok(_) | Err(rbw::error::Error::ResponseAfterWrite { .. })
+        ) {
+            println!("{password}");
+        }
+        after_server_write(written?, |_| Ok(()))?;
     } else {
         println!("{password}");
     }
