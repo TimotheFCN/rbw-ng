@@ -8,7 +8,8 @@
   login, for accounts that have one. In a terminal, `rbw` asks to touch the
   key, and for its PIN through pinentry when the key wants one; an account
   with an authenticator app or YubiKey OTP too still asks for that code
-  first. Programs log in with `--method 7`, with the PIN, if any, in
+  first, and one with email too goes on with an emailed code when no key is
+  touched in time or the person cancels. Programs log in with `--method 7`, with the PIN, if any, in
   `RBW_CODE`; new error codes say when the key wants its PIN, the PIN is
   wrong or blocked, the key isn't the account's or nobody touched one in
   time (see [docs/scripting.md](docs/scripting.md)). The key only signs for

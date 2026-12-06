@@ -32,3 +32,59 @@ pub async fn login(
         "security keys need rbw built with the fido2 feature",
     ))
 }
+
+// Whether an interactive login goes on with the account's next two-step
+// method after the key failed this way: no key answered, the person
+// declined on it or canceled its PIN prompt, or rbw can't use the key. A
+// wrong PIN, a blocked key or one that isn't the account's stays an error,
+// for the person at the key to see.
+pub fn skippable(error: &anyhow::Error) -> bool {
+    matches!(
+        rbw::error::code(error),
+        rbw::protocol::ErrorCode::SecurityKeyTimeout
+            | rbw::protocol::ErrorCode::SecurityKeyCanceled
+            | rbw::protocol::ErrorCode::Unsupported
+    )
+}
+
+// Tells the person at the terminal why the login goes on without the key,
+// when the key was asked.
+pub async fn skip(
+    sock: &mut crate::sock::Sock,
+    error: &anyhow::Error,
+) -> anyhow::Result<()> {
+    if rbw::error::code(error) == rbw::protocol::ErrorCode::Unsupported {
+        return Ok(());
+    }
+    sock.send(&rbw::protocol::Response::Progress {
+        message: format!("{error}; trying another two-step login method."),
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use rbw::protocol::ErrorCode;
+
+    #[test]
+    fn a_login_goes_on_without_a_key_that_nobody_used() {
+        for (code, skippable) in [
+            (ErrorCode::SecurityKeyTimeout, true),
+            (ErrorCode::SecurityKeyCanceled, true),
+            (ErrorCode::Unsupported, true),
+            (ErrorCode::SecurityKeyPinRequired, false),
+            (
+                ErrorCode::SecurityKeyPinIncorrect { retries: Some(2) },
+                false,
+            ),
+            (ErrorCode::SecurityKeyBlocked, false),
+            (ErrorCode::SecurityKeyNotRegistered, false),
+            (ErrorCode::IncorrectCode, false),
+            (ErrorCode::Other, false),
+        ] {
+            let error = rbw::error::coded(code.clone(), "failed");
+            assert_eq!(super::skippable(&error), skippable, "{code:?}");
+        }
+        assert!(!super::skippable(&anyhow::anyhow!("network")));
+    }
+}

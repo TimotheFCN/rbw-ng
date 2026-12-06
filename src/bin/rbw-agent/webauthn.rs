@@ -397,9 +397,12 @@ pub async fn login(
     challenge: Option<&serde_json::Value>,
     pin: Pin<'_>,
 ) -> anyhow::Result<rbw::actions::LoginTokens> {
-    let challenge = challenge.context(
-        "the server offered a security key without a WebAuthn challenge",
-    )?;
+    let challenge = challenge.ok_or_else(|| {
+        coded(
+            ErrorCode::Unsupported,
+            "the server offered a security key without a WebAuthn challenge",
+        )
+    })?;
     let ui_url = rbw::config::Config::load_async().await?.ui_url();
     let assertion = sign(sock, &ui_url, challenge, pin).await?;
     rbw::actions::login(

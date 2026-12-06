@@ -177,83 +177,94 @@ pub async fn login(
                 }) => {
                     // a security key comes after the codes typed at once,
                     // since waiting for one that isn't plugged in takes a
-                    // while, and before an emailed code
-                    let supported_types = vec![
+                    // while, and before an emailed code, which is where the
+                    // login goes on when no key answers
+                    let mut offered = [
                         rbw::api::TwoFactorProviderType::Authenticator,
                         rbw::api::TwoFactorProviderType::Yubikey,
-                        #[cfg(feature = "fido2")]
                         rbw::api::TwoFactorProviderType::WebAuthn,
                         rbw::api::TwoFactorProviderType::Email,
-                    ];
-
-                    for provider in supported_types {
-                        if providers.contains(&provider) {
-                            if provider
-                                == rbw::api::TwoFactorProviderType::Email
+                    ]
+                    .into_iter()
+                    .filter(|provider| providers.contains(provider))
+                    .peekable();
+                    while let Some(provider) = offered.next() {
+                        if provider == rbw::api::TwoFactorProviderType::Email
+                        {
+                            if let Some(sso_email_2fa_session_token) =
+                                &sso_email_2fa_session_token
                             {
-                                if let Some(sso_email_2fa_session_token) =
-                                    sso_email_2fa_session_token
-                                {
-                                    rbw::actions::send_two_factor_email(
-                                        &email,
-                                        &sso_email_2fa_session_token,
-                                    )
-                                    .await?;
-                                }
+                                rbw::actions::send_two_factor_email(
+                                    &email,
+                                    sso_email_2fa_session_token,
+                                )
+                                .await?;
                             }
-                            let (
-                                access_token,
-                                refresh_token,
-                                kdf,
-                                iterations,
-                                memory,
-                                parallelism,
-                                protected_key,
-                            ) = match provider {
-                                rbw::api::TwoFactorProviderType::WebAuthn => {
-                                    crate::security_key::login(
-                                        sock,
-                                        &email,
-                                        password.clone(),
-                                        webauthn.as_ref(),
-                                        crate::security_key::Pin::Ask {
-                                            pinentry: config_pinentry()
-                                                .await?,
-                                            environment,
-                                        },
-                                    )
-                                    .await?
-                                }
-                                _ => {
-                                    login_with_code(
-                                        environment,
-                                        &email,
-                                        password.clone(),
-                                        CodePrompt::TwoFactor(provider),
-                                    )
-                                    .await?
-                                }
-                            };
-                            login_success(
-                                state.clone(),
-                                access_token,
-                                refresh_token,
-                                kdf,
-                                iterations,
-                                memory,
-                                parallelism,
-                                protected_key,
-                                password,
-                                db,
-                                email,
-                            )
-                            .await?;
-                            break 'attempts;
                         }
+                        let tokens = if provider
+                            == rbw::api::TwoFactorProviderType::WebAuthn
+                        {
+                            match crate::security_key::login(
+                                sock,
+                                &email,
+                                password.clone(),
+                                webauthn.as_ref(),
+                                crate::security_key::Pin::Ask {
+                                    pinentry: config_pinentry().await?,
+                                    environment,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(tokens) => tokens,
+                                Err(e)
+                                    if offered.peek().is_some()
+                                        && crate::security_key::skippable(
+                                            &e,
+                                        ) =>
+                                {
+                                    crate::security_key::skip(sock, &e)
+                                        .await?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            login_with_code(
+                                environment,
+                                &email,
+                                password.clone(),
+                                CodePrompt::TwoFactor(provider),
+                            )
+                            .await?
+                        };
+                        let (
+                            access_token,
+                            refresh_token,
+                            kdf,
+                            iterations,
+                            memory,
+                            parallelism,
+                            protected_key,
+                        ) = tokens;
+                        login_success(
+                            state.clone(),
+                            access_token,
+                            refresh_token,
+                            kdf,
+                            iterations,
+                            memory,
+                            parallelism,
+                            protected_key,
+                            password,
+                            db,
+                            email,
+                        )
+                        .await?;
+                        break 'attempts;
                     }
                     return Err(anyhow::anyhow!(
-                        "unsupported two factor methods: {providers:?}{}",
-                        crate::scripted::security_key_hint(&providers)
+                        "unsupported two factor methods: {providers:?}"
                     ));
                 }
                 Err(rbw::error::Error::IncorrectPassword { message }) => {

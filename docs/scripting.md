@@ -152,7 +152,9 @@ to always.
 Security keys need an `rbw` built with the `fido2` feature, which the macOS
 release archives have and the Linux ones don't. Without it, `methods` never
 lists `7`, an account whose only second step is a security key fails with
-`two_step_unsupported`, and `--method 7` with `unsupported`.
+`two_step_unsupported`, and `--method 7` with `unsupported`. A server that
+offers a security key without a challenge to sign fails with `unsupported`
+too.
 
 The key signs for the web vault, at `ui_url`: `base_url` unless set, or
 Bitwarden's web vault. A browser makes sure that a page only asks a key to
