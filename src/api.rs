@@ -1302,11 +1302,13 @@ pub struct CollectionChange<'a> {
 }
 
 // Whether the server's copy of a cipher is in other collections than those
-// the last sync saw, among those the account can write in: some servers
-// leave the read-only ones out of a cipher's collectionIds. A change of
-// collections doesn't move a cipher's revision date on Vaultwarden, so this
-// is what tells that another change came first. A copy that doesn't say
-// which collections the cipher is in can't tell it, and fails.
+// the last sync saw. A change of collections doesn't move a cipher's
+// revision date on Vaultwarden, so this is what tells that another change
+// came first. Any collection the cipher wasn't in is a change, also one
+// made since the sync; some servers leave read-only collections out of a
+// cipher's collectionIds, so only the writable ones it was in must still be
+// there. A copy that doesn't say which collections the cipher is in can't
+// tell it, and fails.
 fn collections_changed(
     server: &serde_json::Value,
     change: CollectionChange,
@@ -1316,24 +1318,23 @@ fn collections_changed(
         .and_then(|server| get_ignore_case(server, "collectionIds"))
         .and_then(serde_json::Value::as_array)
         .ok_or(Error::CollectionsUnknown)?;
-    let writable: std::collections::HashSet<_> = change
-        .writable
-        .iter()
-        .map(|id| id.to_ascii_lowercase())
-        .collect();
-    let on_server: std::collections::HashSet<_> = on_server
+    let lowercase = |ids: &[String]| -> std::collections::HashSet<String> {
+        ids.iter().map(|id| id.to_ascii_lowercase()).collect()
+    };
+    let (writable, known) =
+        (lowercase(change.writable), lowercase(change.known));
+    // an id that isn't a string can't be compared
+    let Some(on_server): Option<std::collections::HashSet<_>> = on_server
         .iter()
         .map(|id| id.as_str().map(str::to_ascii_lowercase))
-        .filter(|id| id.as_ref().is_none_or(|id| writable.contains(id)))
-        .collect();
-    let known: std::collections::HashSet<_> = change
-        .known
-        .iter()
-        .map(|id| id.to_ascii_lowercase())
-        .filter(|id| writable.contains(id))
-        .map(Some)
-        .collect();
-    Ok(on_server != known)
+        .collect()
+    else {
+        return Ok(true);
+    };
+    Ok(on_server.iter().any(|id| !known.contains(id))
+        || known
+            .iter()
+            .any(|id| writable.contains(id) && !on_server.contains(id)))
 }
 
 // Where a new cipher goes when it isn't the account's own: an organization,
@@ -3617,6 +3618,16 @@ mod tests {
         ));
         assert!(changed(&server(&["c1", "c3"]), change));
         assert!(changed(&server(&["c1", "c2", "c4"]), change));
+        // a collection made since the sync
+        assert!(changed(&server(&["c1", "c2", "c9"]), change));
+        // the read-only one, which the sync didn't see it in
+        let known = strings(&["c1", "c2"]);
+        let change = CollectionChange {
+            known: &known,
+            ..change
+        };
+        assert!(!changed(&server(&["c1", "c2"]), change));
+        assert!(changed(&server(&["c1", "c2", "c3"]), change));
         assert!(changed(&server(&[]), change));
         assert!(changed(
             &serde_json::json!({ "collectionIds": ["c1", "c2", 2] }),
