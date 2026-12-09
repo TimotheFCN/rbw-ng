@@ -7,7 +7,7 @@ without the master password. Each call is a short-lived `rbw` process, but the
 vault stays unlocked in `rbw-agent` between calls, so a call costs a request to
 the agent instead of a key derivation or a fresh decryption of the vault.
 
-`tools/scripting-check` runs everything below against a real server.
+`tools/scripting-check` exercises the scripting interface against a real server.
 
 ## Without a terminal
 
@@ -48,7 +48,7 @@ The message is for people and can change. Some codes carry more:
 | `registration_required` | the server wants this device registered with the account's API key first |
 | `incorrect_code` | the two-step or new device code is wrong |
 | `two_step_unsupported` | none of the account's two-step methods are supported |
-| `session_invalid` | `RBW_SESSION` no longer unlocks the vault |
+| `session_invalid` | `RBW_SESSION` no longer unlocks the vault, or the server rejected the cached login during device unlock |
 | `touch_id_canceled` | the person canceled Touch ID |
 | `touch_id_unavailable` | Touch ID can't unlock the vault now |
 | `security_key_pin_required` | the security key asks for its PIN |
@@ -202,6 +202,30 @@ On a Mac with `touch_id_unlock` on, `rbw unlock --touch-id` unlocks with
 Touch ID only. It fails with `touch_id_unavailable` when Touch ID can't
 unlock, because the vault wasn't unlocked with the master password since the
 agent started, and with `touch_id_canceled` when the person cancels.
+
+### Device approval
+
+```sh
+rbw unlock --device
+```
+
+This uses the Bitwarden and Vaultwarden Log in with Device API. Start with a
+normally logged-in, synced rbw profile and an official Bitwarden app that can
+approve requests for the same account. Compare the fingerprint on stderr with
+the one on the approving device before approving. The requesting machine can
+be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
+push; where supported, you can also open pending requests in the approving
+app directly.
+
+The command uses the existing session and cannot start a login or refresh its
+tokens. If the cached access token has expired, run `rbw sync` separately before
+trying again. `--device` works with `RBW_NONINTERACTIVE=1`, prints progress to
+stderr, and produces no stdout or session key. If JSON errors are enabled, the
+last line on stderr after any progress is the JSON error. The command times
+out after 15 minutes. To cancel, end the `rbw unlock --device` process or run
+`rbw lock`. Entries that ask for the master password still require it.
+
+### Session keys
 
 A session works like `BW_SESSION`, but neither half opens the vault alone.
 The agent encrypts the vault key with the random session key and keeps only

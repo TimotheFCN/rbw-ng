@@ -155,8 +155,9 @@ pub fn unlock(
     password_stdin: bool,
     session: bool,
     touch_id: bool,
+    device: bool,
 ) -> anyhow::Result<()> {
-    if touch_id {
+    if touch_id || device {
         if password_stdin || session {
             anyhow::bail!(
                 "--touch-id can't go with --password-stdin or --session"
@@ -166,7 +167,11 @@ pub fn unlock(
         if !logged_in() {
             return Err(coded(ErrorCode::NotLoggedIn, "not logged in"));
         }
-        return crate::actions::unlock_touch_id();
+        return if device {
+            crate::actions::unlock_device()
+        } else {
+            crate::actions::unlock_touch_id()
+        };
     }
     if !password_stdin {
         if session {

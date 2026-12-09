@@ -44,7 +44,6 @@ impl Sock {
     // Returns once the client hangs up, such as a program that gave up
     // waiting. A client sends nothing after its request, so whatever else
     // comes is dropped.
-    #[cfg(feature = "fido2")]
     pub async fn closed(&self) {
         let Self(sock) = self;
         let mut byte = [0; 1];
@@ -189,7 +188,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fido2")]
     #[tokio::test]
     async fn a_client_that_hangs_up_is_noticed() {
         use tokio::io::AsyncWriteExt as _;

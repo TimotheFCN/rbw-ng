@@ -267,6 +267,7 @@ pub enum Action {
     // Unlock with Touch ID only, failing instead of asking for the master
     // password
     UnlockTouchId,
+    UnlockDevice,
     // Let the protected values of an entry with master password reprompt
     // be decrypted for a while, once the master password checks out: the
     // one given, or the one pinentry asks for without it

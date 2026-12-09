@@ -1629,9 +1629,20 @@ impl Client {
                 return Ok(client);
             }
         }
+        let client = self.build_async_client(self.redirect_policy()).await?;
+        if reuse {
+            lock_clients().put(self, client.clone());
+        }
+        Ok(client)
+    }
+
+    async fn build_async_client(
+        &self,
+        redirect: reqwest::redirect::Policy,
+    ) -> Result<reqwest::Client> {
         let mut builder = reqwest::Client::builder()
             .user_agent(Self::user_agent())
-            .redirect(self.redirect_policy())
+            .redirect(redirect)
             .default_headers(self.default_headers())
             .connect_timeout(CONNECT_TIMEOUT)
             // a server that stops answering, but not a large vault on a
@@ -1653,13 +1664,24 @@ impl Client {
             })?;
             builder = builder.identity(Self::client_identity(&buf)?);
         }
-        let client = builder
+        builder
             .build()
-            .map_err(|e| Error::CreateReqwestClient { source: e })?;
-        if reuse {
-            lock_clients().put(self, client.clone());
-        }
-        Ok(client)
+            .map_err(|e| Error::CreateReqwestClient { source: e })
+    }
+
+    pub async fn device_approval_client(
+        &self,
+        device_id: &str,
+    ) -> Result<crate::device_approval::Client> {
+        // The response URL contains an access code.
+        let http = self
+            .build_async_client(reqwest::redirect::Policy::none())
+            .await?;
+        Ok(crate::device_approval::Client::new(
+            http,
+            self.base_url.clone(),
+            device_id,
+        ))
     }
 
     // The blocking requests (add, edit, remove and folders) need the same

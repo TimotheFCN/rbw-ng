@@ -7,6 +7,7 @@ mod agent;
 mod biometric;
 mod daemon;
 mod debugger;
+mod device_approval;
 mod notifications;
 mod peer;
 #[cfg(target_os = "macos")]
@@ -62,6 +63,7 @@ async fn tokio_main(
             master_password_reprompt: None,
             unlocked_entries: std::collections::HashMap::new(),
             unlock_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            device_approval_revoked: tokio::sync::watch::Sender::new(()),
             sync_flight: std::sync::Arc::default(),
             #[cfg(target_os = "macos")]
             touch_id_unlock: config.touch_id_unlock,

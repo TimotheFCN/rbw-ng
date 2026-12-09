@@ -723,6 +723,7 @@ pub async fn reload_config(
     // the next request makes a client with the settings as they are now
     rbw::api::forget_clients();
     let mut state = state.lock().await;
+    state.device_approval_revoked.send_replace(());
     state.timeout_duration =
         std::time::Duration::from_secs(config.lock_timeout);
     if !state.needs_unlock() {
@@ -870,8 +871,7 @@ pub async fn unlock_success(
     };
 
     let mut state = state.lock().await;
-    state.priv_key = Some(keys);
-    state.org_keys = Some(org_keys);
+    state.set_unlocked(keys, org_keys);
     #[cfg(target_os = "macos")]
     {
         state.biometric_unlock = biometric_unlock;
@@ -917,8 +917,7 @@ async fn set_biometric_unlocked(
     if !is_current_session {
         return false;
     }
-    state.priv_key = Some(keys);
-    state.org_keys = Some(org_keys);
+    state.set_unlocked(keys, org_keys);
     true
 }
 
