@@ -64,6 +64,14 @@
   the entry, instead of before anything else, so that a password that
   wasn't saved is never shown.
 
+### Fixed
+
+* On macOS, `rbw` finds the agent from a shell that sets a `TMPDIR` of its
+  own. The agent's socket was under `TMPDIR`, so `rbw` started a second agent
+  there, which asked for the master password again and kept running after
+  the shell closed. The socket is now under the per-user temporary folder
+  that launchd gives the login.
+
 ## [1.20.0] - 2026-12-01
 
 ### Added
