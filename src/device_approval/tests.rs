@@ -9,6 +9,8 @@ use axum::{
 use pkcs8::{DecodePublicKey as _, EncodePrivateKey as _};
 use serde_json::{json, Value};
 
+use crate::error::code;
+
 use super::*;
 
 #[test]
@@ -73,7 +75,7 @@ fn approved_keys_unlock_personal_and_organization_data() {
     )]);
     let mut response = Response {
         id: String::new(),
-        request_approved: true,
+        request_approved: Some(true),
         response_date: Some("now".to_string()),
         key: None,
         master_password_hash: None,
@@ -136,6 +138,10 @@ async fn wire_format_and_poll_outcomes() {
         ),
         (
             StatusCode::OK,
+            json!({"id": id.to_string(), "requestApproved": null}),
+        ),
+        (
+            StatusCode::OK,
             json!({"id": id.to_string(), "requestApproved": true, "responseDate": "now", "key": "encrypted"}),
         ),
         (
@@ -144,6 +150,7 @@ async fn wire_format_and_poll_outcomes() {
         ),
         (StatusCode::BAD_REQUEST, json!({"error": "test-code"})),
         (StatusCode::NOT_FOUND, json!({})),
+        (StatusCode::GONE, json!({})),
         (StatusCode::TOO_MANY_REQUESTS, json!({"error": "test-code"})),
         (
             StatusCode::OK,
@@ -157,8 +164,11 @@ async fn wire_format_and_poll_outcomes() {
     let replies = std::sync::Arc::new(replies);
     let router = Router::new()
         .route("/api/accounts/profile", get(|headers: HeaderMap| async move {
-            assert_eq!(headers["authorization"], "Bearer cached-access");
-            Json(json!({"id": "user-id", "email": "Me@example.com"}))
+            if headers["authorization"] == "Bearer cached-access" {
+                (StatusCode::OK, Json(json!({"id": "user-id", "email": "Me@example.com"})))
+            } else {
+                (StatusCode::UNAUTHORIZED, Json(json!({})))
+            }
         }))
         .route("/api/auth-requests", post(move |headers: HeaderMap, Json(body): Json<Value>| {
             assert_eq!(headers["device-type"], "8");
@@ -201,6 +211,11 @@ async fn wire_format_and_poll_outcomes() {
         .check_session("cached-access", "wrong-user", "me@example.com")
         .await
         .is_err());
+    let error = client
+        .check_session("expired-access", "user-id", "me@example.com")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), ErrorCode::DeviceApprovalSessionInvalid);
     assert_eq!(
         client
             .start(&request, "me@example.com", public_key.as_bytes())
@@ -209,18 +224,21 @@ async fn wire_format_and_poll_outcomes() {
         id,
     );
     assert!(client.poll(&request, id).await.unwrap().is_none());
+    assert!(client.poll(&request, id).await.unwrap().is_none());
     assert!(client.poll(&request, id).await.unwrap().is_some());
-    for message in [
-        "denied",
-        "no longer available",
-        "no longer available",
-        "rate limited",
-        "does not match",
-        "incomplete",
+    for (message, expected_code) in [
+        ("denied", ErrorCode::DeviceApprovalDenied),
+        ("no longer available", ErrorCode::DeviceApprovalDenied),
+        ("no longer available", ErrorCode::DeviceApprovalDenied),
+        ("expired", ErrorCode::DeviceApprovalExpired),
+        ("rate limited", ErrorCode::Server { status: Some(429) }),
+        ("does not match", ErrorCode::Other),
+        ("incomplete", ErrorCode::Other),
     ] {
         let Err(error) = client.poll(&request, id).await else {
             panic!("unexpected approval")
         };
+        assert_eq!(code(&error), expected_code);
         let error = format!("{error:#}");
         assert!(error.contains(message), "{error}");
         assert!(!error.contains("test-code"));

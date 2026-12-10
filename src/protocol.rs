@@ -345,6 +345,10 @@ pub enum ErrorCode {
     IncorrectCode,
     TwoStepUnsupported,
     SessionInvalid,
+    DeviceApprovalDenied,
+    DeviceApprovalExpired,
+    DeviceApprovalCanceled,
+    DeviceApprovalSessionInvalid,
     TouchIdCanceled,
     TouchIdUnavailable,
     // the security key asks for its PIN, and the login has none

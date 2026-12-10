@@ -48,7 +48,11 @@ The message is for people and can change. Some codes carry more:
 | `registration_required` | the server wants this device registered with the account's API key first |
 | `incorrect_code` | the two-step or new device code is wrong |
 | `two_step_unsupported` | none of the account's two-step methods are supported |
-| `session_invalid` | `RBW_SESSION` no longer unlocks the vault, or the server rejected the cached login during device unlock |
+| `session_invalid` | `RBW_SESSION` no longer unlocks the vault |
+| `device_approval_denied` | the other device denied the request, or the server no longer has it and does not say why |
+| `device_approval_expired` | the device approval request timed out |
+| `device_approval_canceled` | the request was canceled locally, for example by `rbw lock` or a profile change |
+| `device_approval_session_invalid` | the server rejected the cached login and it could not be refreshed; run `rbw login` |
 | `touch_id_canceled` | the person canceled Touch ID |
 | `touch_id_unavailable` | Touch ID can't unlock the vault now |
 | `security_key_pin_required` | the security key asks for its PIN |
@@ -217,13 +221,15 @@ be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
 push; where supported, you can also open pending requests in the approving
 app directly.
 
-The command uses the existing session and cannot start a login or refresh its
-tokens. If the cached access token has expired, run `rbw sync` separately before
-trying again. `--device` works with `RBW_NONINTERACTIVE=1`, prints progress to
-stderr, and produces no stdout or session key. If JSON errors are enabled, the
-last line on stderr after any progress is the JSON error. The command times
-out after 15 minutes. To cancel, end the `rbw unlock --device` process or run
-`rbw lock`. Entries that ask for the master password still require it.
+The command uses the existing login and refreshes it if the access token has
+expired. It cannot log in from scratch. `--device` works with
+`RBW_NONINTERACTIVE=1`, prints progress to stderr, and produces no stdout or
+session key. If JSON errors are enabled, the last line on stderr after any
+progress is the JSON error. It checks for approval every 20 seconds and
+retries rate limits and temporary network failures until its 15-minute
+deadline. Password unlock remains available while it waits. To cancel, end
+the `rbw unlock --device` process or run `rbw lock`. Entries that ask for
+the master password still require it.
 
 ### Session keys
 

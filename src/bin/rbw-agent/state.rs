@@ -81,6 +81,7 @@ pub struct State {
     // last read
     pub unlocked_entries: std::collections::HashMap<String, LastUse>,
     pub unlock_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub device_approval_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub device_approval_revoked: tokio::sync::watch::Sender<()>,
     pub sync_flight: std::sync::Arc<SyncFlight>,
     #[cfg(target_os = "macos")]
@@ -127,6 +128,8 @@ impl State {
         keys: rbw::locked::Keys,
         org_keys: std::collections::HashMap<String, rbw::locked::Keys>,
     ) {
+        // A different unlock method may have finished during device approval.
+        self.device_approval_revoked.send_replace(());
         self.priv_key = Some(keys);
         self.org_keys = Some(org_keys);
     }

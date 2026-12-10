@@ -25,7 +25,7 @@ pub struct Response {
     #[serde(alias = "Id")]
     id: String,
     #[serde(alias = "RequestApproved")]
-    request_approved: bool,
+    request_approved: Option<bool>,
     #[serde(alias = "ResponseDate")]
     response_date: Option<String>,
     #[serde(alias = "Key")]
@@ -70,8 +70,10 @@ impl Client {
             .await
             .map_err(network_error)?;
         if matches!(response.status().as_u16(), 401 | 403) {
-            return Err(coded(ErrorCode::SessionInvalid,
-                "device unlock requires a valid rbw session; run rbw sync first"));
+            return Err(coded(
+                ErrorCode::DeviceApprovalSessionInvalid,
+                "device unlock requires a valid rbw login",
+            ));
         }
         let profile: Profile = read_response(response).await?;
         anyhow::ensure!(
@@ -140,22 +142,36 @@ impl Client {
             .map_err(network_error)?;
         // Vaultwarden deletes denied requests and returns 400; Bitwarden
         // can report a denial with a response date or hide it behind 404.
-        if matches!(response.status().as_u16(), 400 | 404 | 410) {
-            anyhow::bail!("device approval was denied, expired, or is no longer available");
+        if matches!(response.status().as_u16(), 400 | 404) {
+            return Err(coded(
+                ErrorCode::DeviceApprovalDenied,
+                "device approval was denied or is no longer available",
+            ));
+        }
+        if response.status() == reqwest::StatusCode::GONE {
+            return Err(coded(
+                ErrorCode::DeviceApprovalExpired,
+                "device approval expired",
+            ));
         }
         let response: Response = read_response(response).await?;
         anyhow::ensure!(
             uuid::Uuid::parse_str(&response.id).ok() == Some(id),
             "device approval response does not match the request"
         );
-        if response.request_approved {
+        if response.request_approved == Some(true) {
             anyhow::ensure!(
                 response.response_date.is_some() && response.key.is_some(),
                 "incomplete device approval response"
             );
             Ok(Some(response))
-        } else if response.response_date.is_some() {
-            anyhow::bail!("device approval was denied")
+        } else if response.request_approved == Some(false)
+            && response.response_date.is_some()
+        {
+            Err(coded(
+                ErrorCode::DeviceApprovalDenied,
+                "device approval was denied",
+            ))
         } else {
             anyhow::ensure!(
                 response.key.is_none()
@@ -185,10 +201,13 @@ async fn read_response<T: serde::de::DeserializeOwned>(
         ));
     }
     // Never propagate server bodies or reqwest errors with secret URLs.
-    response
-        .json()
-        .await
-        .map_err(|_| anyhow::anyhow!("invalid device approval response"))
+    response.json().await.map_err(|error| {
+        if error.is_decode() {
+            anyhow::anyhow!("invalid device approval response")
+        } else {
+            network_error(error)
+        }
+    })
 }
 
 fn network_error(_: reqwest::Error) -> anyhow::Error {
