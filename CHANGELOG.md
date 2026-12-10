@@ -4,6 +4,13 @@
 
 ### Added
 
+* `rbw unlock --device` lets an already logged-in profile unlock after
+  approval in another Bitwarden app. Compare the request fingerprint shown
+  in the terminal before approving. The command can refresh an expired
+  login, works without a local GUI or master password prompt, and reports
+  separate scripting errors for denied, expired, and canceled requests. The
+  approval polling interval is configurable (20 seconds by default).
+
 * Security keys (FIDO2, or U2F for older keys) as the second step of a
   login, for accounts that have one. In a terminal, `rbw` asks to touch the
   key, and for its PIN through pinentry when the key wants one; an account

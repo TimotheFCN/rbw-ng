@@ -7,7 +7,7 @@ without the master password. Each call is a short-lived `rbw` process, but the
 vault stays unlocked in `rbw-agent` between calls, so a call costs a request to
 the agent instead of a key derivation or a fresh decryption of the vault.
 
-`tools/scripting-check` runs everything below against a real server.
+`tools/scripting-check` exercises the scripting interface against a real server.
 
 ## Without a terminal
 
@@ -49,6 +49,10 @@ The message is for people and can change. Some codes carry more:
 | `incorrect_code` | the two-step or new device code is wrong |
 | `two_step_unsupported` | none of the account's two-step methods are supported |
 | `session_invalid` | `RBW_SESSION` no longer unlocks the vault |
+| `device_approval_denied` | the other device denied the request, or the server no longer has it and does not say why |
+| `device_approval_expired` | the device approval request timed out |
+| `device_approval_canceled` | the request was canceled locally, for example by `rbw lock` or a profile change |
+| `device_approval_session_invalid` | the server rejected the cached login and it could not be refreshed; run `rbw login` |
 | `touch_id_canceled` | the person canceled Touch ID |
 | `touch_id_unavailable` | Touch ID can't unlock the vault now |
 | `security_key_pin_required` | the security key asks for its PIN |
@@ -203,6 +207,35 @@ Touch ID only. It fails with `touch_id_unavailable` when Touch ID can't
 unlock, because the vault wasn't unlocked with the master password since the
 agent started, and with `touch_id_canceled` when the person cancels.
 
+### Device approval
+
+```sh
+rbw unlock --device
+```
+
+This uses the Bitwarden and Vaultwarden Log in with Device API. Start with a
+normally logged-in, synced rbw profile and an official Bitwarden app that can
+approve requests for the same account. Compare the fingerprint on stderr with
+the one on the approving device before approving. The requesting machine can
+be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
+push; where supported, you can also open pending requests in the approving
+app directly.
+
+The command uses the existing login and refreshes it if the access token has
+expired. It cannot log in from scratch. `--device` works with
+`RBW_NONINTERACTIVE=1`, prints progress to stderr, and produces no stdout or
+session key. If JSON errors are enabled, the last line on stderr after any
+progress is the JSON error. It checks for approval every 20 seconds by
+default and retries rate limits and temporary network failures until its
+15-minute deadline. To change the interval for a profile, run
+`rbw config set device_approval_poll_interval SECONDS` with a positive
+integer shorter than the approval deadline. Shorter intervals can hit
+Vaultwarden's rate limit. Password unlock remains available while it
+waits. To cancel, end the `rbw unlock --device` process or run `rbw lock`.
+Entries that ask for the master password still require it.
+
+### Session keys
+
 A session works like `BW_SESSION`, but neither half opens the vault alone.
 The agent encrypts the vault key with the random session key and keeps only
 that encrypted copy, in the profile's data folder. Your program keeps the
@@ -221,9 +254,10 @@ After that, a command with the old key fails with `session_invalid`.
 
 `rbw config show` prints the profile's settings as JSON, and
 `rbw config set KEY VALUE` changes one. A change to `lock_timeout` (in
-seconds), `sync_interval`, `pinentry`, `pinentry_timeout`, `touch_id_unlock`
-or `ssh_confirm` applies to a running agent at once, without locking the
-vault; any other change stops the agent.
+seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
+`device_approval_poll_interval`, `touch_id_unlock` or `ssh_confirm` applies
+to a running agent at once, without locking the vault; any other change
+stops the agent.
 
 ## Status
 

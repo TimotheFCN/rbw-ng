@@ -636,7 +636,7 @@ fn api_client() -> Result<(crate::api::Client, crate::config::Config)> {
     Ok((client, config))
 }
 
-async fn api_client_async(
+pub async fn api_client_async(
 ) -> Result<(crate::api::Client, crate::config::Config)> {
     let config = crate::config::Config::load_async().await?;
     let client = crate::api::Client::new(

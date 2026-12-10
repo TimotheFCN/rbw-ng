@@ -279,6 +279,10 @@ pub fn unlock_touch_id() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::UnlockTouchId)
 }
 
+pub fn unlock_device() -> anyhow::Result<()> {
+    simple_action(rbw::protocol::Action::UnlockDevice)
+}
+
 // Whether the vault is unlocked, and whether Touch ID can unlock it.
 pub fn status() -> anyhow::Result<(bool, bool)> {
     status_from(connect()?)

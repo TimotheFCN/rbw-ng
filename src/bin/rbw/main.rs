@@ -105,6 +105,12 @@ enum Opt {
         touch_id: bool,
         #[arg(
             long,
+            conflicts_with_all = ["touch_id", "password_stdin", "session"],
+            help = "Unlock using approval on another Bitwarden device"
+        )]
+        device: bool,
+        #[arg(
+            long,
             help = "Print a session key that unlocks the vault again \
                 through RBW_SESSION"
         )]
@@ -899,7 +905,8 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             password_stdin,
             session,
             touch_id,
-        } => scripting::unlock(password_stdin, session, touch_id),
+            device,
+        } => scripting::unlock(password_stdin, session, touch_id, device),
         Opt::Status { json } => scripting::status(json),
         Opt::Item { item } => match item {
             Item::List { secrets, ty } => items::list(secrets, ty),

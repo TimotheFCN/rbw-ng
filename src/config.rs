@@ -1,6 +1,7 @@
 use crate::prelude::*;
 
 use std::io::{Read as _, Write as _};
+use std::num::NonZeroU64;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -21,6 +22,8 @@ pub struct Config {
     pub pinentry: String,
     #[serde(default = "default_pinentry_timeout")]
     pub pinentry_timeout: u64,
+    #[serde(default = "default_device_approval_poll_interval")]
+    pub device_approval_poll_interval: NonZeroU64,
     #[serde(default)]
     pub touch_id_unlock: bool,
     // Ask before every SSH agent signature. Read it with
@@ -58,6 +61,8 @@ impl Default for Config {
             sync_interval: default_sync_interval(),
             pinentry: default_pinentry(),
             pinentry_timeout: default_pinentry_timeout(),
+            device_approval_poll_interval:
+                default_device_approval_poll_interval(),
             touch_id_unlock: false,
             ssh_confirm: false,
             touch_id_ssh: false,
@@ -78,6 +83,11 @@ pub fn default_sync_interval() -> u64 {
 
 pub const fn default_pinentry_timeout() -> u64 {
     120
+}
+
+pub const fn default_device_approval_poll_interval() -> NonZeroU64 {
+    // Stay below Vaultwarden's anonymous burst limit for the full wait.
+    NonZeroU64::new(20).unwrap()
 }
 
 pub fn default_pinentry() -> String {
@@ -640,6 +650,20 @@ mod tests {
         assert!(!config.touch_id_ssh);
         assert!(!config.confirms_ssh_signatures());
         assert_eq!(config.pinentry_timeout, 120);
+    }
+
+    #[test]
+    fn device_approval_poll_interval_defaults_to_twenty_and_rejects_zero() {
+        let default: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.device_approval_poll_interval.get(), 20);
+        let custom: Config =
+            serde_json::from_str(r#"{"device_approval_poll_interval":5}"#)
+                .unwrap();
+        assert_eq!(custom.device_approval_poll_interval.get(), 5);
+        assert!(serde_json::from_str::<Config>(
+            r#"{"device_approval_poll_interval":0}"#
+        )
+        .is_err());
     }
 
     #[test]
