@@ -1236,6 +1236,11 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
                 .parse()
                 .context("failed to parse value for pinentry_timeout")?;
         }
+        "device_approval_poll_interval" => {
+            config.device_approval_poll_interval = value.parse().context(
+                "device_approval_poll_interval must be a positive number of seconds",
+            )?;
+        }
         "touch_id_unlock" => {
             let enabled = value
                 .parse()
@@ -1283,6 +1288,7 @@ const AGENT_SETTINGS: &[&str] = &[
     "sync_interval",
     "pinentry",
     "pinentry_timeout",
+    "device_approval_poll_interval",
     "touch_id_unlock",
     "ssh_confirm",
     "touch_id_ssh",
@@ -1319,6 +1325,10 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         "pinentry" => config.pinentry = rbw::config::default_pinentry(),
         "pinentry_timeout" => {
             config.pinentry_timeout = rbw::config::default_pinentry_timeout();
+        }
+        "device_approval_poll_interval" => {
+            config.device_approval_poll_interval =
+                rbw::config::default_device_approval_poll_interval();
         }
         "touch_id_unlock" => config.touch_id_unlock = false,
         "ssh_confirm" | "touch_id_ssh" => config.set_ssh_confirm(false),

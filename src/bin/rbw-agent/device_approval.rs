@@ -17,8 +17,6 @@ use tokio::{
 
 use crate::{sock::Sock, state::State};
 
-// Stay below Vaultwarden's default anonymous burst of 50 for the whole wait.
-const POLL_INTERVAL: Duration = Duration::from_secs(20);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 pub async fn unlock(
@@ -117,10 +115,12 @@ pub async fn unlock(
     .await
     .map_err(|_| expired())??;
 
+    let poll_interval =
+        Duration::from_secs(config.device_approval_poll_interval.get());
     let generation = revoked.clone();
     while_pending(sock, &mut revoked, deadline, async {
         let response = loop {
-            tokio::time::sleep(POLL_INTERVAL).await;
+            tokio::time::sleep(poll_interval).await;
             match client.poll(&request, id).await {
                 Ok(Some(response)) => break response,
                 Ok(None) => {}

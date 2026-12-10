@@ -225,11 +225,14 @@ The command uses the existing login and refreshes it if the access token has
 expired. It cannot log in from scratch. `--device` works with
 `RBW_NONINTERACTIVE=1`, prints progress to stderr, and produces no stdout or
 session key. If JSON errors are enabled, the last line on stderr after any
-progress is the JSON error. It checks for approval every 20 seconds and
-retries rate limits and temporary network failures until its 15-minute
-deadline. Password unlock remains available while it waits. To cancel, end
-the `rbw unlock --device` process or run `rbw lock`. Entries that ask for
-the master password still require it.
+progress is the JSON error. It checks for approval every 20 seconds by
+default and retries rate limits and temporary network failures until its
+15-minute deadline. To change the interval for a profile, run
+`rbw config set device_approval_poll_interval SECONDS` with a positive
+integer shorter than the approval deadline. Shorter intervals can hit
+Vaultwarden's rate limit. Password unlock remains available while it
+waits. To cancel, end the `rbw unlock --device` process or run `rbw lock`.
+Entries that ask for the master password still require it.
 
 ### Session keys
 
@@ -251,9 +254,10 @@ After that, a command with the old key fails with `session_invalid`.
 
 `rbw config show` prints the profile's settings as JSON, and
 `rbw config set KEY VALUE` changes one. A change to `lock_timeout` (in
-seconds), `sync_interval`, `pinentry`, `pinentry_timeout`, `touch_id_unlock`
-or `ssh_confirm` applies to a running agent at once, without locking the
-vault; any other change stops the agent.
+seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
+`device_approval_poll_interval`, `touch_id_unlock` or `ssh_confirm` applies
+to a running agent at once, without locking the vault; any other change
+stops the agent.
 
 ## Status
 
