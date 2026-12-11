@@ -268,6 +268,7 @@ pub enum Action {
     // password
     UnlockTouchId,
     UnlockDevice,
+    SshApproval,
     // Let the protected values of an entry with master password reprompt
     // be decrypted for a while, once the master password checks out: the
     // one given, or the one pinentry asks for without it
@@ -396,6 +397,9 @@ pub enum ErrorCode {
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Response {
+    SshApproval {
+        fingerprint: String,
+    },
     Ack,
     // a line for the person at the terminal while the request goes on, such
     // as to touch the security key

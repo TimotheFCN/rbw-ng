@@ -462,7 +462,7 @@ pub async fn login_success(
     Ok(())
 }
 
-async fn unlock_state(
+pub async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
@@ -737,6 +737,7 @@ pub async fn reload_config(
         state.sync_timeout.clear();
     }
     state.ssh_confirm = config.confirms_ssh_signatures();
+    state.ssh_unlock_with_device = config.ssh_unlock_with_device;
     #[cfg(target_os = "macos")]
     {
         state.touch_id_unlock = config.touch_id_unlock;
@@ -1624,15 +1625,8 @@ pub async fn subscribe_to_notifications(
 
 pub async fn get_ssh_public_keys(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<Vec<ssh_agent_lib::proto::Identity>> {
-    let environment = {
-        let mut state = state.lock().await;
-        state.lock_if_expired();
-        state.set_timeout();
-        state.last_environment().clone()
-    };
-    unlock_state(state.clone(), &environment).await?;
-
     let db = load_db().await?;
     let mut identities = Vec::new();
 
@@ -1651,7 +1645,7 @@ pub async fn get_ssh_public_keys(
         // one broken entry should not hide every other key
         let plaintext = match decrypt_cipher(
             state.clone(),
-            &environment,
+            environment,
             encrypted,
             entry.key.as_deref(),
             entry.org_id.as_deref(),
@@ -1686,7 +1680,7 @@ pub async fn get_ssh_public_keys(
         let comment = if public_key.comment().is_empty() {
             decrypt_cipher(
                 state.clone(),
-                &environment,
+                environment,
                 &entry.name,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
@@ -1708,16 +1702,9 @@ pub async fn get_ssh_public_keys(
 
 pub async fn find_ssh_private_key(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
     request_public_key: ssh_agent_lib::ssh_key::PublicKey,
 ) -> anyhow::Result<(String, ssh_agent_lib::ssh_key::PrivateKey)> {
-    let environment = {
-        let mut state = state.lock().await;
-        state.lock_if_expired();
-        state.set_timeout();
-        state.last_environment().clone()
-    };
-    unlock_state(state.clone(), &environment).await?;
-
     let request_bytes = request_public_key.to_bytes();
 
     let db = load_db().await?;
@@ -1739,7 +1726,7 @@ pub async fn find_ssh_private_key(
             // missing, should not stop the search for the requested key
             let public_key_plaintext = match decrypt_cipher(
                 state.clone(),
-                &environment,
+                environment,
                 public_key_enc,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
@@ -1774,7 +1761,7 @@ pub async fn find_ssh_private_key(
 
                 let private_key_plaintext = decrypt_cipher(
                     state.clone(),
-                    &environment,
+                    environment,
                     private_key_enc,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
@@ -1788,7 +1775,7 @@ pub async fn find_ssh_private_key(
                     .map_err(anyhow::Error::new)?;
                 let name = decrypt_cipher(
                     state.clone(),
-                    &environment,
+                    environment,
                     &entry.name,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),

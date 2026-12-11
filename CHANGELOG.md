@@ -11,6 +11,11 @@
   separate scripting errors for denied, expired, and canceled requests. The
   approval polling interval is configurable (20 seconds by default).
 
+* `rbw config set ssh_unlock_with_device true` lets key listing and signing
+  requests unlock the vault through device approval, including on headless
+  systems. The fingerprint appears in the requesting terminal on Linux,
+  or a tool can read it with `rbw ssh-agent approval`.
+
 * Security keys (FIDO2, or U2F for older keys) as the second step of a
   login, for accounts that have one. In a terminal, `rbw` asks to touch the
   key, and for its PIN through pinentry when the key wants one; an account

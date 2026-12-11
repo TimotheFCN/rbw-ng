@@ -30,6 +30,8 @@ pub struct Config {
     // confirms_ssh_signatures(), which honours touch_id_ssh too.
     #[serde(default)]
     pub ssh_confirm: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ssh_unlock_with_device: bool,
     // The macOS-only name of ssh_confirm in 1.17.0, still read so those
     // configs keep asking. `rbw config` keeps it equal to ssh_confirm, so
     // that going back to 1.17.0, which only knows this key, keeps asking
@@ -65,6 +67,7 @@ impl Default for Config {
                 default_device_approval_poll_interval(),
             touch_id_unlock: false,
             ssh_confirm: false,
+            ssh_unlock_with_device: false,
             touch_id_ssh: false,
             client_cert_path: None,
             device_id: None,

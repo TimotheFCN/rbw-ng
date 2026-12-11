@@ -750,6 +750,10 @@ enum SshAgent {
     },
     #[command(about = "Print the path of the agent's SSH socket")]
     Socket,
+    #[command(
+        about = "Print the fingerprint of a pending SSH agent device approval"
+    )]
+    Approval,
 }
 
 impl SshAgent {
@@ -759,6 +763,7 @@ impl SshAgent {
             Self::Uninstall => "uninstall",
             Self::Status { .. } => "status",
             Self::Socket => "socket",
+            Self::Approval => "approval",
         }
         .to_string()
     }
@@ -1131,6 +1136,11 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             SshAgent::Status { json } => service::status(json),
             SshAgent::Socket => {
                 service::socket();
+                Ok(())
+            }
+            SshAgent::Approval => {
+                let fingerprint = actions::ssh_approval()?;
+                println!("Device approval fingerprint: {fingerprint}");
                 Ok(())
             }
         },
