@@ -1,3 +1,5 @@
+use std::os::fd::{AsFd as _, OwnedFd};
+
 use signature::{RandomizedSigner as _, SignatureEncoding as _, Signer as _};
 
 const SSH_AGENT_RSA_SHA2_256: u32 = 2;
@@ -57,6 +59,9 @@ impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
         SshSession {
             state: self.state.clone(),
             peer: crate::peer::describe(socket),
+            socket: socket.as_fd().try_clone_to_owned(),
+            #[cfg(target_os = "linux")]
+            pid: socket.peer_cred().ok().and_then(|cred| cred.pid()),
         }
     }
 }
@@ -74,9 +79,53 @@ pub struct SshSession {
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     // Who is asking, for the confirmation prompt.
     peer: String,
+    socket: std::io::Result<OwnedFd>,
+    #[cfg(target_os = "linux")]
+    pid: Option<libc::pid_t>,
 }
 
 impl SshSession {
+    async fn unlock_if_needed(
+        &self,
+    ) -> anyhow::Result<rbw::protocol::Environment> {
+        let (locked, use_device, environment) = {
+            let mut state = self.state.lock().await;
+            state.lock_if_expired();
+            let locked = state.needs_unlock();
+            let use_device = state.ssh_unlock_with_device;
+            if !locked || !use_device {
+                state.set_timeout();
+            }
+            (locked, use_device, state.last_environment().clone())
+        };
+        if locked {
+            if use_device {
+                let socket = self.socket.as_ref().map_err(|error| {
+                    anyhow::anyhow!(
+                        "could not monitor the SSH agent connection: {error}"
+                    )
+                })?;
+                #[cfg(target_os = "linux")]
+                let terminal = self.pid.and_then(crate::peer::terminal);
+                #[cfg(not(target_os = "linux"))]
+                let terminal = None;
+                crate::device_approval::unlock_ssh(
+                    socket,
+                    terminal,
+                    &self.state,
+                )
+                .await?;
+            } else {
+                crate::actions::unlock_state(
+                    self.state.clone(),
+                    &environment,
+                )
+                .await?;
+            }
+        }
+        Ok(environment)
+    }
+
     // With ssh_confirm on, asks the person to approve the signature: Touch
     // ID, an Apple Watch or the login password on macOS, a pinentry dialog
     // elsewhere. Anything but an approval refuses the signature.
@@ -186,7 +235,16 @@ impl ssh_agent_lib::agent::Session for SshSession {
         Vec<ssh_agent_lib::proto::Identity>,
         ssh_agent_lib::error::AgentError,
     > {
-        match crate::actions::get_ssh_public_keys(self.state.clone()).await {
+        let result = async {
+            let environment = self.unlock_if_needed().await?;
+            crate::actions::get_ssh_public_keys(
+                self.state.clone(),
+                &environment,
+            )
+            .await
+        }
+        .await;
+        match result {
             Ok(identities) => Ok(identities),
             Err(e) => {
                 // ssh only says "agent refused operation", so say here why.
@@ -215,12 +273,17 @@ impl ssh_agent_lib::agent::Session for SshSession {
         let pubkey =
             ssh_agent_lib::ssh_key::PublicKey::new(request.pubkey, "");
 
-        let (key_name, private_key) =
-            crate::actions::find_ssh_private_key(self.state.clone(), pubkey)
-                .await
-                .map_err(|e| {
-                    ssh_agent_lib::error::AgentError::Other(e.into())
-                })?;
+        let environment = self
+            .unlock_if_needed()
+            .await
+            .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?;
+        let (key_name, private_key) = crate::actions::find_ssh_private_key(
+            self.state.clone(),
+            &environment,
+            pubkey,
+        )
+        .await
+        .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?;
 
         self.confirm_sign(&key_name).await?;
 

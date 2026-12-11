@@ -69,6 +69,8 @@ async fn tokio_main(
             #[cfg(target_os = "macos")]
             touch_id_unlock: config.touch_id_unlock,
             ssh_confirm: config.confirms_ssh_signatures(),
+            ssh_unlock_with_device: config.ssh_unlock_with_device,
+            ssh_approval: tokio::sync::watch::Sender::new(None),
             service_socket: None,
             #[cfg(target_os = "macos")]
             biometric_unlock: None,

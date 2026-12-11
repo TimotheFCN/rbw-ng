@@ -19,6 +19,38 @@ pub fn describe(socket: &tokio::net::UnixStream) -> String {
     describe_pid(pid)
 }
 
+#[cfg(target_os = "linux")]
+pub fn terminal(pid: libc::pid_t) -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let device = tty_device(&stat)?;
+    let major = libc::major(device);
+    let minor = libc::minor(device);
+    let path = match (major, minor) {
+        (136..=143, _) => format!("pts/{}", (major - 136) * 256 + minor),
+        (4, 1..=63) => format!("tty{minor}"),
+        _ => return None,
+    };
+    let tty = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(format!("/proc/{pid}/root/dev/{path}"))
+        .ok()?;
+    let metadata = tty.metadata().ok()?;
+    (metadata.rdev() == device
+        && metadata.uid() == rustix::process::getuid().as_raw()
+        && rustix::termios::isatty(&tty))
+    .then_some(tty)
+}
+
+#[cfg(target_os = "linux")]
+fn tty_device(stat: &str) -> Option<libc::dev_t> {
+    let (_, fields) = stat.rsplit_once(')')?;
+    let tty: i32 = fields.split_ascii_whitespace().nth(4)?.parse().ok()?;
+    (tty != 0).then(|| u32::from_ne_bytes(tty.to_ne_bytes()).into())
+}
+
 fn describe_pid(pid: libc::pid_t) -> String {
     let Some((name, parent)) = process_info(pid) else {
         return format!("process {pid}");
@@ -167,6 +199,16 @@ mod tests {
         // tests can be in a container
         let (name, _) = super::process_info(pid).unwrap();
         assert_ne!(name, "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn controlling_tty_is_read_from_the_process_stat() {
+        assert_eq!(
+            super::tty_device("7 (a) b (c) R 2 7 2 34819"),
+            Some(34819)
+        );
+        assert_eq!(super::tty_device("7 (a) b (c) R 2 7 2 0"), None);
     }
 
     #[cfg(target_os = "linux")]

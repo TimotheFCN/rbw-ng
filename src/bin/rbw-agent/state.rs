@@ -90,6 +90,8 @@ pub struct State {
     pub touch_id_unlock: bool,
     // Ask before every SSH signature, kept the same way.
     pub ssh_confirm: bool,
+    pub ssh_unlock_with_device: bool,
+    pub ssh_approval: tokio::sync::watch::Sender<Option<String>>,
     // the macOS service's socket, when the agent serves SSH there too while
     // the service waits for it to stop
     pub service_socket: Option<ServiceSocket>,

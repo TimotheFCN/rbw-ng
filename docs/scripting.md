@@ -234,6 +234,30 @@ Vaultwarden's rate limit. Password unlock remains available while it
 waits. To cancel, end the `rbw unlock --device` process or run `rbw lock`.
 Entries that ask for the master password still require it.
 
+#### SSH agent and Git signing
+
+Enable device approval for the SSH agent of the current profile:
+
+```sh
+rbw config set ssh_unlock_with_device true
+```
+
+While the vault is locked, listing keys or asking the agent to sign starts a
+device approval request and waits for it. On Linux the agent writes the
+fingerprint to the requesting process's controlling terminal, if it can
+open it. A tool that runs Git without a terminal can run
+`rbw ssh-agent approval` while Git waits and relay the fingerprint to the
+person approving. This command waits up to one minute for a pending request,
+prints its fingerprint to stdout, and does not start an agent or a request.
+Compare the fingerprint with the one on your other device before approving.
+
+No local GUI or terminal prompt is needed to unlock. A denial, disconnect or
+timeout fails the waiting request. The existing cached-session requirements
+still apply, and approval leaves `ssh_confirm` and item reprompts in effect.
+Only enable this on an agent socket you trust; access to the socket, including
+via forwarding, can trigger a request. Run
+`rbw config unset ssh_unlock_with_device` to restore the default unlock prompt.
+
 ### Session keys
 
 A session works like `BW_SESSION`, but neither half opens the vault alone.
@@ -255,9 +279,9 @@ After that, a command with the old key fails with `session_invalid`.
 `rbw config show` prints the profile's settings as JSON, and
 `rbw config set KEY VALUE` changes one. A change to `lock_timeout` (in
 seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
-`device_approval_poll_interval`, `touch_id_unlock` or `ssh_confirm` applies
-to a running agent at once, without locking the vault; any other change
-stops the agent.
+`device_approval_poll_interval`, `touch_id_unlock`, `ssh_confirm` or
+`ssh_unlock_with_device` applies to a running agent at once, without
+locking the vault; any other change stops the agent.
 
 ## Status
 

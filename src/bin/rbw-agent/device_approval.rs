@@ -1,5 +1,7 @@
 use std::{
     future::Future,
+    io::Write as _,
+    os::fd::OwnedFd,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -23,11 +25,150 @@ pub async fn unlock(
     sock: &mut Sock,
     state: &Arc<Mutex<State>>,
 ) -> anyhow::Result<()> {
-    let (_approval_guard, unlock_lock, mut revoked) = {
+    unlock_from(Requester::Cli(sock), state).await?;
+    sock.send(&Response::Ack).await
+}
+
+pub async fn unlock_ssh(
+    socket: &OwnedFd,
+    terminal: Option<std::fs::File>,
+    state: &Arc<Mutex<State>>,
+) -> anyhow::Result<()> {
+    unlock_from(Requester::Ssh { socket, terminal }, state).await
+}
+
+pub async fn show_ssh_approval(
+    sock: &mut Sock,
+    state: &Arc<Mutex<State>>,
+) -> anyhow::Result<()> {
+    let mut approval = state.lock().await.ssh_approval.subscribe();
+    let pending = tokio::time::timeout(
+        Duration::from_secs(60),
+        approval.wait_for(Option::is_some),
+    );
+    let fingerprint = tokio::select! {
+        () = sock.closed() => return Err(canceled()),
+        current = pending => current
+            .context("no SSH agent device approval is pending")??
+            .as_ref()
+            .unwrap()
+            .clone(),
+    };
+    sock.send(&Response::SshApproval { fingerprint }).await
+}
+
+// Never leave a fingerprint visible for an approval that ended.
+struct PublishedApproval(watch::Sender<Option<String>>);
+
+impl Drop for PublishedApproval {
+    fn drop(&mut self) {
+        self.0.send_replace(None);
+    }
+}
+
+enum Requester<'a> {
+    Cli(&'a mut Sock),
+    Ssh {
+        socket: &'a OwnedFd,
+        terminal: Option<std::fs::File>,
+    },
+}
+
+impl Requester<'_> {
+    async fn closed(&self) {
+        match self {
+            Self::Cli(sock) => sock.closed().await,
+            Self::Ssh { socket, .. } => {
+                while !ssh_socket_closed(socket) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+
+    async fn report(&mut self, phrase: &str) -> anyhow::Result<()> {
+        let comparison = "Approve only if this phrase matches the one on your other Bitwarden device.";
+        match self {
+            Self::Cli(sock) => {
+                let message = format!(
+                    "Device approval fingerprint: {phrase}\n\
+                     {comparison}\n\
+                     Waiting for approval (Ctrl-C to cancel)…"
+                );
+                sock.send(&Response::Progress { message }).await
+            }
+            Self::Ssh { terminal, .. } => {
+                if let Some(terminal) = terminal {
+                    let _ = writeln!(
+                        terminal,
+                        "\nDevice approval fingerprint: {phrase}\n{comparison}\n\
+                         Waiting for approval (Ctrl-C to cancel)…"
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ssh_socket_closed(socket: &OwnedFd) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+    // The agent protocol owns reads; a queued request must stay in its socket.
+    let mut fds = [PollFd::new(socket, PollFlags::empty())];
+    match poll(&mut fds, Some(&Timespec::default())) {
+        Ok(count) => count != 0,
+        Err(rustix::io::Errno::INTR) => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ssh_socket_closed(socket: &OwnedFd) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    use rustix::event::kqueue::{
+        kevent, kqueue, Event, EventFilter, EventFlags,
+    };
+
+    // macOS poll doesn't report this socket hangup with no events requested.
+    // kqueue reports EOF even if an agent request is still queued.
+    let Ok(queue) = kqueue() else {
+        return true;
+    };
+    let read = Event::new(
+        EventFilter::Read(socket.as_raw_fd()),
+        EventFlags::ADD,
+        std::ptr::null_mut(),
+    );
+    let mut events = [read];
+    // SAFETY: the borrowed socket outlives this private kqueue.
+    match unsafe {
+        kevent(&queue, &[read], &mut events[..], Some(Duration::ZERO))
+    } {
+        Ok(0) | Err(rustix::io::Errno::INTR) => false,
+        Ok(_) => events[0]
+            .flags()
+            .intersects(EventFlags::EOF | EventFlags::ERROR),
+        Err(_) => true,
+    }
+}
+
+async fn unlock_from(
+    mut requester: Requester<'_>,
+    state: &Arc<Mutex<State>>,
+) -> anyhow::Result<()> {
+    let (_approval_guard, unlock_lock, mut revoked, published) = {
         let state = state.lock().await;
         if !state.needs_unlock() {
-            drop(state);
-            return sock.send(&Response::Ack).await;
+            return Ok(());
+        }
+        if matches!(&requester, Requester::Ssh { .. }) {
+            anyhow::ensure!(
+                state.ssh_unlock_with_device,
+                "SSH agent device unlock is disabled"
+            );
         }
         // Only one device request at a time. Password unlock uses its own lock.
         (
@@ -38,6 +179,8 @@ pub async fn unlock(
                 .context("another device approval is in progress")?,
             state.unlock_lock.clone(),
             state.device_approval_revoked.subscribe(),
+            matches!(&requester, Requester::Ssh { .. })
+                .then(|| PublishedApproval(state.ssh_approval.clone())),
         )
     };
     let deadline = Instant::now() + APPROVAL_TIMEOUT;
@@ -99,26 +242,21 @@ pub async fn unlock(
         let id = client
             .start(&request, &email, public_key.as_bytes())
             .await?;
-        let message = format!(
-            "Device approval fingerprint: {phrase}\n\
-             Approve only if this phrase matches the one on your other Bitwarden device.\n\
-             Waiting for approval (Ctrl-C to cancel)…"
-        );
-        Ok((user_id, email, config, client, request, id, message))
+        Ok((user_id, email, config, client, request, id, phrase))
     };
-    let (user_id, email, config, client, request, id, message) =
-        while_pending(sock, &mut revoked, deadline, prepare).await?;
-    tokio::time::timeout_at(
-        deadline,
-        sock.send(&Response::Progress { message }),
-    )
-    .await
-    .map_err(|_| expired())??;
+    let (user_id, email, config, client, request, id, phrase) =
+        while_pending(&requester, &mut revoked, deadline, prepare).await?;
+    if let Some(published) = &published {
+        published.0.send_replace(Some(phrase.clone()));
+    }
+    tokio::time::timeout_at(deadline, requester.report(&phrase))
+        .await
+        .map_err(|_| expired())??;
 
     let poll_interval =
         Duration::from_secs(config.device_approval_poll_interval.get());
     let generation = revoked.clone();
-    while_pending(sock, &mut revoked, deadline, async {
+    while_pending(&requester, &mut revoked, deadline, async {
         let response = loop {
             tokio::time::sleep(poll_interval).await;
             match client.poll(&request, id).await {
@@ -167,6 +305,13 @@ pub async fn unlock(
         .context("device approval key could not unlock the cached vault")?;
 
         let mut state = state.lock().await;
+        if matches!(
+            &requester,
+            Requester::Ssh { socket, .. }
+                if !state.ssh_unlock_with_device || ssh_socket_closed(socket)
+        ) {
+            return Err(canceled());
+        }
         // Cancellation may have arrived since select last polled the receiver.
         if !matches!(generation.has_changed(), Ok(false)) {
             return Err(canceled());
@@ -182,8 +327,7 @@ pub async fn unlock(
         state.set_timeout();
         Ok(())
     })
-    .await?;
-    sock.send(&Response::Ack).await
+    .await
 }
 
 fn normalized_email(config: &rbw::config::Config) -> anyhow::Result<String> {
@@ -207,14 +351,14 @@ fn expired() -> anyhow::Error {
 }
 
 async fn while_pending<T>(
-    sock: &Sock,
+    requester: &Requester<'_>,
     revoked: &mut watch::Receiver<()>,
     deadline: Instant,
     work: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     tokio::select! {
         biased;
-        () = sock.closed() => Err(canceled()),
+        () = requester.closed() => Err(canceled()),
         _ = revoked.changed() => Err(canceled()),
         () = tokio::time::sleep_until(deadline) => Err(expired()),
         result = work => result,
@@ -228,12 +372,13 @@ mod tests {
     #[tokio::test]
     async fn revocation_beats_a_ready_approval() {
         let (_cli, agent) = tokio::net::UnixStream::pair().unwrap();
-        let sock = Sock::new(agent);
+        let mut sock = Sock::new(agent);
+        let requester = Requester::Cli(&mut sock);
         let (revoke, mut revoked) = watch::channel(());
         revoke.send_replace(());
         let deadline = Instant::now() + APPROVAL_TIMEOUT;
         let error =
-            while_pending::<()>(&sock, &mut revoked, deadline, async {
+            while_pending::<()>(&requester, &mut revoked, deadline, async {
                 panic!("revoked approval ran")
             })
             .await
@@ -245,10 +390,11 @@ mod tests {
     #[tokio::test]
     async fn client_disconnect_and_deadline_stop_pending_work() {
         let (cli, agent) = tokio::net::UnixStream::pair().unwrap();
-        let sock = Sock::new(agent);
+        let mut sock = Sock::new(agent);
+        let requester = Requester::Cli(&mut sock);
         let (_revoke, mut revoked) = watch::channel(());
         let timeout = while_pending(
-            &sock,
+            &requester,
             &mut revoked,
             Instant::now(),
             std::future::pending::<anyhow::Result<()>>(),
@@ -259,7 +405,7 @@ mod tests {
         assert_eq!(code(&timeout), ErrorCode::DeviceApprovalExpired);
         drop(cli);
         let canceled = while_pending(
-            &sock,
+            &requester,
             &mut revoked,
             Instant::now() + APPROVAL_TIMEOUT,
             std::future::pending::<anyhow::Result<()>>(),
@@ -268,5 +414,35 @@ mod tests {
         .unwrap_err();
         assert_eq!(canceled.to_string(), "device approval was canceled");
         assert_eq!(code(&canceled), ErrorCode::DeviceApprovalCanceled);
+    }
+
+    #[tokio::test]
+    async fn ssh_disconnect_cancels_approval_without_reading_requests() {
+        use std::os::fd::AsFd as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut cli, mut agent) = tokio::net::UnixStream::pair().unwrap();
+        let socket = agent.as_fd().try_clone_to_owned().unwrap();
+        let requester = Requester::Ssh {
+            socket: &socket,
+            terminal: None,
+        };
+        cli.write_all(b"queued request").await.unwrap();
+        assert!(!ssh_socket_closed(&socket));
+        drop(cli);
+        let (_revoke, mut revoked) = watch::channel(());
+        let error = while_pending(
+            &requester,
+            &mut revoked,
+            Instant::now() + Duration::from_secs(2),
+            std::future::pending::<anyhow::Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "device approval was canceled");
+        assert_eq!(code(&error), ErrorCode::DeviceApprovalCanceled);
+        let mut data = [0; b"queued request".len()];
+        agent.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"queued request");
     }
 }
