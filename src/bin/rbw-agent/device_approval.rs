@@ -111,6 +111,7 @@ impl Requester<'_> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn ssh_socket_closed(socket: &OwnedFd) -> bool {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
@@ -119,6 +120,37 @@ fn ssh_socket_closed(socket: &OwnedFd) -> bool {
     match poll(&mut fds, Some(&Timespec::default())) {
         Ok(count) => count != 0,
         Err(rustix::io::Errno::INTR) => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ssh_socket_closed(socket: &OwnedFd) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    use rustix::event::kqueue::{
+        kevent, kqueue, Event, EventFilter, EventFlags,
+    };
+
+    // macOS poll doesn't report this socket hangup with no events requested.
+    // kqueue reports EOF even if an agent request is still queued.
+    let Ok(queue) = kqueue() else {
+        return true;
+    };
+    let read = Event::new(
+        EventFilter::Read(socket.as_raw_fd()),
+        EventFlags::ADD,
+        std::ptr::null_mut(),
+    );
+    let mut events = [read];
+    // SAFETY: the borrowed socket outlives this private kqueue.
+    match unsafe {
+        kevent(&queue, &[read], &mut events[..], Some(Duration::ZERO))
+    } {
+        Ok(0) | Err(rustix::io::Errno::INTR) => false,
+        Ok(_) => events[0]
+            .flags()
+            .intersects(EventFlags::EOF | EventFlags::ERROR),
         Err(_) => true,
     }
 }
@@ -397,9 +429,6 @@ mod tests {
         };
         cli.write_all(b"queued request").await.unwrap();
         assert!(!ssh_socket_closed(&socket));
-        let mut data = [0; b"queued request".len()];
-        agent.read_exact(&mut data).await.unwrap();
-        assert_eq!(&data, b"queued request");
         drop(cli);
         let (_revoke, mut revoked) = watch::channel(());
         let error = while_pending(
@@ -412,5 +441,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "device approval was canceled");
         assert_eq!(code(&error), ErrorCode::DeviceApprovalCanceled);
+        let mut data = [0; b"queued request".len()];
+        agent.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"queued request");
     }
 }
