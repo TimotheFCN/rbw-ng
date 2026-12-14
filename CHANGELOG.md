@@ -4,6 +4,9 @@
 
 ### Added
 
+* `rbw get --device-unlock` can open a locked vault using Bitwarden device
+  approval before reading an entry.
+
 * `rbw unlock --device` lets an already logged-in profile unlock after
   approval in another Bitwarden app. Compare the request fingerprint shown
   in the terminal before approving. The command can refresh an expired

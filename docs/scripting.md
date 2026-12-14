@@ -234,6 +234,11 @@ Vaultwarden's rate limit. Password unlock remains available while it
 waits. To cancel, end the `rbw unlock --device` process or run `rbw lock`.
 Entries that ask for the master password still require it.
 
+`rbw get --device-unlock NAME` uses the same approval flow if the vault
+is locked, then prints the requested value as usual. The fingerprint is
+printed to stderr while the command waits, so callers must display stderr
+live if they expect the user to verify it.
+
 ### Session keys
 
 A session works like `BW_SESSION`, but neither half opens the vault alone.

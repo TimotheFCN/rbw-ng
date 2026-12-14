@@ -231,6 +231,11 @@ enum Opt {
                 password again"
         )]
         list_editable_fields: bool,
+        #[arg(
+            long,
+            help = "Unlock with Bitwarden device approval if locked"
+        )]
+        device_unlock: bool,
     },
 
     #[command(about = "Search for entries")]
@@ -953,6 +958,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             clipboard,
             list_fields,
             list_editable_fields,
+            device_unlock,
         } => commands::get(
             find_args.needle.clone(),
             find_args.user.as_deref(),
@@ -969,6 +975,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.ignorecase,
             list_fields,
             list_editable_fields,
+            device_unlock,
         ),
         Opt::Search {
             term,
