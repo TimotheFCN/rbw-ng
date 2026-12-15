@@ -172,60 +172,96 @@ pub async fn login(
                 }
                 Err(rbw::error::Error::TwoFactorRequired {
                     providers,
+                    webauthn,
                     sso_email_2fa_session_token,
                 }) => {
-                    let supported_types = vec![
+                    // a security key comes after the codes typed at once,
+                    // since waiting for one that isn't plugged in takes a
+                    // while, and before an emailed code, which is where the
+                    // login goes on when no key answers
+                    let mut offered = [
                         rbw::api::TwoFactorProviderType::Authenticator,
                         rbw::api::TwoFactorProviderType::Yubikey,
+                        rbw::api::TwoFactorProviderType::WebAuthn,
                         rbw::api::TwoFactorProviderType::Email,
-                    ];
-
-                    for provider in supported_types {
-                        if providers.contains(&provider) {
-                            if provider
-                                == rbw::api::TwoFactorProviderType::Email
+                    ]
+                    .into_iter()
+                    .filter(|provider| providers.contains(provider))
+                    .peekable();
+                    while let Some(provider) = offered.next() {
+                        if provider == rbw::api::TwoFactorProviderType::Email
+                        {
+                            if let Some(sso_email_2fa_session_token) =
+                                &sso_email_2fa_session_token
                             {
-                                if let Some(sso_email_2fa_session_token) =
-                                    sso_email_2fa_session_token
-                                {
-                                    rbw::actions::send_two_factor_email(
-                                        &email,
-                                        &sso_email_2fa_session_token,
-                                    )
-                                    .await?;
-                                }
+                                rbw::actions::send_two_factor_email(
+                                    &email,
+                                    sso_email_2fa_session_token,
+                                )
+                                .await?;
                             }
-                            let (
-                                access_token,
-                                refresh_token,
-                                kdf,
-                                iterations,
-                                memory,
-                                parallelism,
-                                protected_key,
-                            ) = login_with_code(
+                        }
+                        let tokens = if provider
+                            == rbw::api::TwoFactorProviderType::WebAuthn
+                        {
+                            match crate::security_key::login(
+                                sock,
+                                &email,
+                                password.clone(),
+                                webauthn.as_ref(),
+                                crate::security_key::Pin::Ask {
+                                    pinentry: config_pinentry().await?,
+                                    environment,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(tokens) => tokens,
+                                Err(e)
+                                    if offered.peek().is_some()
+                                        && crate::security_key::skippable(
+                                            &e,
+                                        ) =>
+                                {
+                                    crate::security_key::skip(sock, &e)
+                                        .await?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            login_with_code(
                                 environment,
                                 &email,
                                 password.clone(),
                                 CodePrompt::TwoFactor(provider),
                             )
-                            .await?;
-                            login_success(
-                                state.clone(),
-                                access_token,
-                                refresh_token,
-                                kdf,
-                                iterations,
-                                memory,
-                                parallelism,
-                                protected_key,
-                                password,
-                                db,
-                                email,
-                            )
-                            .await?;
-                            break 'attempts;
-                        }
+                            .await?
+                        };
+                        let (
+                            access_token,
+                            refresh_token,
+                            kdf,
+                            iterations,
+                            memory,
+                            parallelism,
+                            protected_key,
+                        ) = tokens;
+                        login_success(
+                            state.clone(),
+                            access_token,
+                            refresh_token,
+                            kdf,
+                            iterations,
+                            memory,
+                            parallelism,
+                            protected_key,
+                            password,
+                            db,
+                            email,
+                        )
+                        .await?;
+                        break 'attempts;
                     }
                     return Err(anyhow::anyhow!(
                         "unsupported two factor methods: {providers:?}"
@@ -270,15 +306,7 @@ async fn login_with_code(
     email: &str,
     password: rbw::locked::Password,
     prompt: CodePrompt,
-) -> anyhow::Result<(
-    String,
-    String,
-    rbw::api::KdfType,
-    u32,
-    Option<u32>,
-    Option<u32>,
-    String,
-)> {
+) -> anyhow::Result<rbw::actions::LoginTokens> {
     let (header, description, grab) = match prompt {
         CodePrompt::TwoFactor(provider) => (
             provider.header(),
@@ -695,6 +723,7 @@ pub async fn reload_config(
     // the next request makes a client with the settings as they are now
     rbw::api::forget_clients();
     let mut state = state.lock().await;
+    state.device_approval_revoked.send_replace(());
     state.timeout_duration =
         std::time::Duration::from_secs(config.lock_timeout);
     if !state.needs_unlock() {
@@ -859,8 +888,7 @@ pub async fn unlock_success(
     };
 
     let mut state = state.lock().await;
-    state.priv_key = Some(keys);
-    state.org_keys = Some(org_keys);
+    state.set_unlocked(keys, org_keys);
     #[cfg(target_os = "macos")]
     {
         state.biometric_unlock = biometric_unlock;
@@ -906,8 +934,7 @@ async fn set_biometric_unlocked(
     if !is_current_session {
         return false;
     }
-    state.priv_key = Some(keys);
-    state.org_keys = Some(org_keys);
+    state.set_unlocked(keys, org_keys);
     true
 }
 
@@ -970,17 +997,7 @@ async fn sync_once(
     } else {
         return Err(anyhow::anyhow!("failed to find refresh token in db"));
     };
-    let (
-        tokens,
-        (
-            protected_key,
-            protected_private_key,
-            protected_org_keys,
-            entries,
-            folders,
-            user_id,
-        ),
-    ) = rbw::actions::sync(&access_token, &refresh_token)
+    let (tokens, synced) = rbw::actions::sync(&access_token, &refresh_token)
         .await
         .context("failed to sync database from server")?;
     // the rbw command line can write the db while the sync is in flight, for
@@ -991,21 +1008,23 @@ async fn sync_once(
     let protected_key_changed = db
         .protected_key
         .as_deref()
-        .is_some_and(|old_protected_key| old_protected_key != protected_key);
+        .is_some_and(|old| old != synced.protected_key);
     let reprompt_mac = {
         let mut state = state.lock().await;
-        state.set_master_password_reprompt(&entries);
+        state.set_master_password_reprompt(&synced.entries);
         state.master_password_reprompt_mac()
     };
     if let Some(tokens) = tokens {
         tokens.store_in(&mut db);
     }
-    db.protected_key = Some(protected_key);
-    db.protected_private_key = Some(protected_private_key);
-    db.protected_org_keys = protected_org_keys;
-    db.user_id = Some(user_id);
-    db.entries = entries;
-    db.folders = folders;
+    db.protected_key = Some(synced.protected_key);
+    db.protected_private_key = Some(synced.protected_private_key);
+    db.protected_org_keys = synced.protected_org_keys;
+    db.user_id = Some(synced.user_id);
+    db.entries = synced.entries;
+    db.folders = synced.folders;
+    db.organizations = synced.organizations;
+    db.collections = synced.collections;
     // a locked vault can't vouch for the new flags; the old MAC still does
     // if they didn't change, as it is checked against the entries
     if let Some(reprompt_mac) = reprompt_mac {

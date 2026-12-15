@@ -130,7 +130,10 @@ pub fn login(
     }
     let password = password_from_stdin()?;
     crate::commands::ensure_agent()?;
-    let code = code.map(|code| rbw::protocol::LoginCode { method, code });
+    let code = code.map(|code| rbw::protocol::LoginCode {
+        method,
+        code: code.into(),
+    });
     print_session(crate::actions::login_with(password, code, session)?);
     Ok(())
 }
@@ -152,8 +155,9 @@ pub fn unlock(
     password_stdin: bool,
     session: bool,
     touch_id: bool,
+    device: bool,
 ) -> anyhow::Result<()> {
-    if touch_id {
+    if touch_id || device {
         if password_stdin || session {
             anyhow::bail!(
                 "--touch-id can't go with --password-stdin or --session"
@@ -163,7 +167,11 @@ pub fn unlock(
         if !logged_in() {
             return Err(coded(ErrorCode::NotLoggedIn, "not logged in"));
         }
-        return crate::actions::unlock_touch_id();
+        return if device {
+            crate::actions::unlock_device()
+        } else {
+            crate::actions::unlock_touch_id()
+        };
     }
     if !password_stdin {
         if session {

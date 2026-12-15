@@ -7,17 +7,21 @@ mod agent;
 mod biometric;
 mod daemon;
 mod debugger;
+mod device_approval;
 mod notifications;
 mod peer;
 #[cfg(target_os = "macos")]
 mod presence;
 mod reprompt;
 mod scripted;
+mod security_key;
 mod session;
 mod sock;
 mod ssh_agent;
 mod state;
 mod timeout;
+#[cfg(feature = "fido2")]
+mod webauthn;
 
 async fn tokio_main(
     startup_ack: Option<crate::daemon::StartupAck>,
@@ -60,6 +64,8 @@ async fn tokio_main(
             unlocked_entries: std::collections::HashMap::new(),
             ssh_approvals: crate::state::SshApprovals::default(),
             unlock_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            device_approval_lock: std::sync::Arc::default(),
+            device_approval_revoked: tokio::sync::watch::Sender::new(()),
             sync_flight: std::sync::Arc::default(),
             #[cfg(target_os = "macos")]
             touch_id_unlock: config.touch_id_unlock,
@@ -118,10 +124,12 @@ fn real_main() -> anyhow::Result<()> {
         return crate::biometric::helper_main();
     }
 
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info"),
-    )
-    .init();
+    crate::security_key::Logger::init(
+        env_logger::Builder::from_env(
+            env_logger::Env::default().default_filter_or("info"),
+        )
+        .build(),
+    )?;
 
     rbw::dirs::check_profile()?;
 

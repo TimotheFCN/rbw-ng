@@ -25,6 +25,73 @@
   closed to at most the asking program and its immediate parent (never the top
   process or a session leader). Changing `ssh_confirm_ttl` applies to a
   running agent without locking the vault and clears existing approvals.
+* `rbw unlock --device` lets an already logged-in profile unlock after
+  approval in another Bitwarden app. Compare the request fingerprint shown
+  in the terminal before approving. The command can refresh an expired
+  login, works without a local GUI or master password prompt, and reports
+  separate scripting errors for denied, expired, and canceled requests. The
+  approval polling interval is configurable (20 seconds by default).
+
+* Security keys (FIDO2, or U2F for older keys) as the second step of a
+  login, for accounts that have one. In a terminal, `rbw` asks to touch the
+  key, and for its PIN through pinentry when the key wants one; an account
+  with an authenticator app or YubiKey OTP too still asks for that code
+  first, and one with email too goes on with an emailed code when no key is
+  touched in time or the person cancels. Programs log in with `--method 7`,
+  with the PIN, if any, in `RBW_CODE`; new error codes say when the key
+  wants its PIN, the PIN is wrong or blocked, the key isn't the account's or
+  nobody touched one in time (see [docs/scripting.md](docs/scripting.md)).
+  With the feature, `methods` in `two_step_required` can list `7`, which a
+  program that doesn't handle it should leave out. The key only signs for
+  the web vault's own host and origin, whatever the server asks. It needs
+  the new `fido2` feature, which the macOS archives have; the static Linux
+  archives and packages can't, as it links libudev, so on Linux build with
+  `cargo install --locked rbw-ng --features fido2` (Frederik Schwan,
+  doy/rbw#383).
+* `rbw list` and `rbw search` show the organization and collections of
+  each entry with `--fields org,collection`, and `rbw get --raw` adds `org`
+  and `collections`. `--org` and `--collection` find entries in an
+  organization or collection on `get`, `code`, `edit`, `remove`, `history`
+  and `search`, which tells apart entries of the same name. Both take a
+  name or an id. A name that two organizations or collections share finds
+  the entries of both, and when that is more than one entry, `rbw` fails
+  and lists them, as for any ambiguous name; their ids tell them apart. A
+  collection whose name can't be decrypted shows as its id
+  (Arthur Andersen, doy/rbw#379; Lars Karlslund proposed the same in
+  doy/rbw#390).
+* Entries in `rbw item` JSON have `collectionIds`, as in Bitwarden's
+  format, and `rbw organization list` and `rbw collection list` list the
+  organizations and collections as JSON, each collection with the
+  account's `readOnly`, `hidePasswords` and `manage`, for programs that
+  show or pick them.
+* Entries can be created in an organization: `rbw add` and `rbw generate`
+  take `--org` with one `--collection` or more, and `rbw item create` an
+  item with `organizationId` and `collectionIds`. The entry is encrypted
+  with the organization's key. It must go in one collection at least, and
+  `rbw` refuses a collection that the account can only read, as well as a
+  name that more than one organization or collection of the organization
+  has; their ids tell them apart (Arthur Andersen, doy/rbw#379; Lars
+  Karlslund proposed the same in doy/rbw#390).
+* The collections of an entry in an organization can be changed:
+  `rbw edit --set-collection`, once for each collection, and
+  `rbw item collections ID COLLECTION_ID...`. The entry only goes in or
+  leaves collections the account can write in, and the change fails with a
+  conflict if the entry's collections changed elsewhere since the last
+  sync (Arthur Andersen, doy/rbw#379).
+
+### Changed
+
+* `rbw generate` with a name prints the password once the server has saved
+  the entry, instead of before anything else, so that a password that
+  wasn't saved is never shown.
+
+### Fixed
+
+* On macOS, `rbw` finds the agent from a shell that sets a `TMPDIR` of its
+  own. The agent's socket was under `TMPDIR`, so `rbw` started a second agent
+  there, which asked for the master password again and kept running after
+  the shell closed. The socket is now under the per-user temporary folder
+  that launchd gives the login.
 
 ## [1.20.0] - 2026-12-01
 

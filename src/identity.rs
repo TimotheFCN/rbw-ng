@@ -98,23 +98,31 @@ impl Identity {
         )
         .map_err(|_| Error::Pbkdf2)?;
 
-        let hkdf = hkdf::Hkdf::<sha2::Sha256>::from_prk(enc_key)
-            .map_err(|_| Error::HkdfExpand)?;
-        hkdf.expand(b"enc", enc_key)
-            .map_err(|_| Error::HkdfExpand)?;
-        let mac_key = &mut keys.data_mut()[32..64];
-        hkdf.expand(b"mac", mac_key)
-            .map_err(|_| Error::HkdfExpand)?;
-
+        stretch_master_key(&mut keys)?;
         let keys = crate::locked::Keys::new(keys);
         let master_password_hash = crate::locked::PasswordHash::new(hash);
 
         Ok(Self {
-            email: email.clone(),
+            email,
             keys,
             master_password_hash,
         })
     }
+}
+
+pub(crate) fn stretch_master_key(
+    keys: &mut crate::locked::Vec,
+) -> Result<()> {
+    let enc_key = &mut keys.data_mut()[..32];
+    let hkdf = hkdf::Hkdf::<sha2::Sha256>::from_prk(enc_key)
+        .map_err(|_| Error::HkdfExpand)?;
+    hkdf.expand(b"enc", enc_key)
+        .map_err(|_| Error::HkdfExpand)?;
+    let mac_key = &mut keys.data_mut()[32..64];
+    hkdf.expand(b"mac", mac_key)
+        .map_err(|_| Error::HkdfExpand)?;
+
+    Ok(())
 }
 
 #[cfg(test)]

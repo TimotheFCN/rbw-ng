@@ -201,6 +201,8 @@ pub struct State {
     // signatures the person approved, for the programs that asked
     pub ssh_approvals: SshApprovals,
     pub unlock_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub device_approval_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub device_approval_revoked: tokio::sync::watch::Sender<()>,
     pub sync_flight: std::sync::Arc<SyncFlight>,
     #[cfg(target_os = "macos")]
     // Read at startup and when `rbw config` changes it, so that a password
@@ -243,6 +245,17 @@ impl State {
         self.priv_key.is_none() || self.org_keys.is_none()
     }
 
+    pub fn set_unlocked(
+        &mut self,
+        keys: rbw::locked::Keys,
+        org_keys: std::collections::HashMap<String, rbw::locked::Keys>,
+    ) {
+        // A different unlock method may have finished during device approval.
+        self.device_approval_revoked.send_replace(());
+        self.priv_key = Some(keys);
+        self.org_keys = Some(org_keys);
+    }
+
     pub fn set_timeout(&self) {
         self.timeout.set(self.timeout_duration);
     }
@@ -256,6 +269,7 @@ impl State {
     }
 
     pub fn clear(&mut self) {
+        self.device_approval_revoked.send_replace(());
         self.priv_key = None;
         self.org_keys = None;
         self.unlocked_entries.clear();

@@ -11,7 +11,26 @@ const TWO_STEP_METHODS: &[(rbw::api::TwoFactorProviderType, u8)] = &[
     (rbw::api::TwoFactorProviderType::Authenticator, 0),
     (rbw::api::TwoFactorProviderType::Email, 1),
     (rbw::api::TwoFactorProviderType::Yubikey, 3),
+    #[cfg(feature = "fido2")]
+    (rbw::api::TwoFactorProviderType::WebAuthn, SECURITY_KEY),
 ];
+
+// Bitwarden's id of security keys (WebAuthn), which need the fido2 feature.
+const SECURITY_KEY: u8 = 7;
+
+// Why the account's security keys don't count, for a message that says that
+// none of its methods are supported.
+pub fn security_key_hint(
+    providers: &[rbw::api::TwoFactorProviderType],
+) -> &'static str {
+    if !cfg!(feature = "fido2")
+        && providers.contains(&rbw::api::TwoFactorProviderType::WebAuthn)
+    {
+        "; security keys need rbw built with the fido2 feature"
+    } else {
+        ""
+    }
+}
 
 fn password(text: &str) -> rbw::locked::Password {
     let mut bytes = rbw::locked::Vec::new();
@@ -65,6 +84,13 @@ pub async fn login_with(
                 .find(|(_, method_id)| *method_id == id)
                 .map(|(method, _)| method)
                 .ok_or_else(|| {
+                    if id == SECURITY_KEY {
+                        return coded(
+                            ErrorCode::Unsupported,
+                            "security keys need rbw built with the fido2 \
+                             feature",
+                        );
+                    }
                     coded(
                         ErrorCode::InvalidInput,
                         format!(
@@ -76,7 +102,13 @@ pub async fn login_with(
                 })?,
         ),
     };
-    let token = code.map(|code| code.code.trim()).filter(|c| !c.is_empty());
+    // a security key's code is its PIN, which the key takes as it is
+    let security_key =
+        method == Some(rbw::api::TwoFactorProviderType::WebAuthn);
+    let given = code.map(|code| code.code.as_str());
+    let token = given
+        .map(str::trim)
+        .filter(|c| !security_key && !c.is_empty());
     let login_code = match (method, token) {
         (Some(provider), Some(token)) => {
             Some(rbw::api::LoginCode::TwoFactor { provider, token })
@@ -86,9 +118,35 @@ pub async fn login_with(
     };
 
     let master_password = password(typed_password);
-    match rbw::actions::login(&email, master_password.clone(), login_code)
-        .await
+    let result = match rbw::actions::login(
+        &email,
+        master_password.clone(),
+        login_code,
+    )
+    .await
     {
+        Err(rbw::error::Error::TwoFactorRequired {
+            providers,
+            webauthn,
+            ..
+        }) if security_key
+            && providers
+                .contains(&rbw::api::TwoFactorProviderType::WebAuthn) =>
+        {
+            Ok(crate::security_key::login(
+                sock,
+                &email,
+                master_password.clone(),
+                webauthn.as_ref(),
+                crate::security_key::Pin::Given(
+                    given.filter(|pin| !pin.is_empty()),
+                ),
+            )
+            .await?)
+        }
+        result => result,
+    };
+    match result {
         Ok((
             access_token,
             refresh_token,
@@ -118,6 +176,7 @@ pub async fn login_with(
         Err(rbw::error::Error::TwoFactorRequired {
             providers,
             sso_email_2fa_session_token,
+            ..
         }) => {
             if token.is_some() {
                 return Err(coded(
@@ -133,8 +192,11 @@ pub async fn login_with(
             if offered.is_empty() {
                 return Err(coded(
                     ErrorCode::TwoStepUnsupported,
-                    "none of this account's two-step login methods are \
-                     supported",
+                    format!(
+                        "none of this account's two-step login methods are \
+                         supported{}",
+                        security_key_hint(&providers)
+                    ),
                 ));
             }
             if method == Some(rbw::api::TwoFactorProviderType::Email) {
