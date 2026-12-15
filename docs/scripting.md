@@ -7,7 +7,7 @@ without the master password. Each call is a short-lived `rbw` process, but the
 vault stays unlocked in `rbw-agent` between calls, so a call costs a request to
 the agent instead of a key derivation or a fresh decryption of the vault.
 
-`tools/scripting-check` runs everything below against a real server.
+`tools/scripting-check` exercises the scripting interface against a real server.
 
 ## Without a terminal
 
@@ -49,8 +49,18 @@ The message is for people and can change. Some codes carry more:
 | `incorrect_code` | the two-step or new device code is wrong |
 | `two_step_unsupported` | none of the account's two-step methods are supported |
 | `session_invalid` | `RBW_SESSION` no longer unlocks the vault |
+| `device_approval_denied` | the other device denied the request, or the server no longer has it and does not say why |
+| `device_approval_expired` | the device approval request timed out |
+| `device_approval_canceled` | the request was canceled locally, for example by `rbw lock` or a profile change |
+| `device_approval_session_invalid` | the server rejected the cached login and it could not be refreshed; run `rbw login` |
 | `touch_id_canceled` | the person canceled Touch ID |
 | `touch_id_unavailable` | Touch ID can't unlock the vault now |
+| `security_key_pin_required` | the security key asks for its PIN |
+| `security_key_pin_incorrect` | the security key's PIN is wrong; `retries` is how many tries the key has left, or `null` |
+| `security_key_blocked` | the security key takes no more PINs, until it is plugged in again or for good |
+| `security_key_not_registered` | the security key that was touched isn't one of the account's |
+| `security_key_timeout` | no security key was touched in time, or none that `rbw-agent` can open is plugged in |
+| `security_key_canceled` | the person declined on the security key |
 | `reprompt_required` | the entry asks for the master password again; open it with `rbw item unlock` |
 | `not_found` | no entry or folder with this id, or the entry has no such field |
 | `conflict` | the entry changed on the server since the last sync |
@@ -108,9 +118,63 @@ When the server asks for more, the login fails with one of these errors:
 | `incorrect_code` | ask for a new code |
 
 The method ids are Bitwarden's: `0` authenticator app, `1` email, `3` YubiKey
-OTP. A login that succeeds also unlocks. `--code CODE` works too, but every
-user of the computer can see a program's arguments, and only the same user
-its environment.
+OTP, `7` security key (see below). A login that succeeds also unlocks.
+`--code CODE` works too, but every user of the computer can see a program's
+arguments, and only the same user its environment.
+
+### Security keys
+
+With method `7`, the person touches a security key (FIDO2, or U2F for older
+keys, over USB) instead of typing a code. `RBW_CODE` holds the key's PIN, or
+nothing:
+
+```sh
+RBW_CODE= rbw login --password-stdin --method 7 --code-env < password
+```
+
+The command returns once a key was touched, failed or the time ran out: the
+server's timeout (one minute on Bitwarden and Vaultwarden), within 30 seconds
+and 2 minutes. Tell the person to touch their key while it runs. This is the
+person's answer, not a prompt, so `RBW_NONINTERACTIVE` doesn't prevent it;
+nothing opens pinentry, and nothing is printed while it waits. To cancel, end
+the `rbw` process: the agent then stops asking the key.
+
+| Code | Next step |
+| --- | --- |
+| `security_key_pin_required` | ask for the key's PIN, then log in again with it in `RBW_CODE` |
+| `security_key_pin_incorrect` | ask again, saying how many `retries` are left: the key blocks its PIN after the last |
+| `security_key_blocked` | ask the person to unplug the key and plug it in again; a key blocked for good has to be reset |
+| `security_key_not_registered` | ask for another key |
+| `security_key_timeout` | ask whether the key is plugged in, then log in again |
+| `security_key_canceled` | the person declined on the key |
+| `incorrect_code` | the server refused the key's answer; log in again |
+
+Each try is a new login, with a new challenge to sign. Bitwarden and
+Vaultwarden ask the key for no PIN, so a key asks for one only when it is set
+to always.
+
+Security keys need an `rbw` built with the `fido2` feature, which the macOS
+release archives have and the Linux ones don't. Without it, `methods` never
+lists `7`, an account whose only second step is a security key fails with
+`two_step_unsupported`, and `--method 7` with `unsupported`. A server that
+offers a security key without a challenge to sign fails with `unsupported`
+too.
+
+The key signs for the web vault, at `ui_url`: `base_url` unless set, or
+Bitwarden's web vault. A browser makes sure that a page only asks a key to
+sign for its own site; `rbw` does the same with the web vault's address. It
+refuses a challenge whose relying party isn't the web vault's host, or whose
+U2F AppID is outside its origin, before it asks the key, so that a server
+can't have the key sign in to another site. The web vault must be on
+`https`, or `http://localhost`. When it has another address than `base_url`,
+set it with `rbw config set ui_url`, to the address you open the web vault
+at: never to the one that such an error names, as a server that names
+another site may be standing in for it.
+
+On Linux, `rbw-agent` opens the key through `/dev/hidraw*`. systemd 244 and
+later let the person logged in at the computer open security keys; on other
+systems, install the udev rules of libfido2. A key that the agent can't open
+counts as no key.
 
 Bitwarden servers from before mid-2025 may refuse a password login from a
 device they don't know by asking for a captcha, which `rbw` can't show: the
@@ -143,6 +207,35 @@ Touch ID only. It fails with `touch_id_unavailable` when Touch ID can't
 unlock, because the vault wasn't unlocked with the master password since the
 agent started, and with `touch_id_canceled` when the person cancels.
 
+### Device approval
+
+```sh
+rbw unlock --device
+```
+
+This uses the Bitwarden and Vaultwarden Log in with Device API. Start with a
+normally logged-in, synced rbw profile and an official Bitwarden app that can
+approve requests for the same account. Compare the fingerprint on stderr with
+the one on the approving device before approving. The requesting machine can
+be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
+push; where supported, you can also open pending requests in the approving
+app directly.
+
+The command uses the existing login and refreshes it if the access token has
+expired. It cannot log in from scratch. `--device` works with
+`RBW_NONINTERACTIVE=1`, prints progress to stderr, and produces no stdout or
+session key. If JSON errors are enabled, the last line on stderr after any
+progress is the JSON error. It checks for approval every 20 seconds by
+default and retries rate limits and temporary network failures until its
+15-minute deadline. To change the interval for a profile, run
+`rbw config set device_approval_poll_interval SECONDS` with a positive
+integer shorter than the approval deadline. Shorter intervals can hit
+Vaultwarden's rate limit. Password unlock remains available while it
+waits. To cancel, end the `rbw unlock --device` process or run `rbw lock`.
+Entries that ask for the master password still require it.
+
+### Session keys
+
 A session works like `BW_SESSION`, but neither half opens the vault alone.
 The agent encrypts the vault key with the random session key and keeps only
 that encrypted copy, in the profile's data folder. Your program keeps the
@@ -161,9 +254,10 @@ After that, a command with the old key fails with `session_invalid`.
 
 `rbw config show` prints the profile's settings as JSON, and
 `rbw config set KEY VALUE` changes one. A change to `lock_timeout` (in
-seconds), `sync_interval`, `pinentry`, `pinentry_timeout`, `touch_id_unlock`
-or `ssh_confirm` applies to a running agent at once, without locking the
-vault; any other change stops the agent.
+seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
+`device_approval_poll_interval`, `touch_id_unlock` or `ssh_confirm` applies
+to a running agent at once, without locking the vault; any other change
+stops the agent.
 
 ## Status
 
@@ -208,6 +302,7 @@ never by name.
 | `rbw item delete ID` | moves the entry to the trash, where the official clients can restore it |
 | `rbw item favorite ID true\|false` | marks or unmarks the entry as a favorite and prints it as saved |
 | `rbw item move ID [FOLDER_ID]` | moves the entry into a folder, or out of any folder without one, and prints it as saved |
+| `rbw item collections ID COLLECTION_ID...` | puts an entry of an organization in these collections instead of its own, and prints it as saved |
 
 Without secrets, an entry has no `notes`, `fields` or `passwordHistory`. A
 login has its username and addresses, and `login.hasTotp`, which isn't part
@@ -219,6 +314,11 @@ these values are decrypted.
 `edit`, from Bitwarden's sync data, is `false` for an entry in a collection
 that the account can only read: editing or deleting it fails with
 `forbidden`.
+
+`collectionIds` lists the collections of an entry in an organization (see
+[Organizations and collections](#organizations-and-collections)), and is
+empty for the others. A local vault from before rbw-ng 1.21 has no
+collections until its next sync.
 
 The folder and the favorite flag belong to the account, not to the entry.
 `rbw item favorite` and `rbw item move` change only them, with Bitwarden's
@@ -246,9 +346,11 @@ They print the entry as the server saved it, without secrets. They save:
   public key and the fingerprint are taken from it;
 * custom fields.
 
-Other keys, such as `id`, `object` or `collectionIds`, are ignored. `edit`
-replaces each of the values above, so send the whole entry: a missing password
-removes it, except for `favorite`, which stays as it is when it is left out.
+Other keys, such as `id` or `object`, are ignored, and so is
+`collectionIds`, except when `create` makes an entry in an organization
+(below). `edit` replaces each of the values above, so send the whole entry: a
+missing password removes it, except for `favorite`, which stays as it is when
+it is left out.
 An edit that changes the password moves the old one into the history, as the
 official clients do. It keeps what `rbw` doesn't save, such as passkeys and
 attachments. If the entry changed on the server since the `revisionDate` of
@@ -262,10 +364,36 @@ again.
 Entries shared through an organization are read, edited and deleted like the
 others; an edit keeps the entry's `organizationId`, also when the item on stdin
 leaves the key out. An `organizationId` that is there, `null` included, must be
-the entry's. These aren't supported
-yet:
+the entry's.
 
-* creating an entry in an organization, or moving one into or out of it;
+`create` makes an entry in an organization when the item has its
+`organizationId`, and puts it in the collections of `collectionIds`, ids from
+`rbw collection list`. Its values are encrypted with the organization's key.
+As in the official clients, it must go in one collection at least, which
+fails with `invalid_input` otherwise. An organization or a collection that
+`rbw` doesn't know, or a collection of another organization, fails with
+`not_found`, and a collection that is `readOnly` for the account with
+`forbidden`. An organization or collection made since the last sync is
+known after `rbw sync`.
+
+`rbw item collections` changes the collections of an entry in an
+organization, and nothing else; the entry stays in its organization. It takes
+the ids of every collection the entry is to be in, which must be collections
+of its organization, one at least. Like the official clients, `rbw` lets an
+account change the collections of an entry it can edit and see the password
+of, or of an entry in a collection it manages, and only put it in or take it
+out of collections that aren't `readOnly`; the entry stays in its read-only
+collections, so give their ids too. It fails with `forbidden` otherwise,
+`not_found` for an unknown collection or one of another organization, and
+`invalid_input` for a personal entry or no collection. If the entry's
+collections changed on the server since the last sync, it fails with
+`conflict`: run `rbw sync`, look at `collectionIds` again, and retry. A
+server that doesn't say which collections the entry is in fails with
+`server`, as the change couldn't be checked.
+
+These aren't supported yet:
+
+* moving an entry into or out of an organization;
 * saving passkeys (`login.fido2Credentials`).
 
 ### Entries that ask for the master password again
@@ -323,6 +451,26 @@ can still:
 
 A folder is `{"object":"folder","id":"...","name":"..."}`, as in Bitwarden's
 format. An entry's `folderId` puts it in a folder.
+
+## Organizations and collections
+
+| Command | Prints |
+| --- | --- |
+| `rbw organization list` | every organization the account is in |
+| `rbw collection list` | every collection of them that the account can see |
+
+An organization is `{"object":"organization","id":"...","name":"..."}`, and
+a collection is:
+
+```json
+{"object":"collection","id":"...","organizationId":"...","name":"Shared","readOnly":false,"hidePasswords":false,"manage":false}
+```
+
+`readOnly`, `hidePasswords` and `manage` are what the server says the
+account may do with the collection's entries. A collection's name is
+encrypted with its organization's key; when it can't be decrypted, the
+collection is listed with a `null` name. An organization the server sends
+without a name has its id as its name.
 
 ## Icons
 

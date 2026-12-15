@@ -283,6 +283,10 @@ async fn handle_request(
             crate::actions::unlock_touch_id(sock, state.clone()).await?;
             true
         }
+        rbw::protocol::Action::UnlockDevice => {
+            crate::device_approval::unlock(sock, &state).await?;
+            false
+        }
         rbw::protocol::Action::ReloadConfig => {
             crate::actions::reload_config(sock, state.clone()).await?;
             false

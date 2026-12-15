@@ -10,6 +10,10 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 pub struct Entry {
     pub id: String,
     pub org_id: Option<String>,
+    // the collections of the organization the entry is in, by id. dbs from
+    // before rbw-ng 1.21 don't have them until the next sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_ids: Vec<String>,
     pub folder: Option<String>,
     pub folder_id: Option<String>,
     pub name: String,
@@ -295,6 +299,33 @@ pub struct Folder {
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, Eq, PartialEq,
 )]
+pub struct Organization {
+    pub id: String,
+    // in plain text, as the server sends it
+    pub name: String,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Eq, PartialEq,
+)]
+pub struct Collection {
+    pub id: String,
+    pub org_id: String,
+    // encrypted with the organization's key
+    pub name: String,
+    // what this account may do with the collection's entries, as the
+    // server says it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_passwords: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manage: bool,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Eq, PartialEq,
+)]
 pub struct HistoryEntry {
     pub last_used_date: String,
     pub password: String,
@@ -320,6 +351,13 @@ pub struct Db {
     // have them until the next sync.
     #[serde(default)]
     pub folders: Vec<Folder>,
+    // the organizations the account is in, and the collections of them it
+    // can see. dbs from before rbw-ng 1.21 don't have them until the next
+    // sync.
+    #[serde(default)]
+    pub organizations: Vec<Organization>,
+    #[serde(default)]
+    pub collections: Vec<Collection>,
     // when the agent last synced, as RFC 3339
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync: Option<String>,
@@ -558,6 +596,7 @@ mod tests {
         db.entries.push(Entry {
             id: "id".to_string(),
             org_id: None,
+            collection_ids: vec![],
             folder: None,
             folder_id: None,
             name: "2.name".to_string(),
@@ -591,6 +630,45 @@ mod tests {
             missing(&mut meta);
             assert!(meta.needs_login());
         }
+    }
+
+    #[test]
+    fn a_db_from_before_collections_loads() {
+        let db: Db = serde_json::from_str(
+            r#"{"access_token":null,"refresh_token":null,"kdf":null,
+                "iterations":null,"memory":null,"parallelism":null,
+                "protected_key":null,"protected_private_key":null,
+                "protected_org_keys":{"o1":"4.key"},"user_id":null,
+                "entries":[{"id":"e1","org_id":"o1","folder":null,
+                    "folder_id":null,"name":"2.n","data":"SecureNote",
+                    "fields":[],"notes":null,"history":[],"key":null,
+                    "master_password_reprompt":0}]}"#,
+        )
+        .unwrap();
+        assert!(db.organizations.is_empty() && db.collections.is_empty());
+        assert_eq!(db.entries[0].collection_ids, Vec::<String>::new());
+    }
+
+    #[test]
+    fn organizations_and_collections_round_trip() {
+        let mut db = Db::new();
+        db.organizations.push(Organization {
+            id: "o1".to_string(),
+            name: "Family".to_string(),
+        });
+        db.collections.push(Collection {
+            id: "c1".to_string(),
+            org_id: "o1".to_string(),
+            name: "2.name".to_string(),
+            read_only: true,
+            hide_passwords: false,
+            manage: false,
+        });
+        let json = serde_json::to_string(&db).unwrap();
+        assert!(!json.contains("hide_passwords"), "{json}");
+        let back: Db = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.organizations, db.organizations);
+        assert_eq!(back.collections, db.collections);
     }
 
     #[test]

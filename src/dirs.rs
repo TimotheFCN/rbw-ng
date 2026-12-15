@@ -179,7 +179,7 @@ fn runtime_dir_of(folder: &str) -> std::path::PathBuf {
         || {
             format!(
                 "{}/{}-{}",
-                std::env::temp_dir().to_string_lossy(),
+                runtime_fallback_dir().to_string_lossy(),
                 folder,
                 rustix::process::getuid().as_raw()
             )
@@ -187,6 +187,36 @@ fn runtime_dir_of(folder: &str) -> std::path::PathBuf {
         },
         std::path::Path::to_path_buf,
     )
+}
+
+#[cfg(target_os = "macos")]
+fn runtime_fallback_dir() -> std::path::PathBuf {
+    user_temp_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn runtime_fallback_dir() -> std::path::PathBuf {
+    std::env::temp_dir()
+}
+
+#[cfg(target_os = "macos")]
+fn user_temp_dir() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let name = libc::_CS_DARWIN_USER_TEMP_DIR;
+    // SAFETY: a null buffer of length 0 makes confstr only size the value.
+    let len = unsafe { libc::confstr(name, std::ptr::null_mut(), 0) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0_u8; len];
+    let written =
+        unsafe { libc::confstr(name, buf.as_mut_ptr().cast(), len) };
+    if written == 0 || written > len {
+        return None;
+    }
+    buf.truncate(written - 1);
+    Some(std::ffi::OsString::from_vec(buf).into())
 }
 
 // The name of the profile's folders, from RBW_PROFILE, which rbw and
@@ -239,6 +269,23 @@ mod test {
         );
         assert!(profile_socket_file(Some("a/b")).is_err());
         assert!(profile_db_file(Some("a/b"), "default", "me@x").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_runtime_dir_ignores_tmpdir() {
+        let out = std::process::Command::new("/usr/bin/getconf")
+            .arg("DARWIN_USER_TEMP_DIR")
+            .output()
+            .unwrap();
+        let user_temp_dir = std::path::PathBuf::from(
+            String::from_utf8(out.stdout).unwrap().trim_end(),
+        );
+        assert_eq!(
+            runtime_dir_of("rbw"),
+            user_temp_dir
+                .join(format!("rbw-{}", rustix::process::getuid().as_raw()))
+        );
     }
 
     #[test]

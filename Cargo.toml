@@ -25,6 +25,7 @@ anyhow = "1.0.100"
 argon2 = "0.5.3"
 arrayvec = "0.7.6"
 axum = "0.8.8"
+authenticator = { version = "0.5.0", default-features = false, features = ["crypto_rust"], optional = true }
 base32 = "0.5.1"
 base64 = "0.22.1"
 block-padding = "0.3.3"
@@ -117,6 +118,10 @@ security-framework = { version = "3.5.1", features = ["OSX_10_13"] }
 
 [features]
 default = ["clipboard"]
+# Security keys as the second step of a login. On Linux it links the
+# system's libudev, which the static release builds can't, so it is off by
+# default.
+fido2 = ["dep:authenticator"]
 clipboard = ["arboard"]
 
 [lints.clippy]

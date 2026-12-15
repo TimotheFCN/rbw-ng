@@ -100,6 +100,7 @@ mod test {
         rbw::db::Entry {
             id: id.to_string(),
             org_id: None,
+            collection_ids: vec![],
             folder: None,
             folder_id: None,
             name: encrypt(keys, id),
