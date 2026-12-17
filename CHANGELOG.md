@@ -4,27 +4,30 @@
 
 ### Added
 
-* The `ssh_confirm` prompt lists the programs behind a signature request,
-  one per line under the program that asked, instead of naming only the
-  parent of the `ssh` that connected. Each is named by what it was run as
-  (plus the kernel process name when it differs), so a CLI that runs on node
-  or Python is named after its script alongside its runtime. The list walks
-  through another user's process (such as macOS's root-owned `login`) to name
-  the terminal the session runs in, without ever covering another user's
-  process.
-* `ssh_confirm_ttl` (seconds, default `0`) lets `ssh_confirm` remember an
-  approval instead of asking for every signature. Keeping it at `0` preserves
-  the default ask-every-time behaviour. When set above `0`, an approval holds
-  for that duration or until the vault locks, keyed by the SSH key's
-  fingerprint and each covered program's pid and start time, for local
-  non-forwarded OpenSSH sessions verified via `session-bind@openssh.com`
-  (forwarded connections and connections without a verified binding always
-  prompt). Covered programs stop below the session's shell (and below
-  multiplexers such as `tmux`, `screen`, `zellij`, `dtach`, `abduco`, `dvtm`),
-  matched by kernel name; when no session shell is recognised, coverage fails
-  closed to at most the asking program and its immediate parent (never the top
-  process or a session leader). Changing `ssh_confirm_ttl` applies to a
-  running agent without locking the vault and clears existing approvals.
+* The `ssh_confirm` prompt says what a signature is for, such as logging in
+  as `git` to the server with a given host key, or signing for `git` with
+  `ssh-keygen -Y sign`. It lists the programs behind the request, one per
+  line under the program that asked, instead of naming only the parent of
+  the `ssh` that connected. Each is named by what it was run as, plus the
+  kernel's name for it when that differs, so a CLI that runs on node or
+  Python is named after its script. Names can't add or hide lines. On Linux,
+  pinentry gets a whole question. (m11y, #20)
+* `ssh_confirm_ttl`, in seconds, lets `ssh_confirm` remember an approval for
+  that long, or until the vault locks. `0`, the default, still asks for
+  every signature. An approval holds for one key, one target, and the
+  programs the prompt listed and any they start. For a login, the target is
+  the user and the server's host key, on a connection OpenSSH bound to that
+  server with `session-bind@openssh.com`. For `ssh-keygen -Y sign`, as git
+  uses to sign commits, it is the namespace. A forwarded agent, and anything
+  else the agent can't tie to a target, is asked every time. The programs
+  covered stop below the nearest interactive shell (one started without
+  `-c` or a script), or below a known multiplexer, display server or
+  compositor. They never include another user's process. Without such a
+  shell, at most the program that asked and its parent are covered.
+  Programs are matched by pid and start time, and shells by the kernel's
+  name for them. Changing `ssh_confirm_ttl` applies to a running agent
+  without locking the vault, and drops the approvals given so far.
+  `rbw config show` lists it. (m11y, #20)
 * `rbw unlock --device` lets an already logged-in profile unlock after
   approval in another Bitwarden app. Compare the request fingerprint shown
   in the terminal before approving. The command can refresh an expired

@@ -569,3 +569,29 @@ its service, so the vault locks.
   `socket`.
 
 The keys the agent serves are the vault's SSH key entries.
+
+With `ssh_confirm` on, the agent asks before each signature (Touch ID on
+macOS, a graphical pinentry elsewhere), and refuses the signature when the
+prompt can't be shown or isn't answered. The prompt says what the signature
+is for and lists the programs that asked.
+
+`ssh_confirm_ttl`, in seconds, lets an approval stand for that long, or
+until the vault locks, so that a program that signs over and over (a `git
+rebase` of signed commits, an agent that pushes) is asked once. `0`, the
+default, asks every time. An approval holds for the same key, the same
+target, and the programs the prompt listed and any they start. The target
+is:
+
+* for a login, the user and the server's host key, on a connection that
+  OpenSSH (8.9 or later) bound to that server with
+  `session-bind@openssh.com`;
+* for a signature by `ssh-keygen -Y sign`, which is how git signs, its
+  namespace (`git`, `file`, ...), when the program that connected is
+  `ssh-keygen`.
+
+Anything else, such as a forwarded agent or a login on a connection that
+isn't bound, is asked every time. The programs an approval covers stop
+below the nearest interactive shell, one started without `-c` or a script,
+and below a known terminal multiplexer, display server or compositor: a
+command run from a terminal is asked again in another terminal, while a
+script or an agent that runs `git` through `bash -c` is asked once.

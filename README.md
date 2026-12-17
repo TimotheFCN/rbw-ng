@@ -34,8 +34,8 @@ separate install of rbw-ng.
   `rbw edit --field`.
 * A password generator, including diceware passphrases from the EFF word list.
 * A built-in SSH agent that serves the SSH keys stored in your vault, and can
-  ask before each signature (with an optional `ssh_confirm_ttl` to remember
-  approvals per key and program until expiry or vault lock).
+  ask before each signature, showing what it is for and which programs ask,
+  or remember an approval for a while (`ssh_confirm_ttl`).
 * Touch ID unlock on macOS, backed by a Secure Enclave key that never leaves
   the chip.
 * Self-hosted servers and Vaultwarden, SSO login, email, authenticator app,
