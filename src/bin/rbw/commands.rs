@@ -1484,9 +1484,20 @@ pub fn get(
         return Ok(());
     }
 
-    let (entry, decrypted) =
-        find_entry(&db, needle, user, folder, &scope, ignore_case)
-            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+    let entry = find_db_entry(&db, needle, user, folder, &scope, ignore_case)
+        .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+    // a value that stays open while the entry is closed reads without the
+    // master password, as with rbw item get --field
+    let open_field = field.is_some_and(|field| {
+        !(list_fields || raw || full)
+            && entry.master_password_reprompt()
+            && reads_open_value(&entry.data, field)
+    });
+    let decrypted = if open_field {
+        decrypt_open_values(&entry)?
+    } else {
+        decrypt_cipher_batched(&entry)?
+    };
     if list_fields {
         decrypted.display_fields_list();
     } else if raw {
@@ -1642,8 +1653,7 @@ pub fn code(
 
     let scope = scope(&db, org, collection, ignore_case)?;
     let (_, decrypted) =
-        find_entry(&db, needle, user, folder, &scope, ignore_case)
-            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+        find_entry(&db, needle, user, folder, &scope, ignore_case, &desc)?;
 
     if let DecryptedData::Login { totp, .. } = decrypted.data {
         if let Some(totp) = totp {
@@ -2065,8 +2075,7 @@ pub fn edit(
         );
     }
     let (entry, decrypted) =
-        find_entry(&db, name, username, folder, &scope, ignore_case)
-            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+        find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
     // before the editor opens, so that what the person types isn't lost
     require_revision_date(entry.revision_date.as_deref())?;
 
@@ -3002,8 +3011,7 @@ pub fn remove(
 
     let scope = scope(&db, org, collection, ignore_case)?;
     let (entry, _) =
-        find_entry(&db, name, username, folder, &scope, ignore_case)
-            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+        find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
 
     let written =
         rbw::actions::remove(access_token, refresh_token, &entry.id)?;
@@ -3032,8 +3040,7 @@ pub fn history(
 
     let scope = scope(&db, org, collection, ignore_case)?;
     let (_, decrypted) =
-        find_entry(&db, name, username, folder, &scope, ignore_case)
-            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+        find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
     for history in decrypted.history {
         println!("{}: {}", history.last_used_date, history.password);
     }
@@ -3390,6 +3397,7 @@ fn find_db_entry(
     Ok(entry)
 }
 
+// Finds an entry and decrypts all of it (see decrypt_cipher_batched).
 fn find_entry(
     db: &rbw::db::Db,
     needle: Needle,
@@ -3397,9 +3405,11 @@ fn find_entry(
     folder: Option<&str>,
     scope: &crate::orgs::Scope,
     ignore_case: bool,
+    desc: &str,
 ) -> anyhow::Result<(rbw::db::Entry, DecryptedCipher)> {
     let entry =
-        find_db_entry(db, needle, username, folder, scope, ignore_case)?;
+        find_db_entry(db, needle, username, folder, scope, ignore_case)
+            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
     let decrypted_entry = decrypt_cipher_batched(&entry)?;
     Ok((entry, decrypted_entry))
 }
@@ -3579,10 +3589,22 @@ fn batch_decrypt<T>(
     entries: &[rbw::db::Entry],
     each: impl Fn(&rbw::db::Entry, &dyn EntryDecryptor) -> anyhow::Result<T>,
 ) -> anyhow::Result<Vec<T>> {
+    batch_decrypt_with(entries, each, crate::actions::decrypt_many)
+}
+
+fn batch_decrypt_with<T>(
+    entries: &[rbw::db::Entry],
+    each: impl Fn(&rbw::db::Entry, &dyn EntryDecryptor) -> anyhow::Result<T>,
+    decrypt_many: impl FnOnce(
+        Vec<rbw::protocol::DecryptItem>,
+    ) -> anyhow::Result<
+        Vec<Result<String, rbw::protocol::DecryptError>>,
+    >,
+) -> anyhow::Result<Vec<T>> {
     let items = record_batch(entries, &each);
     // the request takes the items, and the replay needs them to match up
     // the results, so send a copy
-    let results = crate::actions::decrypt_many(items.clone())?;
+    let results = decrypt_many(items.clone())?;
     replay_batch(entries, &each, items, results)
 }
 
@@ -3617,14 +3639,114 @@ fn decrypt_folder_names(
         .collect()
 }
 
+// Decrypts all of an entry. An entry with master password reprompt that
+// isn't open needs the master password, which the agent asks for in a
+// terminal: if the agent doesn't decrypt one of its closed values, such as
+// with RBW_NONINTERACTIVE (reprompt_required) or when the person cancels
+// pinentry, this fails with the agent's error rather than leaving the value
+// out, which would read as an entry without it.
 fn decrypt_cipher_batched(
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<DecryptedCipher> {
-    batch_decrypt(std::slice::from_ref(entry), |entry, decryptor| {
-        decrypt_cipher(entry, decryptor)
-    })?
+    batch_decrypt(std::slice::from_ref(entry), decrypt_whole_cipher)?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("no decryption result"))
+}
+
+fn decrypt_whole_cipher(
+    entry: &rbw::db::Entry,
+    decryptor: &dyn EntryDecryptor,
+) -> anyhow::Result<DecryptedCipher> {
+    if !entry.master_password_reprompt() {
+        return decrypt_cipher(entry, decryptor);
+    }
+    let closed = ClosedValues::new(entry, decryptor);
+    let decrypted = decrypt_cipher(entry, &closed)?;
+    closed.failure.into_inner().map_or(Ok(decrypted), Err)
+}
+
+// Decrypts what of an entry stays open while the entry is closed, without
+// asking for the master password; the closed values are left out.
+fn decrypt_open_values(
+    entry: &rbw::db::Entry,
+) -> anyhow::Result<DecryptedCipher> {
+    batch_decrypt_with(
+        std::slice::from_ref(entry),
+        decrypt_cipher,
+        crate::actions::decrypt_many_noninteractive,
+    )?
     .pop()
     .ok_or_else(|| anyhow::anyhow!("no decryption result"))
+}
+
+// Whether `rbw get --field` reads a value that stays open while an entry
+// with master password reprompt is closed: what `rbw item list` shows (see
+// rbw::db::Entry::protected_values).
+fn reads_open_value(data: &rbw::db::EntryData, field: &str) -> bool {
+    let Ok(field) = field.parse::<Field>() else {
+        // a custom field
+        return false;
+    };
+    match data {
+        rbw::db::EntryData::Login { .. } => {
+            matches!(field, Field::Username | Field::Uris)
+        }
+        rbw::db::EntryData::Card { .. } => matches!(field, Field::Brand),
+        // the title and names
+        rbw::db::EntryData::Identity { .. } => matches!(field, Field::Name),
+        rbw::db::EntryData::SshKey { .. } => {
+            matches!(field, Field::PublicKey | Field::Fingerprint)
+        }
+        rbw::db::EntryData::SecureNote => false,
+    }
+}
+
+// Decrypts through another decryptor, and keeps the first failure to
+// decrypt one of the entry's closed values.
+struct ClosedValues<'a> {
+    decryptor: &'a dyn EntryDecryptor,
+    closed: std::collections::HashSet<&'a str>,
+    failure: std::cell::RefCell<Option<anyhow::Error>>,
+}
+
+impl<'a> ClosedValues<'a> {
+    fn new(
+        entry: &'a rbw::db::Entry,
+        decryptor: &'a dyn EntryDecryptor,
+    ) -> Self {
+        Self {
+            decryptor,
+            closed: entry.protected_values().into_iter().collect(),
+            failure: std::cell::RefCell::default(),
+        }
+    }
+}
+
+impl EntryDecryptor for ClosedValues<'_> {
+    fn decrypt(
+        &self,
+        cipherstring: &str,
+        entry_key: Option<&str>,
+        org_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.decryptor
+            .decrypt(cipherstring, entry_key, org_id)
+            .inspect_err(|e| {
+                let mut failure = self.failure.borrow_mut();
+                if failure.is_none() && self.closed.contains(cipherstring) {
+                    *failure = Some(rbw::error::coded(
+                        rbw::error::code(e),
+                        format!("{e:#}"),
+                    ));
+                }
+            })
+    }
+}
+
+// A value that the agent decrypts only with the master password: leaving
+// it out is no failure to report.
+fn is_closed(error: &anyhow::Error) -> bool {
+    rbw::error::code(error) == rbw::protocol::ErrorCode::RepromptRequired
 }
 
 fn decrypt_field(
@@ -3641,7 +3763,9 @@ fn decrypt_field(
     match field {
         Ok(field) => field,
         Err(e) => {
-            log::warn!("failed to decrypt {name}: {e}");
+            if !is_closed(&e) {
+                log::warn!("failed to decrypt {name}: {e}");
+            }
             None
         }
     }
@@ -3853,6 +3977,8 @@ fn decrypt_cipher(
             None
         }
     };
+    // the custom fields and password history of an entry with master
+    // password reprompt stay closed without the password, and are left out
     let fields = entry
         .fields
         .iter()
@@ -3883,6 +4009,7 @@ fn decrypt_cipher(
                 ty: field.ty,
             })
         })
+        .filter(|field| !field.as_ref().is_err_and(is_closed))
         .collect::<anyhow::Result<_>>()?;
     let notes = entry
         .notes
@@ -3898,7 +4025,9 @@ fn decrypt_cipher(
     let notes = match notes {
         Ok(notes) => notes,
         Err(e) => {
-            log::warn!("failed to decrypt notes: {e}");
+            if !is_closed(&e) {
+                log::warn!("failed to decrypt notes: {e}");
+            }
             None
         }
     };
@@ -3915,6 +4044,7 @@ fn decrypt_cipher(
                 )?,
             })
         })
+        .filter(|history| !history.as_ref().is_err_and(is_closed))
         .collect::<anyhow::Result<_>>()?;
 
     let data = match &entry.data {
@@ -6117,6 +6247,160 @@ mod test {
         assert_eq!(found[0].name, "plain a name");
         assert_eq!(found[0].notes, None);
         assert_eq!(found[0].fields, Vec::<String>::new());
+    }
+
+    // the agent's answers for an entry with master password reprompt that
+    // isn't open: each closed value fails with the error `closed` gives
+    fn closed_agent(
+        entry: &rbw::db::Entry,
+        each: impl Fn(
+            &rbw::db::Entry,
+            &dyn EntryDecryptor,
+        ) -> anyhow::Result<DecryptedCipher>,
+        closed: impl Fn(usize) -> rbw::protocol::DecryptError,
+        also_fail: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<DecryptedCipher> {
+        let entries = std::slice::from_ref(entry);
+        let protected = entry.protected_values();
+        let items = record_batch(entries, &each);
+        let mut nth = 0;
+        let results = items
+            .iter()
+            .map(|item| {
+                if protected.contains(&item.cipherstring.as_str()) {
+                    nth += 1;
+                    Err(closed(nth))
+                } else if also_fail(&item.cipherstring) {
+                    Err(rbw::protocol::DecryptError {
+                        error: "cannot decrypt".to_string(),
+                        code: None,
+                    })
+                } else {
+                    Ok(format!("plain {}", item.cipherstring))
+                }
+            })
+            .collect();
+        Ok(replay_batch(entries, &each, items, results)?.remove(0))
+    }
+
+    fn reprompt_required(_: usize) -> rbw::protocol::DecryptError {
+        rbw::protocol::DecryptError {
+            error: "the entry asks for the master password again".to_string(),
+            code: Some(rbw::protocol::ErrorCode::RepromptRequired),
+        }
+    }
+
+    #[test]
+    fn a_closed_entry_fails_to_show_rather_than_showing_without_its_values() {
+        let mut entry = make_full_entry("a");
+        entry.master_password_reprompt =
+            rbw::api::CipherRepromptType::Password;
+
+        // with RBW_NONINTERACTIVE
+        let err = closed_agent(
+            &entry,
+            decrypt_whole_cipher,
+            reprompt_required,
+            |_| false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            rbw::error::code(&err),
+            rbw::protocol::ErrorCode::RepromptRequired
+        );
+
+        // in a terminal, when the person cancels pinentry: the agent's first
+        // error says why
+        let declined = |nth| rbw::protocol::DecryptError {
+            error: if nth == 1 {
+                "failed to read password from pinentry".to_string()
+            } else {
+                "master password reprompt was declined earlier in this request"
+                    .to_string()
+            },
+            code: None,
+        };
+        let err =
+            closed_agent(&entry, decrypt_whole_cipher, declined, |_| false)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .contains("failed to read password from pinentry"),
+            "{err:#}"
+        );
+
+        // once the entry is open, a value that doesn't decrypt for another
+        // reason is left out, as for any entry
+        let decrypted = replay_with(
+            std::slice::from_ref(&entry),
+            decrypt_whole_cipher,
+            |c| c.ends_with("folder"),
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(decrypted.folder, None);
+        let DecryptedData::Login { password, .. } = decrypted.data else {
+            panic!("not a login");
+        };
+        assert_eq!(password.as_deref(), Some("plain a password"));
+    }
+
+    #[test]
+    fn the_open_values_of_a_closed_entry_read_without_the_closed_ones() {
+        let mut entry = make_full_entry("a");
+        entry.master_password_reprompt =
+            rbw::api::CipherRepromptType::Password;
+        let decrypted =
+            closed_agent(&entry, decrypt_cipher, reprompt_required, |_| {
+                false
+            })
+            .unwrap();
+        let DecryptedData::Login {
+            username,
+            password,
+            totp,
+            uris,
+        } = &decrypted.data
+        else {
+            panic!("not a login");
+        };
+        assert_eq!(username.as_deref(), Some("plain a username"));
+        assert_eq!(uris.as_ref().map(Vec::len), Some(2));
+        assert_eq!((password, totp), (&None, &None));
+        assert_eq!(decrypted.notes, None);
+        assert_eq!(decrypted.fields, vec![]);
+        assert_eq!(decrypted.history, vec![]);
+    }
+
+    #[test]
+    fn open_values_are_what_item_list_shows() {
+        let entry = make_full_entry("a");
+        for field in ["username", "user", "uris", "urls"] {
+            assert!(reads_open_value(&entry.data, field), "{field}");
+        }
+        for field in ["password", "totp", "notes", "name", "pin", "PIN"] {
+            assert!(!reads_open_value(&entry.data, field), "{field}");
+        }
+        let card = rbw::db::EntryData::Card {
+            cardholder_name: None,
+            number: None,
+            brand: None,
+            exp_month: None,
+            exp_year: None,
+            code: None,
+        };
+        assert!(reads_open_value(&card, "brand"));
+        assert!(!reads_open_value(&card, "number"));
+        assert!(!reads_open_value(&card, "cardholder"));
+        let ssh_key = rbw::db::EntryData::SshKey {
+            private_key: None,
+            public_key: None,
+            fingerprint: None,
+        };
+        assert!(reads_open_value(&ssh_key, "public_key"));
+        assert!(reads_open_value(&ssh_key, "fingerprint"));
+        assert!(!reads_open_value(&ssh_key, "private_key"));
+        assert!(!reads_open_value(&rbw::db::EntryData::SecureNote, "notes"));
     }
 
     #[test]

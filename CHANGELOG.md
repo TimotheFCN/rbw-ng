@@ -66,6 +66,15 @@
 
 ### Fixed
 
+* `rbw get` on an entry that asks for the master password again printed
+  nothing and exited 0, with or without `RBW_NONINTERACTIVE`, so a program
+  read an empty password as a success; `rbw code` failed with `other`. Like
+  `rbw item get`, they now ask for the master password through pinentry in a
+  terminal, and with `RBW_NONINTERACTIVE` fail with `reprompt_required` and
+  print nothing, as do `--field`, `--full`, `--raw`, `--clipboard`,
+  `rbw history`, `rbw edit` and `rbw remove`. `rbw get --field` still reads
+  the values that `rbw item list` shows, such as the username, without
+  asking.
 * On macOS, `rbw` finds the agent from a shell that sets a `TMPDIR` of its
   own. The agent's socket was under `TMPDIR`, so `rbw` started a second agent
   there, which asked for the master password again and kept running after
