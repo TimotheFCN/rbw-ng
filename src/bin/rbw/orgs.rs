@@ -134,7 +134,10 @@ fn find<'a, 'n, T>(
     }
     let mut known: Vec<_> = candidates
         .iter()
-        .map(|item| name(item).unwrap_or_else(|| id(item)))
+        .map(|item| {
+            // the names come from the vault (see text.rs)
+            crate::text::in_error(name(item).unwrap_or_else(|| id(item)))
+        })
         .collect();
     known.sort_unstable();
     let known = if known.is_empty() {
@@ -144,7 +147,10 @@ fn find<'a, 'n, T>(
     };
     Err(coded(
         ErrorCode::NotFound,
-        format!("no {kind} named '{given}'; {known}"),
+        format!(
+            "no {kind} named '{}'; {known}",
+            crate::text::in_error(given)
+        ),
     ))
 }
 
@@ -202,8 +208,9 @@ fn only<'a, T>(
         _ => Err(coded(
             ErrorCode::InvalidInput,
             format!(
-                "{} {kind}s are named '{given}'; give the id of one: {}",
+                "{} {kind}s are named '{}'; give the id of one: {}",
                 found.len(),
+                crate::text::in_error(given),
                 found
                     .iter()
                     .map(|item| id(item))
@@ -306,9 +313,10 @@ fn checked_collections(
             ));
         };
         if changed.read_only {
-            let label = names
-                .collection(id)
-                .map_or_else(|| id.clone(), |name| format!("'{name}'"));
+            let label = names.collection(id).map_or_else(
+                || id.clone(),
+                |name| format!("'{}'", crate::text::in_error(name)),
+            );
             let stay = if from.contains(id) {
                 "; the entry must stay in it"
             } else {
