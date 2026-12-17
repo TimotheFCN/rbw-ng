@@ -153,7 +153,10 @@ fn generate_totp_algorithm_type(
         "SHA256" => Ok(totp_rs::Algorithm::SHA256),
         "SHA512" => Ok(totp_rs::Algorithm::SHA512),
         "STEAM" => Ok(totp_rs::Algorithm::Steam),
-        _ => Err(anyhow::anyhow!(format!("{alg} is not a valid algorithm"))),
+        // the algorithm name comes from the entry, so it isn't quoted
+        _ => Err(anyhow::anyhow!(
+            "the totp secret names an algorithm rbw doesn't support"
+        )),
     }
 }
 
@@ -189,9 +192,9 @@ fn generate_totp_at(
             .build_noncompliant()
             .generate(time)
             .to_string()),
-        _ => Err(anyhow::anyhow!(format!(
-            "{alg} is not a valid totp algorithm"
-        ))),
+        _ => Err(anyhow::anyhow!(
+            "the totp secret names an algorithm rbw doesn't support"
+        )),
     }
 }
 
@@ -368,6 +371,19 @@ mod test {
                 want
             );
         }
+    }
+
+    #[test]
+    fn an_unknown_algorithm_is_not_quoted_back() {
+        // the algorithm name comes from the entry, so an error must not
+        // carry it into a terminal or a log
+        let error = parse_totp_secret(
+            "otpauth://totp/rbw?secret=GEZDGNBV&algorithm=MD5",
+        )
+        .and_then(|params| generate_totp_at(params, 59))
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains("MD5"), "{error}");
     }
 
     #[test]
