@@ -43,6 +43,9 @@ pub struct Step {
     pub pid: libc::pid_t,
     // Session id of the process, when known.
     sid: Option<libc::pid_t>,
+    // Whether its arguments say it runs a command or a script (`sh -c ...`,
+    // `bash script.sh`) rather than reading commands from a person.
+    runs_command: bool,
     // What an approval would cover this program by, when the kernel answers
     // and the process belongs to the agent's own user.
     id: Option<Id>,
@@ -51,6 +54,11 @@ pub struct Step {
 impl Step {
     fn is_session_leader(&self) -> bool {
         self.sid == Some(self.pid)
+    }
+
+    // A shell that a person types into, which is where a session starts.
+    fn is_interactive_shell(&self) -> bool {
+        is_shell(&self.kernel_name) && !self.runs_command
     }
 
     // Formats the program for a prompt line, showing the kernel name when it
@@ -164,17 +172,19 @@ pub fn describe_chain(pid: Option<libc::pid_t>) -> Chain {
 
 // Where an approval stops: how many of the first `identifiable` programs it
 // covers. A session's shell outlives every command run in it, and whatever
-// started it -- a terminal, a multiplexer, a service -- keeps more than one
+// started it -- a terminal, a multiplexer, a desktop -- keeps more than one
 // session, so an approval covers the programs that ran under that shell and
-// stops at it. Which shell that is: the nearest one below the multiplexer
-// that keeps the sessions, when there is one, since a multiplexer is often
-// started by a shell of its own, and otherwise the highest shell, since a
-// shell that a program runs a command through is below that program and the
-// session's own is above it.
+// stops at it. That shell is the nearest interactive one: a shell started
+// with neither `-c` nor a script, so not one that a program runs a command
+// through (`bash -c` under an agent), and not one further up that started a
+// whole desktop (`sway` run from the login shell of a text console), whose
+// approval would cover every terminal on it. A program that keeps several
+// sessions (a multiplexer, a display server or a compositor) stops the
+// search too.
 //
 // Matching uses the kernel's process name rather than argv[0] so a renamed
 // process (or `tmux: server` / `SCREEN`) is still recognised. When no
-// recognised shell is found, fail closed: cover at most the asking program
+// interactive shell is found, fail closed: cover at most the asking program
 // and its immediate parent, never the top identifiable program (unless it is
 // the only one or a multiplexer sits above it) and never a session leader.
 fn covered_len(steps: &[Step], identifiable: usize) -> usize {
@@ -189,7 +199,7 @@ fn covered_len(steps: &[Step], identifiable: usize) -> usize {
     let search_end = hosting.unwrap_or(scope.len());
     if let Some(shell) = scope[..search_end]
         .iter()
-        .rposition(|step| is_shell(&step.kernel_name))
+        .position(Step::is_interactive_shell)
     {
         return shell;
     }
@@ -231,15 +241,152 @@ fn is_shell(name: &str) -> bool {
 }
 
 // The programs that keep several sessions at once, matched against the
-// kernel's process name.
+// kernel's process name (which Linux cuts to 15 bytes): terminal
+// multiplexers, and what a desktop started from a text console runs in, so
+// that an approval for one terminal never covers the desktop around it.
 fn is_multiplexer(name: &str) -> bool {
     let lower = name.trim_start_matches('-').to_ascii_lowercase();
     lower == "tmux"
         || lower.starts_with("tmux:")
+        || lower.starts_with("startplasma")
         || matches!(
             lower.as_str(),
-            "abduco" | "dtach" | "dvtm" | "screen" | "zellij"
+            "abduco"
+                | "dtach"
+                | "dvtm"
+                | "screen"
+                | "zellij"
+                // display servers and session starters
+                | "dbus-run-sessio"
+                | "dbus-run-session"
+                | "gnome-session"
+                | "gnome-session-b"
+                | "startx"
+                | "x"
+                | "xinit"
+                | "xorg"
+                | "xwayland"
+                // compositors and window managers
+                | "awesome"
+                | "bspwm"
+                | "cage"
+                | "dwl"
+                | "dwm"
+                | "fluxbox"
+                | "gnome-shell"
+                | "herbstluftwm"
+                | "hyprland"
+                | "i3"
+                | "icewm"
+                | "kwin_wayland"
+                | "kwin_x11"
+                | "labwc"
+                | "mutter"
+                | "niri"
+                | "openbox"
+                | "qtile"
+                | "river"
+                | "sway"
+                | "wayfire"
+                | "weston"
+                | "xfwm4"
         )
+}
+
+// Whether a shell was started to run a command or a script rather than to
+// read commands from a person: `sh -c ...`, `bash -lc ...`, `bash
+// script.sh`, `fish --command ...`. Only says so when its arguments show it:
+// an option it doesn't know may take the next argument, which would then
+// look like a script, so it says no then, and the shell is taken as the
+// session's own, which makes an approval cover less, not more.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn runs_command(kernel_name: &str, args: &[String]) -> bool {
+    let shell = kernel_name.trim_start_matches('-');
+    let mut rest = args.iter().skip(1);
+    // these take whole words after a single '-', so the letters of an
+    // option say nothing: only the options that run code are known
+    if matches!(shell, "elvish" | "pwsh") {
+        let mut rest = rest.peekable();
+        // the first argument that isn't an option is a script
+        if rest.peek().is_some_and(|arg| !arg.starts_with('-')) {
+            return true;
+        }
+        return rest.any(|arg| {
+            matches!(
+                arg.to_ascii_lowercase().as_str(),
+                "-c" | "-command"
+                    | "-commandwithargs"
+                    | "-cwa"
+                    | "-e"
+                    | "-ec"
+                    | "-encodedcommand"
+                    | "-f"
+                    | "-file"
+            )
+        });
+    }
+    // the short options that take the next argument as their value
+    let takes_value: &[char] = if shell == "fish" {
+        &['C', 'd', 'D', 'f', 'o', 'p']
+    } else {
+        &['D', 'o', 'O', 'T']
+    };
+    while let Some(arg) = rest.next() {
+        if arg == "--" || arg == "-" {
+            // the end of the options: what follows is a script
+            return rest.next().is_some();
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, has_value) = long
+                .split_once('=')
+                .map_or((long, false), |(name, _)| (name, true));
+            if matches!(name, "command" | "commands") {
+                return true;
+            }
+            if has_value
+                || matches!(
+                    name,
+                    "debugger"
+                        | "interactive"
+                        | "login"
+                        | "no-config"
+                        | "no-execute"
+                        | "no-rc"
+                        | "noediting"
+                        | "noprofile"
+                        | "norc"
+                        | "posix"
+                        | "private"
+                        | "restricted"
+                        | "verbose"
+                )
+            {
+                continue;
+            }
+            return false;
+        }
+        let letters = arg.strip_prefix('-').or_else(|| arg.strip_prefix('+'));
+        if let Some(letters) = letters {
+            if !letters.chars().all(|c| c.is_ascii_alphabetic()) {
+                return false;
+            }
+            if arg.starts_with('-') && letters.contains('c') {
+                return true;
+            }
+            // commands come from standard input, and what follows are
+            // their parameters
+            if letters.contains('s') {
+                return false;
+            }
+            if letters.ends_with(takes_value) {
+                rest.next();
+            }
+            continue;
+        }
+        // the first argument that isn't an option is a script
+        return true;
+    }
+    false
 }
 
 struct StepData {
@@ -247,6 +394,7 @@ struct StepData {
     kernel_name: String,
     parent: Option<libc::pid_t>,
     sid: Option<libc::pid_t>,
+    runs_command: bool,
     started: Option<u64>,
     id: Option<Id>,
 }
@@ -309,6 +457,7 @@ fn walk_with(
             kernel_name: printable(&data.kernel_name, MAX_NAME_CHARS),
             pid,
             sid: data.sid,
+            runs_command: data.runs_command,
             id: data.id,
         });
     }
@@ -716,17 +865,22 @@ fn step_info(
     if let Some(info) = process_info(pid, own_uid) {
         // the kernel's name is the executable, which says little about a
         // program that runs on an interpreter
-        let name = if info.id.is_some() {
+        let (name, runs_command) = if info.id.is_some() {
             let args = arguments(pid, procargs_buf);
-            program_name_from_args(&args).unwrap_or_else(|| info.name.clone())
+            (
+                program_name_from_args(&args)
+                    .unwrap_or_else(|| info.name.clone()),
+                runs_command(&info.name, &args),
+            )
         } else {
-            info.name.clone()
+            (info.name.clone(), false)
         };
         return Some(StepData {
             name,
             kernel_name: info.name,
             parent: info.parent,
             sid: info.sid,
+            runs_command,
             started: Some(info.started),
             id: info.id,
         });
@@ -737,6 +891,7 @@ fn step_info(
         kernel_name,
         parent,
         sid: session_id(pid),
+        runs_command: false,
         started: None,
         id: None,
     })
@@ -748,11 +903,13 @@ fn step_info(pid: libc::pid_t, own_uid: u32) -> Option<StepData> {
     let args = arguments(pid);
     let name =
         program_name_from_args(&args).unwrap_or_else(|| info.name.clone());
+    let runs_command = runs_command(&info.name, &args);
     Some(StepData {
         name,
         kernel_name: info.name,
         parent: info.parent,
         sid: info.sid,
+        runs_command,
         started: Some(info.started),
         id: info.id,
     })
@@ -846,6 +1003,7 @@ mod tests {
                 kernel_name: "ssh".to_string(),
                 parent: Some(20),
                 sid: Some(1),
+                runs_command: false,
                 started: Some(100),
                 id: Some(super::Id::new(10, 100)),
             }),
@@ -854,6 +1012,7 @@ mod tests {
                 kernel_name: "reused".to_string(),
                 parent: Some(30),
                 sid: Some(1),
+                runs_command: false,
                 // started AFTER child 10: pid was reused
                 started: Some(101),
                 id: Some(super::Id::new(20, 101)),
@@ -863,6 +1022,7 @@ mod tests {
                 kernel_name: "grandparent".to_string(),
                 parent: None,
                 sid: Some(1),
+                runs_command: false,
                 started: Some(50),
                 id: Some(super::Id::new(30, 50)),
             }),
@@ -881,6 +1041,7 @@ mod tests {
                 kernel_name: "ssh".to_string(),
                 parent: Some(20),
                 sid: Some(20),
+                runs_command: false,
                 started: Some(100),
                 id: Some(super::Id::new(10, 100)),
             }),
@@ -890,6 +1051,7 @@ mod tests {
                 kernel_name: "login".to_string(),
                 parent: Some(30),
                 sid: Some(20),
+                runs_command: false,
                 started: None,
                 id: None,
             }),
@@ -898,6 +1060,7 @@ mod tests {
                 kernel_name: "reused-term".to_string(),
                 parent: None,
                 sid: Some(1),
+                runs_command: false,
                 started: Some(150),
                 id: Some(super::Id::new(30, 150)),
             }),
@@ -935,47 +1098,210 @@ mod tests {
         assert!(asking.ends_with(&format!("({pid})")), "{one_line}");
     }
 
-    // A chain from the asking program up, by (name, kernel_name, is_leader).
+    // A chain from the asking program up, by (command line, kernel_name,
+    // is_leader). The command line is split on spaces into the arguments.
     fn chain_of_full(specs: &[(&str, &str, bool)]) -> Vec<super::Step> {
         specs
             .iter()
             .enumerate()
-            .map(|(i, &(name, kernel_name, is_leader))| {
+            .map(|(i, &(cmdline, kernel_name, is_leader))| {
                 let pid = libc::pid_t::try_from(i + 10).unwrap();
                 super::Step {
-                    name: name.to_string(),
+                    name: cmdline.to_string(),
                     kernel_name: kernel_name.to_string(),
                     pid,
                     sid: Some(if is_leader { pid } else { 1 }),
+                    runs_command: super::runs_command(
+                        kernel_name,
+                        &args(cmdline),
+                    ),
                     id: None,
                 }
             })
             .collect()
     }
 
-    fn chain_of(names: &[&str]) -> Vec<super::Step> {
-        let specs: Vec<_> = names.iter().map(|&n| (n, n, false)).collect();
+    fn args(cmdline: &str) -> Vec<String> {
+        cmdline.split(' ').map(str::to_string).collect()
+    }
+
+    // The kernel's name for a command line: the file name of the program,
+    // without the '-' a login shell's argv[0] starts with.
+    fn kernel_name(cmdline: &str) -> &str {
+        if cmdline.starts_with("tmux: ") {
+            return cmdline;
+        }
+        let program = cmdline.split(' ').next().unwrap();
+        let program = program.rsplit('/').next().unwrap();
+        program.trim_start_matches('-')
+    }
+
+    fn chain_of(cmdlines: &[&str]) -> Vec<super::Step> {
+        let specs: Vec<_> = cmdlines
+            .iter()
+            .map(|&cmdline| (cmdline, kernel_name(cmdline), false))
+            .collect();
         chain_of_full(&specs)
     }
 
-    fn covered(names: &[&str]) -> Vec<String> {
-        let steps = chain_of(names);
+    fn covered(cmdlines: &[&str]) -> Vec<String> {
+        let steps = chain_of(cmdlines);
         let len = super::covered_len(&steps, steps.len());
         steps[..len].iter().map(|step| step.name.clone()).collect()
     }
 
     #[test]
     fn an_approval_stops_at_the_session_shell() {
-        // a session's own shell is the one at the top of the chain
+        // the shell an agent runs commands through is covered, and the
+        // session's own shell, which a person types into, is not
         assert_eq!(
-            covered(&["ssh", "git", "bash", "codex", "fish"]),
-            ["ssh", "git", "bash", "codex"]
+            covered(&["ssh", "git", "bash -c", "codex", "fish"]),
+            ["ssh", "git", "bash -c", "codex"]
         );
-        // a shell a program runs a command through is below that program
         assert_eq!(
-            covered(&["ssh", "gates.py", "uv", "bash", "codex", "fish"]),
-            ["ssh", "gates.py", "uv", "bash", "codex"]
+            covered(&["ssh", "gates.py", "uv", "bash -lc", "codex", "-fish"]),
+            ["ssh", "gates.py", "uv", "bash -lc", "codex"]
         );
+        assert_eq!(
+            covered(&[
+                "ssh",
+                "git",
+                "/bin/bash -o pipefail -c",
+                "codex",
+                "zsh -l"
+            ]),
+            ["ssh", "git", "/bin/bash -o pipefail -c", "codex"]
+        );
+        // scripts are run, not typed into
+        assert_eq!(
+            covered(&[
+                "ssh",
+                "git",
+                "sh -c",
+                "make",
+                "bash ./release.sh",
+                "zsh"
+            ]),
+            ["ssh", "git", "sh -c", "make", "bash ./release.sh"]
+        );
+        // git run straight from the session's shell
+        assert_eq!(covered(&["ssh", "git", "-zsh"]), ["ssh", "git"]);
+        assert_eq!(covered(&["ssh", "zsh"]), ["ssh"]);
+    }
+
+    // A desktop started from the login shell of a text console, without
+    // `exec`: the console's shell is above the desktop, and an approval that
+    // reached it would cover every terminal on that desktop.
+    #[test]
+    fn an_approval_never_covers_a_desktop_started_from_a_shell() {
+        assert_eq!(
+            covered(&["ssh", "git", "zsh", "foot", "sway", "-zsh"]),
+            ["ssh", "git"]
+        );
+        assert_eq!(
+            covered(&["ssh", "git", "zsh", "kitty", "Hyprland", "-bash"]),
+            ["ssh", "git"]
+        );
+        // startx, with an .xinitrc that sh runs and that doesn't exec
+        assert_eq!(
+            covered(&[
+                "ssh",
+                "git",
+                "bash",
+                "xterm",
+                "openbox",
+                "sh /home/u/.xinitrc",
+                "xinit /home/u/.xinitrc -- /usr/bin/X",
+                "/bin/sh /usr/bin/startx",
+                "-zsh"
+            ]),
+            ["ssh", "git"]
+        );
+        // an agent in a terminal on that desktop
+        assert_eq!(
+            covered(&[
+                "ssh", "git", "bash -c", "my-agent", "zsh", "foot", "sway",
+                "-zsh"
+            ]),
+            ["ssh", "git", "bash -c", "my-agent"]
+        );
+        // git started by an editor the desktop started, with no terminal:
+        // the desktop stops the search, and the fallback covers ssh and its
+        // parent at most
+        assert_eq!(
+            covered(&["ssh", "git", "code", "sway", "-zsh"]),
+            ["ssh", "git"]
+        );
+        assert_eq!(
+            covered(&[
+                "ssh", "git", "bash -c", "code", "dwm", "xinit", "-zsh"
+            ]),
+            ["ssh", "git"]
+        );
+    }
+
+    #[test]
+    fn a_shell_runs_a_command_when_its_arguments_say_so() {
+        let runs = |cmdline: &str| {
+            super::runs_command(kernel_name(cmdline), &args(cmdline))
+        };
+        for cmdline in [
+            "sh -c",
+            "bash -lc",
+            "bash -ec",
+            "-bash -c",
+            "zsh -i -c",
+            "bash -o pipefail -c",
+            "bash -euo pipefail -c",
+            "bash +o history -c",
+            "bash --norc --noprofile -c",
+            "bash ./deploy.sh",
+            "/bin/sh -e /usr/bin/startx",
+            "bash -- script",
+            "fish --command",
+            "fish --command=ls",
+            "fish -c",
+            "fish script.fish",
+            "fish -d all script.fish",
+            "nu -c",
+            "nu --commands",
+            "nu build.nu",
+            "tcsh -f script.csh",
+            "pwsh -NoProfile -Command",
+            "pwsh -c",
+            "pwsh ./build.ps1",
+            "elvish -c",
+            "elvish script.elv",
+        ] {
+            assert!(runs(cmdline), "{cmdline}");
+        }
+        for cmdline in [
+            "bash",
+            "-zsh",
+            "zsh -l",
+            "bash --login",
+            "bash -i",
+            "bash -o vi",
+            "bash -O extglob",
+            "bash --",
+            "bash --rcfile /tmp/rc",
+            "bash --init-file=/tmp/rc",
+            "bash -s",
+            "bash -s arg",
+            "sh -",
+            "fish -C init",
+            "fish --init-command init",
+            "fish -l",
+            "fish -p /tmp/profile",
+            "nu --config /tmp/config.nu",
+            "pwsh -NoLogo",
+            "pwsh",
+            "elvish -norc",
+            "zsh -1",
+            "",
+        ] {
+            assert!(!runs(cmdline), "{cmdline}");
+        }
     }
 
     #[test]
@@ -984,21 +1310,23 @@ mod tests {
         // under it: the programs above the session's shell are another
         // session's, and sharing them must not share the approval
         assert_eq!(
-            covered(&["ssh", "git", "bash", "codex", "fish", "tmux", "bash"]),
-            ["ssh", "git", "bash", "codex"]
+            covered(&[
+                "ssh", "git", "bash -c", "codex", "fish", "tmux", "bash"
+            ]),
+            ["ssh", "git", "bash -c", "codex"]
         );
         // tmux: server and SCREEN as kernel names
         assert_eq!(
             covered(&[
                 "ssh",
                 "git",
-                "bash",
+                "bash -c",
                 "codex",
                 "fish",
                 "tmux: server",
                 "bash"
             ]),
-            ["ssh", "git", "bash", "codex"]
+            ["ssh", "git", "bash -c", "codex"]
         );
         assert_eq!(
             covered(&["ssh", "git", "codex", "fish", "SCREEN", "bash"]),
@@ -1093,6 +1421,11 @@ mod tests {
             "SCREEN",
             "zellij",
             "-tmux",
+            "sway",
+            "Hyprland",
+            "xinit",
+            "Xorg",
+            "startx",
         ] {
             assert!(super::is_multiplexer(multiplexer), "{multiplexer}");
             assert!(!super::is_shell(multiplexer), "{multiplexer}");
@@ -1130,6 +1463,7 @@ mod tests {
             kernel_name: "ssh".to_string(),
             pid: 42,
             sid: None,
+            runs_command: false,
             id: None,
         };
         assert_eq!(same.prompt_label(32), "ssh (pid 42)");
@@ -1139,6 +1473,7 @@ mod tests {
             kernel_name: "node".to_string(),
             pid: 43,
             sid: None,
+            runs_command: false,
             id: None,
         };
         assert_eq!(script.prompt_label(32), "pi (node, pid 43)");
@@ -1148,6 +1483,7 @@ mod tests {
             kernel_name: "evil".to_string(),
             pid: 44,
             sid: None,
+            runs_command: false,
             id: None,
         };
         assert_eq!(spoofed.prompt_label(32), "git (evil, pid 44)");
