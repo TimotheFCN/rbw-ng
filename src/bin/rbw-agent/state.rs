@@ -33,10 +33,12 @@ impl Deadline {
     }
 }
 
-// A signature the person approved: the key it was for, the programs that
+// A signature the person approved: the key it was for, what it was for
+// (the server logged in to, or the namespace signed for), the programs that
 // asked, and when the approval runs out.
 struct SshApproval {
     key: String,
+    target: crate::signed::Target,
     programs: Vec<crate::peer::Id>,
     until: Deadline,
 }
@@ -53,16 +55,18 @@ pub struct SshApprovals {
 }
 
 impl SshApprovals {
-    // Whether a signature with this key was approved recently enough for
-    // one of the programs that is asking now.
+    // Whether a signature with this key, for this target, was approved
+    // recently enough for one of the programs that is asking now.
     pub fn allows(
         &mut self,
         key: &str,
+        target: &crate::signed::Target,
         programs: &[crate::peer::Id],
     ) -> bool {
         self.forget_passed();
         self.given.iter().any(|approval| {
             approval.key == key
+                && approval.target == *target
                 && programs.iter().any(|id| approval.programs.contains(id))
         })
     }
@@ -79,6 +83,7 @@ impl SshApprovals {
         &mut self,
         generation: u64,
         key: &str,
+        target: &crate::signed::Target,
         programs: &[crate::peer::Id],
         ttl: std::time::Duration,
     ) -> bool {
@@ -88,19 +93,21 @@ impl SshApprovals {
         {
             return false;
         }
-        self.add_for(key, programs, ttl);
+        self.add_for(key, target, programs, ttl);
         true
     }
 
     fn add_for(
         &mut self,
         key: &str,
+        target: &crate::signed::Target,
         programs: &[crate::peer::Id],
         length: std::time::Duration,
     ) {
         self.forget_passed();
         self.given.push(SshApproval {
             key: key.to_string(),
+            target: target.clone(),
             programs: programs.to_vec(),
             until: Deadline::after(length),
         });
@@ -420,6 +427,14 @@ mod test {
 
     use super::*;
     use crate::peer::Id;
+    use crate::signed::Target;
+
+    fn github() -> Target {
+        Target::Login {
+            user: "git".to_string(),
+            host_key: Some("SHA256:github".to_string()),
+        }
+    }
 
     #[tokio::test]
     async fn waiting_syncs_share_the_next_one() {
@@ -486,21 +501,72 @@ mod test {
             (Id::new(10, 1), Id::new(9, 1), Id::new(8, 1));
         let key = "yzd-first";
         let mut approvals = SshApprovals::default();
-        assert!(!approvals.allows(key, &[ssh, shell, agent]));
+        assert!(!approvals.allows(key, &github(), &[ssh, shell, agent]));
 
         let ttl = std::time::Duration::from_secs(60);
-        approvals.add(approvals.generation(), key, &[ssh, shell, agent], ttl);
-        assert!(approvals.allows(key, &[ssh, shell, agent]));
+        approvals.add(
+            approvals.generation(),
+            key,
+            &github(),
+            &[ssh, shell, agent],
+            ttl,
+        );
+        assert!(approvals.allows(key, &github(), &[ssh, shell, agent]));
         // the next connection, from the same programs, is the point of it
-        assert!(approvals.allows(key, &[Id::new(11, 1), shell, agent]));
+        assert!(approvals.allows(
+            key,
+            &github(),
+            &[Id::new(11, 1), shell, agent]
+        ));
         // another key was not approved
-        assert!(!approvals.allows("yzd-other", &[ssh, shell, agent]));
+        assert!(!approvals.allows(
+            "yzd-other",
+            &github(),
+            &[ssh, shell, agent]
+        ));
         // nor were other programs
-        assert!(!approvals.allows(key, &[Id::new(12, 1), Id::new(13, 1)]));
+        assert!(!approvals.allows(
+            key,
+            &github(),
+            &[Id::new(12, 1), Id::new(13, 1)]
+        ));
 
         // the vault locked, so nothing is left to sign with
         approvals.clear();
-        assert!(!approvals.allows(key, &[ssh, shell, agent]));
+        assert!(!approvals.allows(key, &github(), &[ssh, shell, agent]));
+    }
+
+    #[test]
+    fn an_approval_holds_for_what_was_signed() {
+        let programs = [Id::new(10, 1)];
+        let key = "yzd-first";
+        let ttl = std::time::Duration::from_secs(60);
+        let mut approvals = SshApprovals::default();
+        approvals.add(approvals.generation(), key, &github(), &programs, ttl);
+        let git = Target::Sshsig {
+            namespace: "git".to_string(),
+        };
+        approvals.add(approvals.generation(), key, &git, &programs, ttl);
+        assert!(approvals.allows(key, &github(), &programs));
+        assert!(approvals.allows(key, &git, &programs));
+
+        // a fetch from one server approves nothing for another, nor for
+        // another user on it
+        let prod = Target::Login {
+            user: "git".to_string(),
+            host_key: Some("SHA256:prod".to_string()),
+        };
+        assert!(!approvals.allows(key, &prod, &programs));
+        let root = Target::Login {
+            user: "root".to_string(),
+            host_key: Some("SHA256:github".to_string()),
+        };
+        assert!(!approvals.allows(key, &root, &programs));
+        // a commit signature approves nothing for a file signature
+        let file = Target::Sshsig {
+            namespace: "file".to_string(),
+        };
+        assert!(!approvals.allows(key, &file, &programs));
     }
 
     #[test]
@@ -514,16 +580,23 @@ mod test {
         // prompt was up
         let ttl = std::time::Duration::from_secs(60);
         approvals.clear();
-        assert!(!approvals.add(asked_at, key, &programs, ttl));
-        assert!(!approvals.allows(key, &programs));
+        assert!(!approvals.add(asked_at, key, &github(), &programs, ttl));
+        assert!(!approvals.allows(key, &github(), &programs));
         // zero ttl or empty programs is not kept
         assert!(!approvals.add(
             approvals.generation(),
             key,
+            &github(),
             &programs,
             std::time::Duration::ZERO
         ));
-        assert!(!approvals.add(approvals.generation(), key, &[], ttl));
+        assert!(!approvals.add(
+            approvals.generation(),
+            key,
+            &github(),
+            &[],
+            ttl
+        ));
     }
 
     #[test]
@@ -531,8 +604,13 @@ mod test {
         let key = "yzd-first";
         let programs = [Id::new(10, 1)];
         let mut approvals = SshApprovals::default();
-        approvals.add_for(key, &programs, std::time::Duration::ZERO);
-        assert!(!approvals.allows(key, &programs));
+        approvals.add_for(
+            key,
+            &github(),
+            &programs,
+            std::time::Duration::ZERO,
+        );
+        assert!(!approvals.allows(key, &github(), &programs));
     }
 
     #[test]

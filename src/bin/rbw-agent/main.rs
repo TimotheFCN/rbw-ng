@@ -16,6 +16,7 @@ mod reprompt;
 mod scripted;
 mod security_key;
 mod session;
+mod signed;
 mod sock;
 mod ssh_agent;
 mod state;

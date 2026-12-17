@@ -78,13 +78,31 @@ const MAX_PROMPT_NAME_CHARS: usize = 32;
 // or a forwarded agent connection, from OpenSSH's session-bind@openssh.com
 // extension. Forwarded connections, and connections where we can't tell
 // (older OpenSSH, non-OpenSSH clients, or raw socket forwarding), never use
-// or store cached approvals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// or store cached approvals for logging in.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SessionBinding {
     Unbound,
-    LocalAuth,
+    // Bound for logging in to this server.
+    LocalAuth(BoundServer),
+    // Bound for forwarding the agent to another host: every request on the
+    // connection comes from there.
     Forwarded,
     Invalid,
+}
+
+impl SessionBinding {
+    fn is_forwarded(&self) -> bool {
+        *self == Self::Forwarded
+    }
+}
+
+// The server a connection was bound to log in to, as session-bind gave it
+// and with its signature checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoundServer {
+    session_id: Vec<u8>,
+    // the SHA256 fingerprint of its host key
+    host_key: String,
 }
 
 // One connection from an ssh client.
@@ -133,7 +151,15 @@ impl SshSession {
                 if bind.is_forwarding {
                     self.binding = SessionBinding::Forwarded;
                 } else {
-                    self.binding = SessionBinding::LocalAuth;
+                    self.binding = SessionBinding::LocalAuth(BoundServer {
+                        session_id: bind.session_id,
+                        host_key: bind
+                            .host_key
+                            .fingerprint(
+                                ssh_agent_lib::ssh_key::HashAlg::Sha256,
+                            )
+                            .to_string(),
+                    });
                 }
                 Response::Success
             }
@@ -142,7 +168,7 @@ impl SshSession {
                 // same forwarded connection; it stays forwarded.
                 Response::Success
             }
-            SessionBinding::LocalAuth | SessionBinding::Invalid => {
+            SessionBinding::LocalAuth(_) | SessionBinding::Invalid => {
                 // OpenSSH PROTOCOL.agent forbids rebinding a connection
                 // already bound for user authentication.
                 self.binding = SessionBinding::Invalid;
@@ -151,17 +177,60 @@ impl SshSession {
         }
     }
 
+    // What a signature with `data` is for, for the prompt, and whether an
+    // approval for it can be kept: only for logging in on a connection bound
+    // to the server that the data names, so that what it is for is the
+    // server's own host key and not something the program asking could
+    // choose.
+    fn target(&self, data: &[u8]) -> (Option<crate::signed::Target>, bool) {
+        use crate::signed::{Signed, Target};
+
+        match crate::signed::parse(data) {
+            Signed::Login {
+                session_id,
+                user,
+                host_key,
+            } => {
+                let server = match &self.binding {
+                    SessionBinding::LocalAuth(server)
+                        if server.session_id == session_id
+                            && host_key.as_deref().is_none_or(|blob| {
+                                fingerprint(blob).as_ref()
+                                    == Some(&server.host_key)
+                            }) =>
+                    {
+                        Some(server.host_key.clone())
+                    }
+                    _ => None,
+                };
+                let keep = server.is_some();
+                (
+                    Some(Target::Login {
+                        user,
+                        host_key: server,
+                    }),
+                    keep,
+                )
+            }
+            Signed::Sshsig { namespace } => {
+                (Some(Target::Sshsig { namespace }), false)
+            }
+            Signed::Other => (None, false),
+        }
+    }
+
     // With ssh_confirm on, asks the person to approve the signature: Touch
     // ID, an Apple Watch or the login password on macOS, a pinentry dialog
     // elsewhere. Anything but an approval refuses the signature.
     //
-    // When ssh_confirm_ttl > 0 and this is a verified local (non-forwarded)
-    // SSH authentication, an approval holds for the listed programs and that
-    // key for ssh_confirm_ttl or until the vault locks.
+    // When ssh_confirm_ttl > 0 and the agent knows what the signature is for
+    // (see target()), an approval holds for the listed programs, that key
+    // and that target for ssh_confirm_ttl or until the vault locks.
     async fn confirm_sign(
         &mut self,
         key_name: &str,
         key: &str,
+        data: &[u8],
     ) -> Result<(), ssh_agent_lib::error::AgentError> {
         let (ssh_confirm, ttl) = {
             let state = self.state.lock().await;
@@ -175,11 +244,17 @@ impl SshSession {
             let chain = self.ensure_chain();
             (chain.ids(), chain.one_line())
         };
-        let local_auth = self.binding == SessionBinding::LocalAuth;
+        let (target, keep) = self.target(data);
+        // an approval is kept only for something to keep it for
+        let kept_for =
+            target.as_ref().filter(|_| keep && !programs.is_empty());
+        let for_what = target
+            .as_ref()
+            .map_or_else(String::new, |target| format!(" ({target})"));
         let description =
             crate::peer::printable(key_name, MAX_KEY_NAME_CHARS);
 
-        if local_auth && !ttl.is_zero() && !programs.is_empty() {
+        if let Some(target) = kept_for.filter(|_| !ttl.is_zero()) {
             let mut state = self.state.lock().await;
             state.lock_if_expired();
             if state.needs_unlock() {
@@ -189,11 +264,11 @@ impl SshSession {
                 return Ok(());
             }
             if !state.ssh_confirm_ttl.is_zero()
-                && state.ssh_approvals.allows(key, &programs)
+                && state.ssh_approvals.allows(key, target, &programs)
             {
                 log::info!(
-                    "signing with {key} for {one_line} without asking: \
-                     approved earlier"
+                    "signing with {key}{for_what} for {one_line} without \
+                     asking: approved earlier"
                 );
                 return Ok(());
             }
@@ -213,34 +288,35 @@ impl SshSession {
                 return Ok(());
             }
             let current_ttl = state.ssh_confirm_ttl;
-            if local_auth
-                && !current_ttl.is_zero()
-                && !programs.is_empty()
-                && state.ssh_approvals.allows(key, &programs)
-            {
-                log::info!(
-                    "signing with {key} for {one_line} without asking: \
-                     approved while it waited"
-                );
-                return Ok(());
+            if let Some(target) = kept_for {
+                if !current_ttl.is_zero()
+                    && state.ssh_approvals.allows(key, target, &programs)
+                {
+                    log::info!(
+                        "signing with {key}{for_what} for {one_line} \
+                         without asking: approved while it waited"
+                    );
+                    return Ok(());
+                }
             }
             (state.ssh_approvals.generation(), current_ttl)
         };
 
-        let cache_ttl =
-            (local_auth && !effective_ttl.is_zero() && !programs.is_empty())
-                .then_some(effective_ttl);
-        let forwarded = self.binding == SessionBinding::Forwarded;
+        let cache_ttl = kept_for
+            .filter(|_| !effective_ttl.is_zero())
+            .map(|_| effective_ttl);
+        let forwarded = self.binding.is_forwarded();
 
         // an approval answers with nothing, so say what is being asked. The
         // name of the entry is for the person reading the prompt: the log
         // keeps the key's fingerprint and the programs.
-        log::info!("asking to sign with {key} for {one_line}");
+        log::info!("asking to sign with {key}{for_what} for {one_line}");
+        let action = action_text(&description, target.as_ref());
         let (text, shown) = {
             let chain = self.ensure_chain();
             prompt_text(
                 chain,
-                &description,
+                &action,
                 PROMPT_STYLE,
                 cache_ttl,
                 forwarded,
@@ -266,11 +342,12 @@ impl SshSession {
         if !state.ssh_confirm {
             return Ok(());
         }
-        if let Some(ttl) = cache_ttl {
+        if let (Some(ttl), Some(target)) = (cache_ttl, kept_for) {
             if shown > 0
                 && !state.ssh_approvals.add(
                     generation,
                     key,
+                    target,
                     &programs[..shown],
                     ttl,
                 )
@@ -299,6 +376,47 @@ impl SshSession {
         let environment = self.state.lock().await.last_environment().clone();
         rbw::pinentry::confirm(&pinentry, text, &environment).await?;
         Ok(())
+    }
+}
+
+// The SHA256 fingerprint of a host key, from its wire encoding.
+fn fingerprint(blob: &[u8]) -> Option<String> {
+    let key = ssh_agent_lib::ssh_key::PublicKey::from_bytes(blob).ok()?;
+    Some(
+        key.fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+            .to_string(),
+    )
+}
+
+// What the signature does, in the words of the prompt: "log in as "git"
+// with the SSH key "work" to the server whose host key is SHA256:...", or
+// "sign for "git" with the SSH key "work"". The user and the namespace are
+// in the data that gets signed, so they say what the signature is for, but
+// they are chosen by the program that asks, so they are made printable.
+fn action_text(
+    key_name: &str,
+    target: Option<&crate::signed::Target>,
+) -> String {
+    use crate::signed::Target;
+
+    match target {
+        Some(Target::Login { user, host_key }) => {
+            let user = crate::peer::printable(user, MAX_PROMPT_NAME_CHARS);
+            let server = host_key.as_ref().map_or_else(String::new, |key| {
+                format!(" to the server whose host key is {key}")
+            });
+            format!(
+                "log in as \"{user}\" with the SSH key \"{key_name}\"{server}"
+            )
+        }
+        Some(Target::Sshsig { namespace }) => {
+            let namespace =
+                crate::peer::printable(namespace, MAX_PROMPT_NAME_CHARS);
+            format!(
+                "sign for \"{namespace}\" with the SSH key \"{key_name}\""
+            )
+        }
+        None => format!("sign with the SSH key \"{key_name}\""),
     }
 }
 
@@ -365,13 +483,14 @@ const PROMPT_STYLE: PromptStyle = PromptStyle::Macos;
 #[cfg(not(target_os = "macos"))]
 const PROMPT_STYLE: PromptStyle = PromptStyle::Pinentry;
 
-// What the prompt shows: the programs behind the request, one under the one
-// that started it, plus how long an approval lasts when caching applies.
-// Returns the text and how many of the covered programs it fit, which is all
-// an approval can be for (or 0 when not caching).
+// What the prompt shows: what the signature does, the programs behind the
+// request, one under the one that started it, plus how long an approval
+// lasts when caching applies. `action` is what action_text() says. Returns
+// the text and how many of the covered programs it fit, which is all an
+// approval can be for (or 0 when not caching).
 fn prompt_text(
     chain: &crate::peer::Chain,
-    key_name: &str,
+    action: &str,
     style: PromptStyle,
     cache_ttl: Option<std::time::Duration>,
     forwarded: bool,
@@ -383,80 +502,63 @@ fn prompt_text(
             .started_from()
             .map(|name| crate::peer::printable(name, MAX_PROMPT_NAME_CHARS));
         let text = match (style, forwarded, who) {
-            (PromptStyle::Macos, true, Some(who)) => format!(
-                "sign with the SSH key \"{key_name}\" for a forwarded SSH \
-                 connection from {who}"
-            ),
-            (PromptStyle::Macos, true, None) => format!(
-                "sign with the SSH key \"{key_name}\" for a forwarded SSH \
-                 connection"
-            ),
-            (PromptStyle::Macos, false, Some(who)) => {
-                format!("sign with the SSH key \"{key_name}\" for {who}")
+            (PromptStyle::Macos, true, Some(who)) => {
+                format!("{action} for a forwarded SSH connection from {who}")
             }
-            (PromptStyle::Macos, false, None) => format!(
-                "sign with the SSH key \"{key_name}\" for an unknown program"
-            ),
+            (PromptStyle::Macos, true, None) => {
+                format!("{action} for a forwarded SSH connection")
+            }
+            (PromptStyle::Macos, false, Some(who)) => {
+                format!("{action} for {who}")
+            }
+            (PromptStyle::Macos, false, None) => {
+                format!("{action} for an unknown program")
+            }
             (PromptStyle::Pinentry, true, Some(who)) => format!(
-                "Allow a forwarded SSH connection from {who} to sign with \
-                 the SSH key \"{key_name}\"?"
+                "Allow a forwarded SSH connection from {who} to {action}?"
             ),
-            (PromptStyle::Pinentry, true, None) => format!(
-                "Allow a forwarded SSH connection to sign with the SSH key \
-                 \"{key_name}\"?"
-            ),
-            (PromptStyle::Pinentry, false, Some(who)) => format!(
-                "Allow {who} to sign with the SSH key \"{key_name}\"?"
-            ),
-            (PromptStyle::Pinentry, false, None) => format!(
-                "Allow an unknown program to sign with the SSH key \
-                 \"{key_name}\"?"
-            ),
+            (PromptStyle::Pinentry, true, None) => {
+                format!("Allow a forwarded SSH connection to {action}?")
+            }
+            (PromptStyle::Pinentry, false, Some(who)) => {
+                format!("Allow {who} to {action}?")
+            }
+            (PromptStyle::Pinentry, false, None) => {
+                format!("Allow an unknown program to {action}?")
+            }
         };
         return (text, 0);
     }
 
     let mut lines = match (style, cache_ttl, forwarded) {
         (PromptStyle::Macos, Some(ttl), _) => vec![
-            format!(
-                "sign with the SSH key \"{key_name}\" for these programs \
-                 (and any they start):"
-            ),
+            format!("{action} for these programs (and any they start):"),
             format!(
                 "(no prompt for {}, or until the vault locks)",
                 approval_window(ttl)
             ),
         ],
-        (PromptStyle::Macos, None, true) => vec![format!(
-            "sign with the SSH key \"{key_name}\" for a forwarded SSH \
-             connection through:"
-        )],
-        (PromptStyle::Macos, None, false) => {
-            vec![format!("sign with the SSH key \"{key_name}\" for:")]
+        (PromptStyle::Macos, None, true) => {
+            vec![format!("{action} for a forwarded SSH connection through:")]
         }
+        (PromptStyle::Macos, None, false) => vec![format!("{action} for:")],
         (PromptStyle::Pinentry, Some(ttl), _) => vec![
-            format!(
-                "Allow these programs (and any they start) to sign with the \
-                 SSH key \"{key_name}\"?"
-            ),
+            format!("Allow these programs (and any they start) to {action}?"),
             format!(
                 "(no prompt for {}, or until the vault locks)",
                 approval_window(ttl)
             ),
         ],
-        (PromptStyle::Pinentry, None, true) => vec![format!(
-            "Allow a forwarded SSH connection to sign with the SSH key \
-             \"{key_name}\"?"
-        )],
+        (PromptStyle::Pinentry, None, true) => {
+            vec![format!("Allow a forwarded SSH connection to {action}?")]
+        }
         (PromptStyle::Pinentry, None, false) => {
             let subject = if steps.len() == 1 {
                 "this program"
             } else {
                 "these programs"
             };
-            vec![format!(
-                "Allow {subject} to sign with the SSH key \"{key_name}\"?"
-            )]
+            vec![format!("Allow {subject} to {action}?")]
         }
     };
 
@@ -600,7 +702,7 @@ impl ssh_agent_lib::agent::Session for SshSession {
         let key = private_key
             .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
             .to_string();
-        self.confirm_sign(&key_name, &key).await?;
+        self.confirm_sign(&key_name, &key, &request.data).await?;
 
         match private_key.key_data() {
             ssh_agent_lib::ssh_key::private::KeypairData::Ed25519(key) => key
@@ -668,15 +770,32 @@ impl ssh_agent_lib::agent::Session for SshSession {
 mod tests {
     use super::*;
 
+    const SESSION_ID: &[u8] = b"test-session-id";
+
+    fn host_keypair() -> ssh_agent_lib::ssh_key::private::Ed25519Keypair {
+        ssh_agent_lib::ssh_key::private::Ed25519Keypair::from_seed(
+            &[42u8; 32],
+        )
+    }
+
+    // The host key the session-binds below are signed with, as the wire
+    // encodes it.
+    fn host_key_blob() -> Vec<u8> {
+        ssh_agent_lib::ssh_key::PublicKey::from(
+            ssh_agent_lib::ssh_key::public::KeyData::Ed25519(
+                host_keypair().public,
+            ),
+        )
+        .to_bytes()
+        .unwrap()
+    }
+
     fn make_session_bind_extension(
         is_forwarding: bool,
         corrupt_sig: bool,
     ) -> ssh_agent_lib::proto::Extension {
-        let keypair =
-            ssh_agent_lib::ssh_key::private::Ed25519Keypair::from_seed(
-                &[42u8; 32],
-            );
-        let session_id = b"test-session-id".to_vec();
+        let keypair = host_keypair();
+        let session_id = SESSION_ID.to_vec();
         let mut sig = keypair.try_sign(&session_id).unwrap();
         if corrupt_sig {
             let mut bytes = sig.as_bytes().to_vec();
@@ -747,7 +866,14 @@ mod tests {
         let resp = session
             .handle_session_bind(&make_session_bind_extension(false, false));
         assert!(matches!(resp, Response::Success));
-        assert_eq!(session.binding, SessionBinding::LocalAuth);
+        assert_eq!(
+            session.binding,
+            SessionBinding::LocalAuth(BoundServer {
+                session_id: SESSION_ID.to_vec(),
+                host_key: fingerprint(&host_key_blob()).unwrap(),
+            })
+        );
+        assert!(!session.binding.is_forwarded());
 
         // Rebinding a LocalAuth session is rejected and becomes Invalid
         let resp = session
@@ -761,6 +887,7 @@ mod tests {
             .handle_session_bind(&make_session_bind_extension(true, false));
         assert!(matches!(resp, Response::Success));
         assert_eq!(session.binding, SessionBinding::Forwarded);
+        assert!(session.binding.is_forwarded());
         let resp = session
             .handle_session_bind(&make_session_bind_extension(false, false));
         assert!(matches!(resp, Response::Success));
@@ -779,7 +906,11 @@ mod tests {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
         let mut session = dummy_session();
         session.peer_pid = crate::peer::peer_pid(&a);
-        session.binding = SessionBinding::LocalAuth;
+        session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        let data = crate::signed::tests::login(SESSION_ID, "git", None);
+        let (target, keep) = session.target(&data);
+        assert!(keep);
         let ids = session.ensure_chain().ids();
         assert_ne!(ids, Vec::new());
         {
@@ -788,6 +919,7 @@ mod tests {
             assert!(state.ssh_approvals.add(
                 generation,
                 "SHA256:test",
+                &target.unwrap(),
                 &ids,
                 std::time::Duration::from_secs(3600),
             ));
@@ -795,13 +927,138 @@ mod tests {
         // priv_key is None (vault locked), so confirm_sign must refuse
         // instead of using the cached approval
         let err = session
-            .confirm_sign("test-key", "SHA256:test")
+            .confirm_sign("test-key", "SHA256:test", &data)
             .await
             .unwrap_err();
         assert!(
             err.to_string()
                 .contains("locked while waiting for approval"),
             "{err}"
+        );
+    }
+
+    // An approval for logging in is kept only when the connection was bound
+    // to the server that the data to sign is for, so that it is kept for that
+    // server's host key.
+    #[tokio::test]
+    async fn an_approval_is_kept_for_the_server_the_connection_is_bound_to() {
+        use crate::signed::tests::{login, sshsig};
+        use crate::signed::Target;
+
+        let host_key = fingerprint(&host_key_blob()).unwrap();
+        let bound = || {
+            let mut session = dummy_session();
+            session.handle_session_bind(&make_session_bind_extension(
+                false, false,
+            ));
+            session
+        };
+        let to_server = Target::Login {
+            user: "git".to_string(),
+            host_key: Some(host_key),
+        };
+        let unknown_server = Target::Login {
+            user: "git".to_string(),
+            host_key: None,
+        };
+
+        assert_eq!(
+            bound().target(&login(SESSION_ID, "git", None)),
+            (Some(to_server.clone()), true)
+        );
+        assert_eq!(
+            bound().target(&login(SESSION_ID, "git", Some(&host_key_blob()))),
+            (Some(to_server), true)
+        );
+        // a login for another session, or that names another server, is not
+        // for the server the connection is bound to
+        assert_eq!(
+            bound().target(&login(b"another session", "git", None)),
+            (Some(unknown_server.clone()), false)
+        );
+        let other_host = ssh_agent_lib::ssh_key::PublicKey::from(
+            ssh_agent_lib::ssh_key::public::KeyData::Ed25519(
+                ssh_agent_lib::ssh_key::private::Ed25519Keypair::from_seed(
+                    &[7u8; 32],
+                )
+                .public,
+            ),
+        )
+        .to_bytes()
+        .unwrap();
+        assert_eq!(
+            bound().target(&login(SESSION_ID, "git", Some(&other_host))),
+            (Some(unknown_server.clone()), false)
+        );
+        assert_eq!(
+            bound().target(&login(SESSION_ID, "git", Some(b"not a key"))),
+            (Some(unknown_server.clone()), false)
+        );
+
+        // forwarded and unbound connections
+        let mut forwarded = dummy_session();
+        forwarded
+            .handle_session_bind(&make_session_bind_extension(true, false));
+        assert_eq!(
+            forwarded.target(&login(SESSION_ID, "git", None)),
+            (Some(unknown_server.clone()), false)
+        );
+        assert_eq!(
+            dummy_session().target(&login(SESSION_ID, "git", None)),
+            (Some(unknown_server), false)
+        );
+
+        // a signature by ssh-keygen says its namespace
+        assert_eq!(
+            bound().target(&sshsig("git")),
+            (
+                Some(Target::Sshsig {
+                    namespace: "git".to_string()
+                }),
+                false
+            )
+        );
+        // and anything else says nothing
+        assert_eq!(dummy_session().target(b"data"), (None, false));
+    }
+
+    #[test]
+    fn the_prompt_says_what_the_signature_is_for() {
+        use crate::signed::Target;
+
+        assert_eq!(
+            action_text("work", None),
+            "sign with the SSH key \"work\""
+        );
+        assert_eq!(
+            action_text(
+                "work",
+                Some(&Target::Login {
+                    user: "git".to_string(),
+                    host_key: Some("SHA256:abc".to_string()),
+                })
+            ),
+            "log in as \"git\" with the SSH key \"work\" to the server whose \
+             host key is SHA256:abc"
+        );
+        assert_eq!(
+            action_text(
+                "work",
+                Some(&Target::Login {
+                    user: "git".to_string(),
+                    host_key: None,
+                })
+            ),
+            "log in as \"git\" with the SSH key \"work\""
+        );
+        assert_eq!(
+            action_text(
+                "work",
+                Some(&Target::Sshsig {
+                    namespace: "git\nfake line".to_string(),
+                })
+            ),
+            "sign for \"git?fake line\" with the SSH key \"work\""
         );
     }
 
@@ -849,7 +1106,7 @@ mod tests {
         // macOS cached prompt
         let (text, shown) = prompt_text(
             &chain,
-            "yzd-first",
+            &action_text("yzd-first", None),
             PromptStyle::Macos,
             Some(ttl),
             false,
@@ -874,7 +1131,7 @@ mod tests {
         // macOS uncached (ask every time) prompt omits the cache line
         let (text, shown) = prompt_text(
             &chain,
-            "yzd-first",
+            &action_text("yzd-first", None),
             PromptStyle::Macos,
             None,
             false,
@@ -890,7 +1147,7 @@ mod tests {
         // Pinentry (Linux) gets a full question
         let (text, shown) = prompt_text(
             &chain,
-            "yzd-first",
+            &action_text("yzd-first", None),
             PromptStyle::Pinentry,
             Some(ttl),
             false,
@@ -916,7 +1173,7 @@ mod tests {
         // Pinentry uncached forwarded prompt
         let (text, shown) = prompt_text(
             &chain,
-            "yzd-first",
+            &action_text("yzd-first", None),
             PromptStyle::Pinentry,
             None,
             true,
