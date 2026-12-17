@@ -3075,6 +3075,9 @@ fn icon_redirect_allowed(url: &url::Url) -> bool {
 }
 
 #[cfg(test)]
+mod v2_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

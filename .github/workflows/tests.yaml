@@ -64,7 +64,7 @@ jobs:
           shellcheck packaging/*.sh packaging/*/*.sh \
             tools/check-macos tools/generate_wordlist tools/release
           python3 -I -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' \
-            tools/scripting-check
+            tools/scripting-check tools/v2-fixtures
 
   # rbw driven the way a program drives it, against a real Vaultwarden.
   scripting-check:
