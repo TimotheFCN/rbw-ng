@@ -27,9 +27,13 @@
   compositor. They never include another user's process. Without such a
   shell, at most the program that asked and its parent are covered.
   Programs are matched by pid and start time, and shells by the kernel's
-  name for them. Changing `ssh_confirm_ttl` applies to a running agent
-  without locking the vault, and drops the approvals given so far.
-  `rbw config show` lists it. (m11y, #20)
+  name for them. A connection is tied to the process that made it when the
+  agent accepts it (with a pidfd on Linux 6.5 and later): if that process
+  has exited by the time a signature needs its programs, or its pid has
+  gone to another, the request is asked about as coming from an unknown
+  program and is never covered. Changing `ssh_confirm_ttl` applies to a
+  running agent without locking the vault, and drops the approvals given
+  so far. `rbw config show` lists it. (m11y, #20)
 * `rbw unlock --device` lets an already logged-in profile unlock after
   approval in another Bitwarden app. Compare the request fingerprint shown
   in the terminal before approving. The command can refresh an expired

@@ -21,6 +21,164 @@ pub fn peer_pid(socket: &tokio::net::UnixStream) -> Option<libc::pid_t> {
     socket.peer_cred().ok().and_then(|cred| cred.pid())
 }
 
+// The program on the other end of a connection, as it was when the agent
+// accepted the connection: its pid, and when the process behind that pid
+// started. A request can come long after the connection was made, by when
+// the program may have exited (or handed the connection to another one) and
+// its pid may belong to another process. The start time tells them apart, so
+// that a request is never put down to programs that did not make it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pid: libc::pid_t,
+    // None when the agent can't tell, such as when the program had already
+    // exited
+    started: Option<u64>,
+}
+
+impl Peer {
+    pub fn pid(&self) -> libc::pid_t {
+        self.pid
+    }
+}
+
+#[cfg(test)]
+impl Peer {
+    pub fn new(pid: libc::pid_t, started: Option<u64>) -> Self {
+        Self { pid, started }
+    }
+}
+
+// Who connected, taken when the connection is accepted. This only reads
+// when the process started; the programs above it are read when a
+// signature needs them.
+pub fn peer(socket: &tokio::net::UnixStream) -> Option<Peer> {
+    let pid = peer_pid(socket)?;
+    Some(Peer {
+        pid,
+        started: connected_started(socket, pid),
+    })
+}
+
+// When the process that connected started. The pid the kernel gives is the
+// one it had when it connected, which by now may be another process's.
+// Linux 6.5 and later also give a pidfd for the process that connected:
+// while that process is still there its pid can't be reused, so a start
+// time read before checking that it is still there is its own. Without a
+// pidfd, the start time is what the pid has now, which leaves the short time
+// between the connection and its acceptance.
+#[cfg(target_os = "linux")]
+fn connected_started(
+    socket: &tokio::net::UnixStream,
+    pid: libc::pid_t,
+) -> Option<u64> {
+    match peer_pidfd(socket) {
+        Ok(pidfd) => {
+            let started = process_started(pid)?;
+            is_running(&pidfd).then_some(started)
+        }
+        // the kernel doesn't have SO_PEERPIDFD
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOPROTOOPT | libc::EINVAL)
+            ) =>
+        {
+            process_started(pid)
+        }
+        // ESRCH: the program that connected has exited
+        Err(_) => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn connected_started(
+    _socket: &tokio::net::UnixStream,
+    pid: libc::pid_t,
+) -> Option<u64> {
+    process_started(pid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn connected_started(
+    _socket: &tokio::net::UnixStream,
+    _pid: libc::pid_t,
+) -> Option<u64> {
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn process_started(pid: libc::pid_t) -> Option<u64> {
+    process_info(pid, current_uid()).map(|info| info.started)
+}
+
+// SO_PEERPIDFD from the kernel's asm-generic/socket.h, which libc doesn't
+// export. SPARC numbers its socket options differently.
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "sparc", target_arch = "sparc64"))
+))]
+const SO_PEERPIDFD: libc::c_int = 77;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const SO_PEERPIDFD: libc::c_int = 0x56;
+
+// A pidfd for the process that connected the socket (Linux 6.5 and later).
+#[cfg(target_os = "linux")]
+fn peer_pidfd(
+    socket: &tokio::net::UnixStream,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    let mut fd: libc::c_int = -1;
+    let mut len =
+        libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+            .map_err(std::io::Error::other)?;
+    // SAFETY: fd is one c_int, as len says.
+    let read = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PEERPIDFD,
+            (&raw mut fd).cast(),
+            &raw mut len,
+        )
+    };
+    if read != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if fd < 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    // SAFETY: the kernel gave this descriptor to the agent, which owns it
+    // from now on.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+// Whether the process a pidfd is for is still there, so that its pid is
+// still its own (a process that exited but wasn't waited for still holds
+// it).
+#[cfg(target_os = "linux")]
+fn is_running(pidfd: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    // SAFETY: signal 0 checks that the process is there and sends nothing;
+    // the info pointer may be null.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    // EPERM: there, but another user's
+    sent == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 // Lightweight description of the connecting process alone, without walking
 // its parents or reading process arguments.
 pub fn describe_pid(pid: Option<libc::pid_t>) -> String {
@@ -170,15 +328,34 @@ impl Id {
     }
 }
 
-// The chain a prompt shows, for the processes behind a request.
-pub fn describe_chain(pid: Option<libc::pid_t>) -> Chain {
-    let Some(pid) = pid else {
-        return Chain {
-            covered: Vec::new(),
-            started_from: None,
-        };
+// The chain a prompt shows, for the processes behind a request. It is empty,
+// and so names "an unknown program" and covers nothing, when the process
+// behind the peer's pid is no longer the one that connected.
+pub fn describe_chain(peer: Option<Peer>) -> Chain {
+    let unknown = Chain {
+        covered: Vec::new(),
+        started_from: None,
     };
-    let mut steps = walk(pid);
+    let Some(peer) = peer else {
+        return unknown;
+    };
+    let Some(started) = peer.started else {
+        log::warn!(
+            "the program that connected (pid {}) had exited by the time the \
+             connection was accepted",
+            peer.pid
+        );
+        return unknown;
+    };
+    let mut steps = walk(peer.pid, started);
+    if steps.is_empty() {
+        log::warn!(
+            "the program that connected (pid {}) has exited, or its pid now \
+             belongs to another program",
+            peer.pid
+        );
+        return unknown;
+    }
     // what the agent can identify (owned by the same user, with a start
     // time) is what an approval can cover
     let identifiable =
@@ -532,16 +709,18 @@ struct StepData {
     id: Option<Id>,
 }
 
-// Walks up while it can still name each parent. Only processes of the
-// agent's own user carry an Id; another user's process (such as the
-// root-owned `login` a macOS terminal keeps between itself and the shell) is
-// display-only. Stops if a parent started later than its child, which means
-// the parent pid was reused.
-fn walk(pid: libc::pid_t) -> Vec<Step> {
+// Walks up from the process that connected, which must still be the one
+// that started at `started`, while it can still name each parent. Only
+// processes of the agent's own user carry an Id; another user's process
+// (such as the root-owned `login` a macOS terminal keeps between itself and
+// the shell) is display-only. Stops if a parent started later than its
+// child, which means the parent pid was reused. Returns nothing when the
+// first process isn't the one that connected.
+fn walk(pid: libc::pid_t, started: u64) -> Vec<Step> {
     #[cfg(target_os = "macos")]
     let mut procargs_buf = Vec::new();
     let own_uid = current_uid();
-    walk_with(pid, |current_pid| {
+    walk_with(pid, started, |current_pid| {
         #[cfg(target_os = "macos")]
         {
             step_info(current_pid, own_uid, &mut procargs_buf)
@@ -555,6 +734,7 @@ fn walk(pid: libc::pid_t) -> Vec<Step> {
 
 fn walk_with(
     pid: libc::pid_t,
+    started: u64,
     mut lookup: impl FnMut(libc::pid_t) -> Option<StepData>,
 ) -> Vec<Step> {
     let mut steps = Vec::new();
@@ -570,6 +750,10 @@ fn walk_with(
         let Some(data) = lookup(pid) else {
             break;
         };
+        // the pid of the program that connected now belongs to another
+        if steps.is_empty() && data.started != Some(started) {
+            break;
+        }
         if let (Some(child_started), Some(parent_started)) =
             (earliest_started, data.started)
         {
@@ -1097,7 +1281,8 @@ mod tests {
             .unwrap();
         let child_pid = libc::pid_t::try_from(child.id()).unwrap();
         let own_pid = libc::pid_t::try_from(std::process::id()).unwrap();
-        let chain = super::walk(child_pid);
+        let child_started = super::process_started(child_pid).unwrap();
+        let chain = super::walk(child_pid, child_started);
         let own_uid = super::current_uid();
         let child_id =
             super::process_info(child_pid, own_uid).and_then(|info| info.id);
@@ -1122,7 +1307,7 @@ mod tests {
             .id
             .unwrap();
         assert_eq!(
-            super::describe_chain(super::peer_pid(&a))
+            super::describe_chain(super::peer(&a))
                 .ids()
                 .first()
                 .copied(),
@@ -1132,12 +1317,124 @@ mod tests {
 
     #[test]
     fn a_process_that_is_not_running_has_no_chain() {
-        assert_eq!(super::walk(libc::pid_t::MAX).len(), 0);
+        assert_eq!(super::walk(libc::pid_t::MAX, 0).len(), 0);
+    }
+
+    // A process behind the pid that started at another time than the one
+    // that connected is another process, so the chain is not walked.
+    #[test]
+    fn walk_stops_when_the_pid_belongs_to_another_process() {
+        let lookup = |pid| match pid {
+            10 => Some(super::StepData {
+                name: "python3".to_string(),
+                kernel_name: "python3".to_string(),
+                parent: Some(20),
+                sid: Some(1),
+                interactive_shell: false,
+                started: Some(300),
+                id: Some(super::Id::new(10, 300)),
+            }),
+            20 => Some(super::StepData {
+                name: "git".to_string(),
+                kernel_name: "git".to_string(),
+                parent: None,
+                sid: Some(1),
+                interactive_shell: false,
+                started: Some(200),
+                id: Some(super::Id::new(20, 200)),
+            }),
+            _ => None,
+        };
+        assert_eq!(super::walk_with(10, 300, lookup).len(), 2);
+        // the program that connected started at 100: pid 10 is now another
+        assert_eq!(super::walk_with(10, 100, lookup).len(), 0);
+        // a first process whose start time can't be read is not known to be
+        // the one that connected
+        let unknown_start = |pid| {
+            lookup(pid).map(|data| super::StepData {
+                started: None,
+                ..data
+            })
+        };
+        assert_eq!(super::walk_with(10, 300, unknown_start).len(), 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_peer_that_is_not_the_one_that_connected_has_no_chain() {
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        let started = super::process_started(pid).unwrap();
+        let chain = super::describe_chain(Some(super::Peer {
+            pid,
+            started: Some(started),
+        }));
+        assert_eq!(chain.covered().first().map(|step| step.pid), Some(pid));
+        for started in [Some(started.wrapping_add(1)), None] {
+            let chain =
+                super::describe_chain(Some(super::Peer { pid, started }));
+            assert!(chain.covered().is_empty());
+            assert_eq!(chain.ids(), Vec::new());
+            assert_eq!(chain.started_from(), None);
+            assert_eq!(chain.asking_kernel_name(), None);
+            assert_eq!(chain.one_line(), "an unknown program");
+        }
+    }
+
+    // A program that connects and exits before the agent looks at it: its
+    // pid can't be put down to whatever has it later.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_peer_that_exited_is_unknown() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // built before the fork: the child only makes system calls
+        // SAFETY: sockaddr_un is plain data, for which zeroes are valid.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).unwrap();
+        for (to, &from) in
+            addr.sun_path.iter_mut().zip(path.as_os_str().as_bytes())
+        {
+            *to = libc::c_char::from_ne_bytes([from]);
+        }
+        let addr_len = libc::socklen_t::try_from(std::mem::size_of::<
+            libc::sockaddr_un,
+        >())
+        .unwrap();
+        // SAFETY: the child only calls socket, connect and _exit, which are
+        // async-signal-safe.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            // SAFETY: as above; addr outlives the call.
+            unsafe {
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+                let connected =
+                    libc::connect(fd, (&raw const addr).cast(), addr_len);
+                libc::_exit(i32::from(connected != 0));
+            }
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above.
+        assert_eq!(
+            unsafe { libc::waitpid(child, &raw mut status, 0) },
+            child
+        );
+        assert_eq!(status, 0);
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let stream = tokio::net::UnixStream::from_std(stream).unwrap();
+        let peer = super::peer(&stream).unwrap();
+        assert_eq!(peer.pid(), child);
+        assert_eq!(peer.started, None);
+        assert!(super::describe_chain(Some(peer)).covered().is_empty());
     }
 
     #[test]
     fn walk_stops_when_parent_started_after_child() {
-        let steps = super::walk_with(10, |pid| match pid {
+        let steps = super::walk_with(10, 100, |pid| match pid {
             10 => Some(super::StepData {
                 name: "ssh".to_string(),
                 kernel_name: "ssh".to_string(),
@@ -1175,7 +1472,7 @@ mod tests {
     #[test]
     fn walk_stops_when_grandparent_started_after_child_across_unknown_parent()
     {
-        let steps = super::walk_with(10, |pid| match pid {
+        let steps = super::walk_with(10, 100, |pid| match pid {
             10 => Some(super::StepData {
                 name: "ssh".to_string(),
                 kernel_name: "ssh".to_string(),
@@ -1214,7 +1511,7 @@ mod tests {
     #[test]
     fn own_process_description_names_the_parent() {
         let pid = libc::pid_t::try_from(std::process::id()).unwrap();
-        let steps = super::walk(pid);
+        let steps = super::walk(pid, super::process_started(pid).unwrap());
         assert_eq!(steps.first().map(|step| step.pid), Some(pid));
         if super::process_info(pid, super::current_uid())
             .unwrap()
@@ -1232,7 +1529,7 @@ mod tests {
     async fn a_socket_names_the_programs_that_asked() {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
         let pid = std::process::id();
-        let chain = super::describe_chain(super::peer_pid(&a));
+        let chain = super::describe_chain(super::peer(&a));
         let one_line = chain.one_line();
         let asking = one_line.split(" <- ").next().unwrap();
         assert!(asking.ends_with(&format!("({pid})")), "{one_line}");

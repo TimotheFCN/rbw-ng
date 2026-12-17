@@ -56,7 +56,7 @@ impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
     ) -> impl ssh_agent_lib::agent::Session {
         SshSession {
             state: self.state.clone(),
-            peer_pid: crate::peer::peer_pid(socket),
+            peer: crate::peer::peer(socket),
             chain: None,
             binding: SessionBinding::Unbound,
         }
@@ -108,9 +108,9 @@ struct BoundServer {
 // One connection from an ssh client.
 pub struct SshSession {
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    // Connecting process id, captured when the socket is accepted without
-    // walking its parents.
-    peer_pid: Option<libc::pid_t>,
+    // The connecting process, its pid and start time, taken when the socket
+    // is accepted without walking its parents.
+    peer: Option<crate::peer::Peer>,
     // Walked lazily when signing with ssh_confirm enabled.
     chain: Option<crate::peer::Chain>,
     // Session binding state from session-bind@openssh.com.
@@ -120,7 +120,7 @@ pub struct SshSession {
 impl SshSession {
     fn ensure_chain(&mut self) -> &crate::peer::Chain {
         self.chain
-            .get_or_insert_with(|| crate::peer::describe_chain(self.peer_pid))
+            .get_or_insert_with(|| crate::peer::describe_chain(self.peer))
     }
 
     fn handle_session_bind(
@@ -727,7 +727,9 @@ impl ssh_agent_lib::agent::Session for SshSession {
                         "{} asked for SSH keys while the vault was locked, \
                          and it couldn't be unlocked: {e:#}. Unlock the \
                          vault (rbw unlock) and try again",
-                        crate::peer::describe_pid(self.peer_pid)
+                        crate::peer::describe_pid(
+                            self.peer.map(|peer| peer.pid())
+                        )
                     );
                 }
                 Err(ssh_agent_lib::error::AgentError::Other(e.into()))
@@ -916,7 +918,7 @@ mod tests {
         ));
         SshSession {
             state,
-            peer_pid: None,
+            peer: None,
             chain: None,
             binding: SessionBinding::Unbound,
         }
@@ -971,7 +973,7 @@ mod tests {
     async fn locked_vault_refuses_even_with_cached_approval() {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
         let mut session = dummy_session();
-        session.peer_pid = crate::peer::peer_pid(&a);
+        session.peer = crate::peer::peer(&a);
         session
             .handle_session_bind(&make_session_bind_extension(false, false));
         let data = crate::signed::tests::login(SESSION_ID, "git", None);
@@ -1090,6 +1092,41 @@ mod tests {
             dummy_session().target(b"data", Some("ssh")),
             (None, false)
         );
+    }
+
+    // A connection whose program exited, and whose pid then went to another
+    // program, is asked about as an unknown program, and is never covered
+    // by an approval.
+    #[tokio::test]
+    async fn a_reused_pid_is_an_unknown_program() {
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        let peer = crate::peer::peer(&a).unwrap();
+        let own = crate::peer::describe_chain(Some(peer));
+        assert_ne!(own.ids(), Vec::new());
+
+        let pid = peer.pid();
+        let mut session = dummy_session();
+        session.peer = Some(crate::peer::Peer::new(pid, Some(u64::MAX)));
+        assert_eq!(session.ensure_chain().ids(), Vec::new());
+        assert_eq!(session.ensure_chain().asking_kernel_name(), None);
+        let (text, shown) = prompt_text(
+            session.ensure_chain(),
+            &action_text("work", None),
+            PromptStyle::Pinentry,
+            Some(std::time::Duration::from_secs(60)),
+            false,
+            PINENTRY_BUDGET,
+        );
+        assert_eq!(
+            text,
+            "Allow an unknown program to sign with the SSH key \"work\"?"
+        );
+        assert_eq!(shown, 0);
+
+        // the same for a program that had exited before it was accepted
+        let mut session = dummy_session();
+        session.peer = Some(crate::peer::Peer::new(pid, None));
+        assert_eq!(session.ensure_chain().ids(), Vec::new());
     }
 
     // Only the programs the prompt lists are covered, and a dialog that
@@ -1220,7 +1257,7 @@ mod tests {
         use crate::signed::Target;
 
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
-        let chain = crate::peer::describe_chain(crate::peer::peer_pid(&a));
+        let chain = crate::peer::describe_chain(crate::peer::peer(&a));
         let action = action_text(
             "R&D &lt; key",
             Some(&Target::Sshsig {
@@ -1301,7 +1338,7 @@ mod tests {
     #[tokio::test]
     async fn the_prompt_lists_the_programs_one_under_another() {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
-        let chain = crate::peer::describe_chain(crate::peer::peer_pid(&a));
+        let chain = crate::peer::describe_chain(crate::peer::peer(&a));
         let ttl = std::time::Duration::from_secs(8 * 3600);
         let pid = std::process::id();
 

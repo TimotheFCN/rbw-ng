@@ -597,4 +597,9 @@ command run from a terminal is asked again in another terminal, while a
 script or an agent that runs `git` through `bash -c` is asked once. They
 are also only the programs the prompt lists: on macOS, where it isn't known
 how much of a long text the Touch ID dialog shows, it lists at most five,
-and a longer chain is covered only as far as it is listed.
+and a longer chain is covered only as far as it is listed. A connection
+belongs to the program that made it, which the agent notes (pid and start
+time) when it accepts the connection. If that program has exited by the
+time a signature needs its programs, or its pid has gone to another
+program, the request is asked about as coming from an unknown program, and
+is never covered.
