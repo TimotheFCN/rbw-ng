@@ -880,14 +880,11 @@ fn main() {
             print_json_error(rbw::error::code(&e), &format!("{e:#}"));
         } else {
             // the message can quote something from the vault, such as an
-            // entry name or a TOTP algorithm, and a terminal acts on the
-            // control characters in it
+            // entry name, and a terminal acts on the control characters in
+            // it (see text.rs)
             eprintln!(
                 "{}",
-                text::printable_value(
-                    &format!("{e:#}"),
-                    text::stderr_is_terminal(),
-                )
+                text::error_message(&e, text::stderr_is_terminal())
             );
         }
         std::process::exit(status);

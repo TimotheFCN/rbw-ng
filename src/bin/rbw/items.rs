@@ -491,13 +491,14 @@ pub fn get(
     if matches!(field, Field::Totp) {
         value = rbw::totp::current(&value)?.code;
     }
-    println!(
-        "{}",
-        crate::text::printable_value(
-            &value,
-            crate::text::stdout_is_terminal(),
-        )
-    );
+    // a username holds one line; the others may span lines (see text.rs)
+    let to_terminal = crate::text::stdout_is_terminal();
+    let shown = if matches!(field, Field::Username) {
+        crate::text::printable(&value, to_terminal)
+    } else {
+        crate::text::printable_value(&value, to_terminal)
+    };
+    println!("{shown}");
     Ok(())
 }
 

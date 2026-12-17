@@ -12,11 +12,17 @@
 // that output to a person can filter it the same way, and one that needs the
 // exact bytes of an entry has JSON (`rbw item`, `--raw`) and the clipboard.
 //
+// A field that holds one line (a name, a username, a URI, a custom field) is
+// printed with `printable`, which also replaces line breaks and tabs, so that
+// it can't make a line of its own that reads as another field. Notes and
+// passwords go through `printable_value`, which keeps them.
+//
 // The filter is applied at each print site rather than through a type that
 // only printable text could go through: the sinks are a handful of functions
-// in commands.rs and items.rs, a newtype would have to be threaded through
-// every display struct and the edit path (which needs the exact value), and
-// the sites are covered by tests.
+// in commands.rs and items.rs, and a newtype would have to be threaded
+// through every display struct and the edit path (which needs the exact
+// value). The tests in commands.rs cover `rbw list`'s lines, the `--full`
+// display of an entry and the error for a name that matches several entries.
 
 use std::borrow::Cow;
 use std::io::IsTerminal as _;
@@ -49,8 +55,23 @@ pub fn stderr_is_terminal() -> bool {
     std::io::stderr().is_terminal()
 }
 
+// Whether an error message will be printed as text to a terminal, rather than
+// as JSON (RBW_ERROR_FORMAT=json) or to a pipe, which both keep the exact
+// bytes.
+pub fn errors_to_terminal() -> bool {
+    !crate::json_errors() && stderr_is_terminal()
+}
+
+// A name quoted in an error message, such as an entry name from the vault or
+// one given on the command line: kept to one line when the error is printed
+// as text to a terminal, so that it can't make a line of its own.
+pub fn in_error(text: &str) -> Cow<'_, str> {
+    printable(text, errors_to_terminal())
+}
+
 // For one line of output: every character a terminal acts on, including line
-// breaks and tabs, becomes '?'.
+// breaks and tabs, becomes '?'. The text is borrowed back when nothing was
+// replaced.
 pub fn printable(text: &str, to_terminal: bool) -> Cow<'_, str> {
     replace(text, to_terminal, false)
 }
@@ -59,6 +80,13 @@ pub fn printable(text: &str, to_terminal: bool) -> Cow<'_, str> {
 // with a line break: '\n' and '\t' stay, since a terminal only lays them out.
 pub fn printable_value(text: &str, to_terminal: bool) -> Cow<'_, str> {
     replace(text, to_terminal, true)
+}
+
+// A plain text error message as main prints it. The names it quotes were
+// already kept to one line where the error was made (`errors_to_terminal`);
+// the rest may span lines, such as the error output of a service manager.
+pub fn error_message(error: &anyhow::Error, to_terminal: bool) -> String {
+    printable_value(&format!("{error:#}"), to_terminal).into_owned()
 }
 
 // Whether a character only lays text out, which a value may do: a line break,
