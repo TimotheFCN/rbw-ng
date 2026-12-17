@@ -43,9 +43,9 @@ pub struct Step {
     pub pid: libc::pid_t,
     // Session id of the process, when known.
     sid: Option<libc::pid_t>,
-    // Whether its arguments say it runs a command or a script (`sh -c ...`,
-    // `bash script.sh`) rather than reading commands from a person.
-    runs_command: bool,
+    // Whether it is a shell that reads commands from a person, rather than
+    // one that runs a command or a script (`sh -c ...`, `bash script.sh`).
+    interactive_shell: bool,
     // What an approval would cover this program by, when the kernel answers
     // and the process belongs to the agent's own user.
     id: Option<Id>,
@@ -58,7 +58,7 @@ impl Step {
 
     // A shell that a person types into, which is where a session starts.
     fn is_interactive_shell(&self) -> bool {
-        is_shell(&self.kernel_name) && !self.runs_command
+        self.interactive_shell
     }
 
     // Formats the program for a prompt line, showing the kernel name when it
@@ -299,43 +299,124 @@ fn is_multiplexer(name: &str) -> bool {
         )
 }
 
+// Whether a process is a shell that a person types into: a shell by the
+// kernel's name for it, or a shell that is itself a script (xonsh) run by an
+// interpreter, started with neither a command nor a script.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_interactive_shell(kernel_name: &str, args: &[String]) -> bool {
+    shell_args(kernel_name, args)
+        .is_some_and(|(shell, args)| !runs_command(&shell, args))
+}
+
+// The shell a process is, and its own arguments, from argv[0] on. A shell
+// that is a script, such as xonsh, is run as its interpreter, then the
+// options of its #! line, then the script, followed by the shell's own
+// arguments. The kernel names it after the script when the #! line names the
+// interpreter (`#!/usr/bin/python3`), and after the interpreter when it goes
+// through env (`#!/usr/bin/env python3`).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn shell_args<'a>(
+    kernel_name: &str,
+    args: &'a [String],
+) -> Option<(String, &'a [String])> {
+    let kernel = kernel_name.trim_start_matches('-');
+    let is_named = |arg: &String, name: &str| {
+        file_name(arg)
+            .is_some_and(|file| file.trim_start_matches('-') == name)
+    };
+    if is_shell(kernel) {
+        let run_by_interpreter = args.first().is_some_and(|first| {
+            !is_named(first, kernel)
+                && file_name(first).is_some_and(|name| is_interpreter(&name))
+        });
+        if run_by_interpreter {
+            if let Some(at) = script_position(args) {
+                if is_named(&args[at], kernel) {
+                    return Some((kernel.to_string(), &args[at..]));
+                }
+            }
+        }
+        return Some((kernel.to_string(), args));
+    }
+    if is_interpreter(kernel) {
+        let at = script_position(args)?;
+        let script = file_name(&args[at])?;
+        if is_shell(&script) {
+            return Some((script, &args[at..]));
+        }
+    }
+    None
+}
+
+// Where the script is in an interpreter's arguments: the first one after
+// the interpreter that isn't an option.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn script_position(args: &[String]) -> Option<usize> {
+    args.iter()
+        .skip(1)
+        .position(|arg| !arg.starts_with('-'))
+        .map(|at| at + 1)
+}
+
 // Whether a shell was started to run a command or a script rather than to
 // read commands from a person: `sh -c ...`, `bash -lc ...`, `bash
-// script.sh`, `fish --command ...`. Only says so when its arguments show it:
-// an option it doesn't know may take the next argument, which would then
+// script.sh`, `fish --command ...`. Only says so when its arguments show it.
+// An option it doesn't know may take the next argument, which would then
 // look like a script, so it says no then, and the shell is taken as the
-// session's own, which makes an approval cover less, not more.
+// session's own, which makes an approval cover less, not more. So does an
+// option that runs a command and then reads more from a person (`nu -e`,
+// `pwsh -NoExit -Command`).
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
-fn runs_command(kernel_name: &str, args: &[String]) -> bool {
-    let shell = kernel_name.trim_start_matches('-');
+fn runs_command(shell: &str, args: &[String]) -> bool {
+    let shell = shell.trim_start_matches('-');
     let mut rest = args.iter().skip(1);
     // these take whole words after a single '-', so the letters of an
     // option say nothing: only the options that run code are known
     if matches!(shell, "elvish" | "pwsh") {
-        let mut rest = rest.peekable();
+        // pwsh reads its parameters case-blind, with one or two dashes, and
+        // takes any unique start of a name: -NoExit, -noe
+        let words: Vec<String> = rest
+            .map(|arg| arg.trim_start_matches('-').to_ascii_lowercase())
+            .collect();
+        if shell == "pwsh" && words.iter().any(|word| word.starts_with("noe"))
+        {
+            return false;
+        }
         // the first argument that isn't an option is a script
-        if rest.peek().is_some_and(|arg| !arg.starts_with('-')) {
+        if args.get(1).is_some_and(|arg| !arg.starts_with('-')) {
             return true;
         }
-        return rest.any(|arg| {
-            matches!(
-                arg.to_ascii_lowercase().as_str(),
-                "-c" | "-command"
-                    | "-commandwithargs"
-                    | "-cwa"
-                    | "-e"
-                    | "-ec"
-                    | "-encodedcommand"
-                    | "-f"
-                    | "-file"
-            )
+        return args.iter().skip(1).zip(&words).any(|(arg, word)| {
+            arg.starts_with('-')
+                && !arg.starts_with("--")
+                && matches!(
+                    word.as_str(),
+                    "c" | "command"
+                        | "commandwithargs"
+                        | "cwa"
+                        | "e"
+                        | "ec"
+                        | "encodedcommand"
+                        | "f"
+                        | "file"
+                )
         });
     }
-    // the short options that take the next argument as their value
-    let takes_value: &[char] = if shell == "fish" {
-        &['C', 'd', 'D', 'f', 'o', 'p']
-    } else {
-        &['D', 'o', 'O', 'T']
+    // the short options known to take no value, and those that take the
+    // next argument as their value; 'c' and 's' are handled on their own
+    let (flags, takes_value): (&[char], &[char]) = match shell {
+        "fish" => (
+            &['h', 'i', 'l', 'n', 'N', 'P', 'v'],
+            &['C', 'd', 'D', 'f', 'o', 'p'],
+        ),
+        "nu" => (&['h', 'i', 'l', 'n', 'v'], &['I', 'm', 't']),
+        _ => (
+            &[
+                'a', 'b', 'e', 'f', 'h', 'i', 'k', 'l', 'm', 'n', 'p', 'r',
+                't', 'u', 'v', 'x', 'B', 'C', 'E', 'H', 'P', 'T',
+            ],
+            &['o', 'O'],
+        ),
     };
     while let Some(arg) = rest.next() {
         if arg == "--" || arg == "-" {
@@ -346,6 +427,10 @@ fn runs_command(kernel_name: &str, args: &[String]) -> bool {
             let (name, has_value) = long
                 .split_once('=')
                 .map_or((long, false), |(name, _)| (name, true));
+            // nu runs these and then reads commands from a person
+            if shell == "nu" && name == "execute" {
+                return false;
+            }
             if matches!(name, "command" | "commands") {
                 return true;
             }
@@ -373,7 +458,25 @@ fn runs_command(kernel_name: &str, args: &[String]) -> bool {
         }
         let letters = arg.strip_prefix('-').or_else(|| arg.strip_prefix('+'));
         if let Some(letters) = letters {
-            if !letters.chars().all(|c| c.is_ascii_alphabetic()) {
+            if shell == "nu" && letters == "e" {
+                return false;
+            }
+            // an option this doesn't know may take a value, which would
+            // then look like a script
+            let known = letters.chars().all(|c| {
+                c == 'c'
+                    || c == 's'
+                    || flags.contains(&c)
+                    || takes_value.contains(&c)
+            });
+            if letters.is_empty() || !known {
+                return false;
+            }
+            // and so may a value that isn't the last letter: what follows
+            // it is its value, not more options
+            if letters.char_indices().any(|(at, c)| {
+                takes_value.contains(&c) && at + 1 < letters.len()
+            }) {
                 return false;
             }
             if arg.starts_with('-') && letters.contains('c') {
@@ -400,7 +503,7 @@ struct StepData {
     kernel_name: String,
     parent: Option<libc::pid_t>,
     sid: Option<libc::pid_t>,
-    runs_command: bool,
+    interactive_shell: bool,
     started: Option<u64>,
     id: Option<Id>,
 }
@@ -463,7 +566,7 @@ fn walk_with(
             kernel_name: printable(&data.kernel_name, MAX_NAME_CHARS),
             pid,
             sid: data.sid,
-            runs_command: data.runs_command,
+            interactive_shell: data.interactive_shell,
             id: data.id,
         });
     }
@@ -871,22 +974,22 @@ fn step_info(
     if let Some(info) = process_info(pid, own_uid) {
         // the kernel's name is the executable, which says little about a
         // program that runs on an interpreter
-        let (name, runs_command) = if info.id.is_some() {
+        let (name, interactive_shell) = if info.id.is_some() {
             let args = arguments(pid, procargs_buf);
             (
                 program_name_from_args(&args)
                     .unwrap_or_else(|| info.name.clone()),
-                runs_command(&info.name, &args),
+                is_interactive_shell(&info.name, &args),
             )
         } else {
-            (info.name.clone(), false)
+            (info.name.clone(), is_shell(&info.name))
         };
         return Some(StepData {
             name,
             kernel_name: info.name,
             parent: info.parent,
             sid: info.sid,
-            runs_command,
+            interactive_shell,
             started: Some(info.started),
             id: info.id,
         });
@@ -894,10 +997,10 @@ fn step_info(
     let (kernel_name, parent) = short_info(pid)?;
     Some(StepData {
         name: kernel_name.clone(),
+        interactive_shell: is_shell(&kernel_name),
         kernel_name,
         parent,
         sid: session_id(pid),
-        runs_command: false,
         started: None,
         id: None,
     })
@@ -909,13 +1012,13 @@ fn step_info(pid: libc::pid_t, own_uid: u32) -> Option<StepData> {
     let args = arguments(pid);
     let name =
         program_name_from_args(&args).unwrap_or_else(|| info.name.clone());
-    let runs_command = runs_command(&info.name, &args);
+    let interactive_shell = is_interactive_shell(&info.name, &args);
     Some(StepData {
         name,
         kernel_name: info.name,
         parent: info.parent,
         sid: info.sid,
-        runs_command,
+        interactive_shell,
         started: Some(info.started),
         id: info.id,
     })
@@ -1009,7 +1112,7 @@ mod tests {
                 kernel_name: "ssh".to_string(),
                 parent: Some(20),
                 sid: Some(1),
-                runs_command: false,
+                interactive_shell: false,
                 started: Some(100),
                 id: Some(super::Id::new(10, 100)),
             }),
@@ -1018,7 +1121,7 @@ mod tests {
                 kernel_name: "reused".to_string(),
                 parent: Some(30),
                 sid: Some(1),
-                runs_command: false,
+                interactive_shell: false,
                 // started AFTER child 10: pid was reused
                 started: Some(101),
                 id: Some(super::Id::new(20, 101)),
@@ -1028,7 +1131,7 @@ mod tests {
                 kernel_name: "grandparent".to_string(),
                 parent: None,
                 sid: Some(1),
-                runs_command: false,
+                interactive_shell: false,
                 started: Some(50),
                 id: Some(super::Id::new(30, 50)),
             }),
@@ -1047,7 +1150,7 @@ mod tests {
                 kernel_name: "ssh".to_string(),
                 parent: Some(20),
                 sid: Some(20),
-                runs_command: false,
+                interactive_shell: false,
                 started: Some(100),
                 id: Some(super::Id::new(10, 100)),
             }),
@@ -1057,7 +1160,7 @@ mod tests {
                 kernel_name: "login".to_string(),
                 parent: Some(30),
                 sid: Some(20),
-                runs_command: false,
+                interactive_shell: false,
                 started: None,
                 id: None,
             }),
@@ -1066,7 +1169,7 @@ mod tests {
                 kernel_name: "reused-term".to_string(),
                 parent: None,
                 sid: Some(1),
-                runs_command: false,
+                interactive_shell: false,
                 started: Some(150),
                 id: Some(super::Id::new(30, 150)),
             }),
@@ -1117,7 +1220,7 @@ mod tests {
                     kernel_name: kernel_name.to_string(),
                     pid,
                     sid: Some(if is_leader { pid } else { 1 }),
-                    runs_command: super::runs_command(
+                    interactive_shell: super::is_interactive_shell(
                         kernel_name,
                         &args(cmdline),
                     ),
@@ -1278,6 +1381,12 @@ mod tests {
             "pwsh ./build.ps1",
             "elvish -c",
             "elvish script.elv",
+            "bash -xc",
+            "bash -x -o errexit script.sh",
+            "nu -n -c",
+            "nu -t 4 build.nu",
+            "pwsh -NonInteractive -Command",
+            "pwsh -File build.ps1",
         ] {
             assert!(runs(cmdline), "{cmdline}");
         }
@@ -1305,9 +1414,73 @@ mod tests {
             "elvish -norc",
             "zsh -1",
             "",
+            // these run a command, then read more from a person
+            "nu -e ls",
+            "nu --execute ls",
+            "nu --execute=ls",
+            "nu -n -e ls",
+            "pwsh -NoExit -Command . ~/.vscode/shellIntegration.ps1",
+            "pwsh -noe -c x",
+            "pwsh --NoExit -File x.ps1",
+            "pwsh -NOEXIT ./x.ps1",
+            // an option this doesn't know may take a value
+            "ksh -R db",
+            "zsh -g x",
+            "bash -D x",
+            "tcsh -X x",
+            "nu -Z x",
+            "fish -Z x",
+            // nor one that takes a value with more letters after it
+            "bash -oc pipefail",
+            "+",
         ] {
             assert!(!runs(cmdline), "{cmdline}");
         }
+    }
+
+    // A shell that is a script, such as xonsh, is run by an interpreter,
+    // whose arguments come first.
+    #[test]
+    fn a_shell_that_is_a_script_is_still_a_shell() {
+        let interactive = |kernel_name: &str, cmdline: &str| {
+            super::is_interactive_shell(kernel_name, &args(cmdline))
+        };
+        // `#!/usr/bin/python3`: the kernel names it after the script
+        assert!(interactive("xonsh", "/usr/bin/python3 /usr/bin/xonsh"));
+        assert!(interactive("xonsh", "/usr/bin/python3 -u /usr/bin/xonsh"));
+        assert!(interactive("xonsh", "/usr/bin/python3 /usr/bin/xonsh -i"));
+        assert!(!interactive(
+            "xonsh",
+            "/usr/bin/python3 /usr/bin/xonsh -c ls"
+        ));
+        assert!(!interactive(
+            "xonsh",
+            "/usr/bin/python3 /usr/bin/xonsh script.xsh"
+        ));
+        // `#!/usr/bin/env python3`: the kernel names the interpreter
+        assert!(interactive("python3", "python3 /home/u/.local/bin/xonsh"));
+        assert!(!interactive(
+            "python3",
+            "python3 /home/u/.local/bin/xonsh -c ls"
+        ));
+        // an interpreter running anything else is not a shell
+        assert!(!interactive("python3", "python3 /usr/bin/git-helper"));
+        assert!(!interactive("python3", "python3"));
+        assert!(!interactive("node", "node /opt/bin/pi"));
+        // shells run as themselves
+        assert!(interactive("bash", "bash"));
+        assert!(interactive("zsh", "-zsh"));
+        assert!(!interactive("bash", "bash ./xonsh"));
+        assert!(!interactive("git", "git"));
+
+        // in a chain: the terminal's xonsh is where the session starts
+        let steps = chain_of_full(&[
+            ("ssh", "ssh", false),
+            ("git", "git", false),
+            ("/usr/bin/python3 /usr/bin/xonsh", "xonsh", false),
+            ("foot", "foot", false),
+        ]);
+        assert_eq!(super::covered_len(&steps, steps.len()), 2);
     }
 
     #[test]
@@ -1469,7 +1642,7 @@ mod tests {
             kernel_name: "ssh".to_string(),
             pid: 42,
             sid: None,
-            runs_command: false,
+            interactive_shell: false,
             id: None,
         };
         assert_eq!(same.prompt_label(32), "ssh (pid 42)");
@@ -1479,7 +1652,7 @@ mod tests {
             kernel_name: "node".to_string(),
             pid: 43,
             sid: None,
-            runs_command: false,
+            interactive_shell: false,
             id: None,
         };
         assert_eq!(script.prompt_label(32), "pi (node, pid 43)");
@@ -1489,7 +1662,7 @@ mod tests {
             kernel_name: "evil".to_string(),
             pid: 44,
             sid: None,
-            runs_command: false,
+            interactive_shell: false,
             id: None,
         };
         assert_eq!(spoofed.prompt_label(32), "git (evil, pid 44)");
