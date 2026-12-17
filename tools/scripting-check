@@ -679,6 +679,43 @@ def reprompt_kinds(rbw, quiet, kinds):
           found.returncode == 0 and found.stdout == "", found.stderr)
 
 
+def reprompt_get(rbw, quiet, password, protected_id):
+    """rbw get and rbw code on an entry that asks for the master password
+    again: without it they fail and print nothing, and what rbw item list
+    shows still reads."""
+    scripted = {**quiet, "RBW_ERROR_FORMAT": "json"}
+    for args in (["get", "Bank"], ["get", "--field", "password", "Bank"],
+                 ["get", "--field", "totp", "Bank"], ["get", "--full", "Bank"],
+                 ["get", "--raw", "Bank"], ["get", "--clipboard", "Bank"],
+                 ["get", "--list-fields", "Bank"], ["code", "Bank"],
+                 ["get", "--field", "pin", "Protected card"],
+                 ["get", "Protected note"]):
+        result = rbw.run(*args, env=scripted, check=False)
+        error = json.loads(result.stderr.strip().splitlines()[-1]) if result.stderr.strip() else {}
+        check(f"rbw {' '.join(args)} needs the entry unlocked",
+              result.returncode != 0 and result.stdout == ""
+              and error.get("code") == "reprompt_required", f"{result.stdout!r} {result.stderr!r}")
+    # in a terminal pinentry asks, and this one fails
+    result = rbw.run("get", "Bank", check=False)
+    check("rbw get fails when pinentry gives no password",
+          result.returncode != 0 and result.stdout == "" and "pinentry" in result.stderr,
+          result.stderr)
+    for args, value in ((["get", "--field", "username", "Bank"], "me"),
+                        (["get", "--field", "brand", "Protected card"], "Visa"),
+                        (["get", "--field", "name", "Protected identity"], "Mx Alex Martin"),
+                        (["get", "--field", "public_key", "Protected ssh key"], "ssh-ed25519 AAAA")):
+        result = rbw.run(*args, env=quiet)
+        check(f"rbw {' '.join(args)} reads what rbw item list shows",
+              result.stdout == value + "\n" and result.stderr == "", result.stderr)
+    rbw.run("item", "unlock", protected_id, "--password-stdin", stdin=password, env=quiet)
+    check("rbw get reads it once it is open",
+          rbw.run("get", "Bank", env=quiet).stdout == "bank-password\n")
+    check("and so does rbw code",
+          len(rbw.run("code", "Bank", env=quiet).stdout.strip()) == 6)
+    rbw.run("lock")
+    rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+
+
 def reprompt(rbw, quiet, password, protected_id):
     """An entry that asks for the master password again."""
     listed = next(i for i in rbw.json("item", "list", env=quiet) if i["id"] == protected_id)
@@ -1154,6 +1191,7 @@ def scenario(server, password):
         listed = rbw.json("profiles", "--json", "--status", env={"RBW_PROFILE": "elsewhere"})
         check("also from another profile, through the profile's own agent",
               listed == expected, str(listed))
+        reprompt_get(rbw, quiet, password, protected_id)
         reprompt(rbw, quiet, password, protected_id)
         reprompt_kinds(rbw, quiet, protected)
         reprompt_attacks(rbw, quiet, password, protected_id, email)

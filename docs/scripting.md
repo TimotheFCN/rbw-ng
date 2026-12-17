@@ -409,8 +409,14 @@ an identity's title and names, an SSH key's public key and fingerprint. Its
 notes, custom fields and password history stay closed too. With
 `RBW_NONINTERACTIVE`, reading a closed value fails with `reprompt_required`,
 and `rbw item list --secrets` lists the entry as `rbw item list` does; in a
-terminal, pinentry asks for the master password. Searches by name
-(`rbw search`, `rbw get NAME`) don't look into its notes and fields.
+terminal, pinentry asks for the master password. The same goes for
+`rbw get` (with `--field`, `--full`, `--raw` or `--clipboard` too),
+`rbw code`, `rbw history`, `rbw edit` and `rbw remove`: without the master
+password they fail and print nothing, rather than show the entry without
+its closed values. `rbw get --field` still reads what `rbw item list`
+shows without asking: a login's `username` and `uris`, a card's `brand`, an
+identity's `name`, an SSH key's `public_key` and `fingerprint`. Searches by
+name (`rbw search`, `rbw get NAME`) don't look into its notes and fields.
 
 Ask the person for the master password and pass it to
 `rbw item unlock ID --password-stdin`. The agent checks that it opens the
