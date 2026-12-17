@@ -1426,10 +1426,17 @@ mod tests {
         let (stream, _) = listener.accept().unwrap();
         stream.set_nonblocking(true).unwrap();
         let stream = tokio::net::UnixStream::from_std(stream).unwrap();
-        let peer = super::peer(&stream).unwrap();
-        assert_eq!(peer.pid(), child);
-        assert_eq!(peer.started, None);
-        assert!(super::describe_chain(Some(peer)).covered().is_empty());
+        let peer = super::peer(&stream);
+        #[cfg(target_os = "linux")]
+        {
+            let peer = peer.unwrap();
+            assert_eq!(peer.pid(), child);
+            assert_eq!(peer.started, None);
+        }
+        // macOS doesn't give the pid of a peer that has exited at all
+        #[cfg(target_os = "macos")]
+        assert_eq!(peer, None);
+        assert!(super::describe_chain(peer).covered().is_empty());
     }
 
     #[test]
