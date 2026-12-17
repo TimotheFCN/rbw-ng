@@ -594,4 +594,7 @@ isn't bound, is asked every time. The programs an approval covers stop
 below the nearest interactive shell, one started without `-c` or a script,
 and below a known terminal multiplexer, display server or compositor: a
 command run from a terminal is asked again in another terminal, while a
-script or an agent that runs `git` through `bash -c` is asked once.
+script or an agent that runs `git` through `bash -c` is asked once. They
+are also only the programs the prompt lists: on macOS, where it isn't known
+how much of a long text the Touch ID dialog shows, it lists at most five,
+and a longer chain is covered only as far as it is listed.

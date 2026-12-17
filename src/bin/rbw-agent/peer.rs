@@ -131,6 +131,30 @@ impl Chain {
     }
 }
 
+#[cfg(test)]
+impl Chain {
+    // Programs of the agent's own user, from the one that asked up, each
+    // covered by an approval.
+    pub fn of(names: &[&str]) -> Self {
+        let covered = names
+            .iter()
+            .zip(10..)
+            .map(|(name, pid)| Step {
+                name: (*name).to_string(),
+                kernel_name: (*name).to_string(),
+                pid,
+                sid: None,
+                interactive_shell: false,
+                id: Some(Id::new(pid, 1)),
+            })
+            .collect();
+        Self {
+            covered,
+            started_from: None,
+        }
+    }
+}
+
 // Identifies a running process beyond the kernel reusing its pid, by the
 // pid together with when the process started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

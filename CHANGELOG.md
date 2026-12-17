@@ -15,7 +15,9 @@
 * `ssh_confirm_ttl`, in seconds, lets `ssh_confirm` remember an approval for
   that long, or until the vault locks. `0`, the default, still asks for
   every signature. An approval holds for one key, one target, and the
-  programs the prompt listed and any they start. For a login, the target is
+  programs the prompt listed and any they start. On macOS, where it isn't
+  known how much of a long text the Touch ID dialog shows, the prompt
+  lists at most five programs. For a login, the target is
   the user and the server's host key, on a connection OpenSSH bound to that
   server with `session-bind@openssh.com`. For `ssh-keygen -Y sign`, as git
   uses to sign commits, it is the namespace. A forwarded agent, and anything

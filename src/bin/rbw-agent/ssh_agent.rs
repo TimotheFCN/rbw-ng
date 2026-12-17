@@ -488,13 +488,33 @@ enum PromptStyle {
     Pinentry,
 }
 
-// The longest prompt text the dialog shows. macOS's own dialog has no such
-// limit; a pinentry is sent one Assuan line, and anything past this is cut
-// off -- so the prompt is cut here instead, and what is cut is not covered.
+// How much of the prompt the dialog shows, and so what an approval can
+// cover: only the programs the prompt lists are covered.
+#[derive(Clone, Copy, Debug)]
+struct PromptBudget {
+    // The longest text, measured as one Assuan line: a pinentry is sent
+    // one, and anything past MAX_ASSUAN_ARGUMENT is cut off -- so the prompt
+    // is cut here instead.
+    assuan_len: Option<usize>,
+    // The most programs listed.
+    programs: usize,
+}
+
+// Apple doesn't say how much of a long reason the Touch ID and password
+// dialogs show, and a cut that hid programs would have an approval cover
+// programs the person never saw. So the list stops early, and a longer
+// chain is covered only as far as it is listed: ssh, git, the shell an agent
+// runs it through, the agent, and one more.
 #[cfg(target_os = "macos")]
-const PROMPT_BUDGET: Option<usize> = None;
+const PROMPT_BUDGET: PromptBudget = PromptBudget {
+    assuan_len: Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+    programs: 5,
+};
 #[cfg(not(target_os = "macos"))]
-const PROMPT_BUDGET: Option<usize> = Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT);
+const PROMPT_BUDGET: PromptBudget = PromptBudget {
+    assuan_len: Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+    programs: usize::MAX,
+};
 
 #[cfg(target_os = "macos")]
 const PROMPT_STYLE: PromptStyle = PromptStyle::Macos;
@@ -512,7 +532,7 @@ fn prompt_text(
     style: PromptStyle,
     cache_ttl: Option<std::time::Duration>,
     forwarded: bool,
-    budget: Option<usize>,
+    budget: PromptBudget,
 ) -> (String, usize) {
     let steps = chain.covered();
     if steps.is_empty() {
@@ -597,7 +617,10 @@ fn prompt_text(
         // their approval will sign for. Measured before the escaping would
         // cut the text, and with the last line counted, since that is where
         // a cut would land.
-        if let Some(budget) = budget {
+        if shown == budget.programs {
+            break;
+        }
+        if let Some(budget) = budget.assuan_len {
             let mut whole = lines.join("\n");
             whole.push('\n');
             whole.push_str(&line);
@@ -804,6 +827,16 @@ mod tests {
     use super::*;
 
     const SESSION_ID: &[u8] = b"test-session-id";
+
+    const PINENTRY_BUDGET: PromptBudget = PromptBudget {
+        assuan_len: Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+        programs: usize::MAX,
+    };
+
+    const MACOS_BUDGET: PromptBudget = PromptBudget {
+        assuan_len: None,
+        programs: usize::MAX,
+    };
 
     fn host_keypair() -> ssh_agent_lib::ssh_key::private::Ed25519Keypair {
         ssh_agent_lib::ssh_key::private::Ed25519Keypair::from_seed(
@@ -1059,6 +1092,40 @@ mod tests {
         );
     }
 
+    // Only the programs the prompt lists are covered, and a dialog that
+    // may not show a long text lists fewer.
+    #[test]
+    fn an_approval_covers_only_the_programs_listed() {
+        let chain = crate::peer::Chain::of(&[
+            "ssh", "git", "bash", "codex", "node", "uv", "python3",
+        ]);
+        let ttl = Some(std::time::Duration::from_secs(60));
+        let action = action_text("work", None);
+        let (text, shown) = prompt_text(
+            &chain,
+            &action,
+            PromptStyle::Pinentry,
+            ttl,
+            false,
+            PINENTRY_BUDGET,
+        );
+        assert_eq!(shown, 7, "{text}");
+        let (text, shown) = prompt_text(
+            &chain,
+            &action,
+            PromptStyle::Macos,
+            ttl,
+            false,
+            PromptBudget {
+                assuan_len: Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+                programs: 5,
+            },
+        );
+        assert_eq!(shown, 5, "{text}");
+        assert!(text.contains("node (pid 14)"), "{text}");
+        assert!(!text.contains("uv"), "{text}");
+    }
+
     // ssh-keygen -Y sign never sends session-bind, so a signature by it is
     // kept when the connection is unbound and the program that connected is
     // ssh-keygen.
@@ -1167,7 +1234,7 @@ mod tests {
                 PromptStyle::Pinentry,
                 ttl,
                 false,
-                Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+                PINENTRY_BUDGET,
             );
             let first = text.lines().next().unwrap();
             assert!(!first.contains('<'), "{first}");
@@ -1182,7 +1249,7 @@ mod tests {
             PromptStyle::Pinentry,
             None,
             false,
-            Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+            PINENTRY_BUDGET,
         );
         assert!(!text.contains('<') && !text.contains("&lt;"), "{text}");
         // macOS's own dialog shows plain text
@@ -1192,7 +1259,7 @@ mod tests {
             PromptStyle::Macos,
             None,
             false,
-            None,
+            MACOS_BUDGET,
         );
         assert!(text.lines().next().unwrap().contains("<!--"), "{text}");
     }
@@ -1245,7 +1312,7 @@ mod tests {
             PromptStyle::Macos,
             Some(ttl),
             false,
-            None,
+            MACOS_BUDGET,
         );
         assert_eq!(
             text.lines().next(),
@@ -1270,7 +1337,7 @@ mod tests {
             PromptStyle::Macos,
             None,
             false,
-            None,
+            MACOS_BUDGET,
         );
         assert_eq!(
             text.lines().next(),
@@ -1286,7 +1353,7 @@ mod tests {
             PromptStyle::Pinentry,
             Some(ttl),
             false,
-            Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+            PINENTRY_BUDGET,
         );
         assert_eq!(
             text.lines().next(),
@@ -1312,7 +1379,7 @@ mod tests {
             PromptStyle::Pinentry,
             None,
             true,
-            Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+            PINENTRY_BUDGET,
         );
         assert_eq!(
             text.lines().next(),
