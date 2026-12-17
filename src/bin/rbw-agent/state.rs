@@ -5,6 +5,131 @@
 const ENTRY_UNLOCK_IDLE: std::time::Duration =
     std::time::Duration::from_secs(120);
 
+// A moment measured on both clocks, so that neither a sleep (which the
+// monotonic clock skips) nor a clock change (which the wall clock follows)
+// keeps an approval longer than asked.
+#[derive(Clone, Copy)]
+struct Deadline {
+    instant: std::time::Instant,
+    time: std::time::SystemTime,
+    length: std::time::Duration,
+}
+
+impl Deadline {
+    fn after(length: std::time::Duration) -> Self {
+        Self {
+            instant: std::time::Instant::now(),
+            time: std::time::SystemTime::now(),
+            length,
+        }
+    }
+
+    fn passed(self) -> bool {
+        self.instant.elapsed() >= self.length
+            || self
+                .time
+                .elapsed()
+                .map_or(true, |elapsed| elapsed >= self.length)
+    }
+}
+
+// A signature the person approved: the key it was for, what it was for
+// (the server logged in to, or the namespace signed for), the programs that
+// asked, and when the approval runs out.
+struct SshApproval {
+    key: String,
+    target: crate::signed::Target,
+    programs: Vec<crate::peer::Id>,
+    until: Deadline,
+}
+
+// The approvals the person gave for SSH signatures, so that a program that
+// signs over and over isn't asked every time.
+#[derive(Default)]
+pub struct SshApprovals {
+    given: Vec<SshApproval>,
+    // counted up whenever the approvals are dropped, so that a prompt that
+    // was already up cannot put one back: what it approves is a moment that
+    // has passed
+    generation: u64,
+}
+
+impl SshApprovals {
+    // Whether a signature with this key, for this target, was approved
+    // recently enough for one of the programs that is asking now.
+    pub fn allows(
+        &mut self,
+        key: &str,
+        target: &crate::signed::Target,
+        programs: &[crate::peer::Id],
+    ) -> bool {
+        self.forget_passed();
+        self.given.iter().any(|approval| {
+            approval.key == key
+                && approval.target == *target
+                && programs.iter().any(|id| approval.programs.contains(id))
+        })
+    }
+
+    // For a prompt: what the approvals are at the moment it is shown.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    // Remembers that the person approved a signature with this key for these
+    // programs, unless the approvals were dropped since the prompt went up.
+    // Returns whether it was kept.
+    pub fn add(
+        &mut self,
+        generation: u64,
+        key: &str,
+        target: &crate::signed::Target,
+        programs: &[crate::peer::Id],
+        ttl: std::time::Duration,
+    ) -> bool {
+        if generation != self.generation
+            || ttl.is_zero()
+            || programs.is_empty()
+        {
+            return false;
+        }
+        self.add_for(key, target, programs, ttl);
+        true
+    }
+
+    fn add_for(
+        &mut self,
+        key: &str,
+        target: &crate::signed::Target,
+        programs: &[crate::peer::Id],
+        length: std::time::Duration,
+    ) {
+        self.forget_passed();
+        self.given.push(SshApproval {
+            key: key.to_string(),
+            target: target.clone(),
+            programs: programs.to_vec(),
+            until: Deadline::after(length),
+        });
+    }
+
+    // An approval that ran out says nothing about a later request.
+    fn forget_passed(&mut self) {
+        self.given.retain(|approval| !approval.until.passed());
+    }
+
+    // The vault locked, so there is nothing left to sign with, and a prompt
+    // that is up now has nothing left to approve.
+    pub fn clear(&mut self) {
+        self.given.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.given.is_empty()
+    }
+}
+
 // A use measured on both clocks, so that neither a sleep (which the
 // monotonic clock skips) nor a clock change (which the wall clock follows)
 // keeps an entry open longer.
@@ -80,6 +205,8 @@ pub struct State {
     // entries that rbw item unlock opened, by id, with when they were
     // last read
     pub unlocked_entries: std::collections::HashMap<String, LastUse>,
+    // signatures the person approved, for the programs that asked
+    pub ssh_approvals: SshApprovals,
     pub unlock_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     // the device approval in flight, which unlock requests share
     pub device_approval: crate::device_approval::Slot,
@@ -90,6 +217,8 @@ pub struct State {
     pub touch_id_unlock: bool,
     // Ask before every SSH signature, kept the same way.
     pub ssh_confirm: bool,
+    // How long an approved SSH signature lasts (zero means ask every time).
+    pub ssh_confirm_ttl: std::time::Duration,
     // the macOS service's socket, when the agent serves SSH there too while
     // the service waits for it to stop
     pub service_socket: Option<ServiceSocket>,
@@ -151,6 +280,15 @@ impl State {
         self.priv_key = None;
         self.org_keys = None;
         self.unlocked_entries.clear();
+        if !self.ssh_approvals.is_empty() {
+            // otherwise the next signature looks like one that was never
+            // approved, rather than one whose approval the lock took
+            log::info!(
+                "dropped the approvals to sign with ssh keys: the vault \
+                 locked"
+            );
+        }
+        self.ssh_approvals.clear();
         self.timeout.clear();
     }
 
@@ -288,6 +426,15 @@ mod test {
     }
 
     use super::*;
+    use crate::peer::Id;
+    use crate::signed::Target;
+
+    fn github() -> Target {
+        Target::Login {
+            user: "git".to_string(),
+            host_key: Some("SHA256:github".to_string()),
+        }
+    }
 
     #[tokio::test]
     async fn waiting_syncs_share_the_next_one() {
@@ -346,6 +493,124 @@ mod test {
             .await
             .is_err());
         flight.run(async { Ok(()) }).await.unwrap();
+    }
+
+    #[test]
+    fn an_approval_holds_for_the_programs_that_asked() {
+        let (ssh, shell, agent) =
+            (Id::new(10, 1), Id::new(9, 1), Id::new(8, 1));
+        let key = "yzd-first";
+        let mut approvals = SshApprovals::default();
+        assert!(!approvals.allows(key, &github(), &[ssh, shell, agent]));
+
+        let ttl = std::time::Duration::from_secs(60);
+        approvals.add(
+            approvals.generation(),
+            key,
+            &github(),
+            &[ssh, shell, agent],
+            ttl,
+        );
+        assert!(approvals.allows(key, &github(), &[ssh, shell, agent]));
+        // the next connection, from the same programs, is the point of it
+        assert!(approvals.allows(
+            key,
+            &github(),
+            &[Id::new(11, 1), shell, agent]
+        ));
+        // another key was not approved
+        assert!(!approvals.allows(
+            "yzd-other",
+            &github(),
+            &[ssh, shell, agent]
+        ));
+        // nor were other programs
+        assert!(!approvals.allows(
+            key,
+            &github(),
+            &[Id::new(12, 1), Id::new(13, 1)]
+        ));
+
+        // the vault locked, so nothing is left to sign with
+        approvals.clear();
+        assert!(!approvals.allows(key, &github(), &[ssh, shell, agent]));
+    }
+
+    #[test]
+    fn an_approval_holds_for_what_was_signed() {
+        let programs = [Id::new(10, 1)];
+        let key = "yzd-first";
+        let ttl = std::time::Duration::from_secs(60);
+        let mut approvals = SshApprovals::default();
+        approvals.add(approvals.generation(), key, &github(), &programs, ttl);
+        let git = Target::Sshsig {
+            namespace: "git".to_string(),
+        };
+        approvals.add(approvals.generation(), key, &git, &programs, ttl);
+        assert!(approvals.allows(key, &github(), &programs));
+        assert!(approvals.allows(key, &git, &programs));
+
+        // a fetch from one server approves nothing for another, nor for
+        // another user on it
+        let prod = Target::Login {
+            user: "git".to_string(),
+            host_key: Some("SHA256:prod".to_string()),
+        };
+        assert!(!approvals.allows(key, &prod, &programs));
+        let root = Target::Login {
+            user: "root".to_string(),
+            host_key: Some("SHA256:github".to_string()),
+        };
+        assert!(!approvals.allows(key, &root, &programs));
+        // a commit signature approves nothing for a file signature
+        let file = Target::Sshsig {
+            namespace: "file".to_string(),
+        };
+        assert!(!approvals.allows(key, &file, &programs));
+    }
+
+    #[test]
+    fn an_approval_given_before_the_drop_is_not_kept() {
+        let key = "yzd-first";
+        let programs = [Id::new(10, 1)];
+        let mut approvals = SshApprovals::default();
+        let asked_at = approvals.generation();
+
+        // the vault locked, or ssh_confirm went off and on, while the
+        // prompt was up
+        let ttl = std::time::Duration::from_secs(60);
+        approvals.clear();
+        assert!(!approvals.add(asked_at, key, &github(), &programs, ttl));
+        assert!(!approvals.allows(key, &github(), &programs));
+        // zero ttl or empty programs is not kept
+        assert!(!approvals.add(
+            approvals.generation(),
+            key,
+            &github(),
+            &programs,
+            std::time::Duration::ZERO
+        ));
+        assert!(!approvals.add(
+            approvals.generation(),
+            key,
+            &github(),
+            &[],
+            ttl
+        ));
+    }
+
+    #[test]
+    fn an_approval_runs_out() {
+        let key = "yzd-first";
+        let programs = [Id::new(10, 1)];
+        let mut approvals = SshApprovals::default();
+        approvals.add_for(
+            key,
+            &github(),
+            &programs,
+            std::time::Duration::ZERO,
+        );
+        assert!(!approvals.allows(key, &github(), &programs));
     }
 
     #[test]

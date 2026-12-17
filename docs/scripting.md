@@ -259,9 +259,9 @@ After that, a command with the old key fails with `session_invalid`.
 `rbw config show` prints the profile's settings as JSON, and
 `rbw config set KEY VALUE` changes one. A change to `lock_timeout` (in
 seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
-`device_approval_poll_interval`, `touch_id_unlock` or `ssh_confirm` applies
-to a running agent at once, without locking the vault; any other change
-stops the agent.
+`device_approval_poll_interval`, `touch_id_unlock`, `ssh_confirm` or
+`ssh_confirm_ttl` applies to a running agent at once, without locking the
+vault; any other change stops the agent.
 
 ## Status
 
@@ -579,3 +579,44 @@ its service, so the vault locks.
   `socket`.
 
 The keys the agent serves are the vault's SSH key entries.
+
+With `ssh_confirm` on, the agent asks before each signature (Touch ID on
+macOS, a graphical pinentry elsewhere), and refuses the signature when the
+prompt can't be shown or isn't answered. The prompt says what the signature
+is for and lists the programs that asked.
+
+`ssh_confirm_ttl`, in seconds, lets an approval stand for that long, or
+until the vault locks, so that a program that signs over and over (a `git
+rebase` of signed commits, an agent that pushes) is asked once. `0`, the
+default, asks every time. An approval holds for the same key, the same
+target, and the programs the prompt listed and any they start. The target
+is:
+
+* for a login, the user and the server's host key, on a connection that
+  OpenSSH's `ssh` (8.9 or later) made and bound to that server with
+  `session-bind@openssh.com`;
+* for a signature by `ssh-keygen -Y sign`, which is how git signs, its
+  namespace (`git`, `file`, ...), when the program that connected is
+  `ssh-keygen`.
+
+The program that connected is matched by the kernel's name for it.
+Anything else, such as a login on a connection that isn't bound, or an
+agent forwarded with OpenSSH's own forwarding (`ssh -A`), which binds the
+connection as forwarded, is asked every time. A relay of the agent's
+socket, such as socat, `ssh -R` onto the socket or a container's socket
+service, passes on whatever the far end sends, including a binding that
+says it isn't forwarded, so the agent can't tell it from a local login. A
+login through a relay is kept only when the relay itself is `ssh`, as it is
+for `ssh -R`. The programs an approval covers stop
+below the nearest interactive shell, one started without `-c` or a script,
+and below a known terminal multiplexer, display server or compositor: a
+command run from a terminal is asked again in another terminal, while a
+script or an agent that runs `git` through `bash -c` is asked once. They
+are also only the programs the prompt lists: on macOS, where it isn't known
+how much of a long text the Touch ID dialog shows, it lists at most five,
+and a longer chain is covered only as far as it is listed. A connection
+belongs to the program that made it, which the agent notes (pid and start
+time) when it accepts the connection. If that program has exited by the
+time a signature needs its programs, or its pid has gone to another
+program, the request is asked about as coming from an unknown program, and
+is never covered.
