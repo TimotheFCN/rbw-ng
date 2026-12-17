@@ -545,7 +545,7 @@ fn prompt_text(
                 format!("Allow an unknown program to {action}?")
             }
         };
-        return (text, 0);
+        return (not_rich_text(style, text), 0);
     }
 
     let mut lines = match (style, cache_ttl, forwarded) {
@@ -579,6 +579,7 @@ fn prompt_text(
             vec![format!("Allow {subject} to {action}?")]
         }
     };
+    lines[0] = not_rich_text(style, std::mem::take(&mut lines[0]));
 
     let inside = chain.started_from().map(|started_from| {
         format!(
@@ -616,6 +617,20 @@ fn prompt_text(
     }
     let covered_shown = if cache_ttl.is_some() { shown } else { 0 };
     (lines.join("\n"), covered_shown)
+}
+
+// pinentry-qt before 1.2 shows the text of a confirmation as rich text when
+// its first line looks like HTML to Qt: a tag, or "&lt;". A user name or a
+// namespace there (both chosen by the program asking) with "<br>" or "<!--"
+// in it could then add lines to the prompt or hide the programs it lists.
+// Qt looks at the first line only, so for a pinentry, that line's '<' is
+// swapped for a look-alike, and so is the '&' of "&lt;". `line` is that
+// first line.
+fn not_rich_text(style: PromptStyle, line: String) -> String {
+    if style != PromptStyle::Pinentry {
+        return line;
+    }
+    line.replace('<', "\u{2039}").replace("&lt;", "\u{ff06}lt;")
 }
 
 #[ssh_agent_lib::async_trait]
@@ -1128,6 +1143,58 @@ mod tests {
             ),
             "sign for \"git?fake line\" with the SSH key \"work\""
         );
+    }
+
+    // Old pinentry-qt shows a confirmation as rich text when its first line
+    // looks like HTML, and a namespace or a user name is chosen by the
+    // program asking.
+    #[tokio::test]
+    async fn the_pinentry_prompt_never_reads_as_rich_text() {
+        use crate::signed::Target;
+
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        let chain = crate::peer::describe_chain(crate::peer::peer_pid(&a));
+        let action = action_text(
+            "R&D &lt; key",
+            Some(&Target::Sshsig {
+                namespace: "git\"?<!--".to_string(),
+            }),
+        );
+        for ttl in [None, Some(std::time::Duration::from_secs(60))] {
+            let (text, _) = prompt_text(
+                &chain,
+                &action,
+                PromptStyle::Pinentry,
+                ttl,
+                false,
+                Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+            );
+            let first = text.lines().next().unwrap();
+            assert!(!first.contains('<'), "{first}");
+            assert!(!first.contains("&lt;"), "{first}");
+            assert!(first.contains("R&D"), "{first}");
+            assert!(first.contains("\u{2039}!--"), "{first}");
+        }
+        let empty = crate::peer::describe_chain(None);
+        let (text, _) = prompt_text(
+            &empty,
+            &action,
+            PromptStyle::Pinentry,
+            None,
+            false,
+            Some(rbw::pinentry::MAX_ASSUAN_ARGUMENT),
+        );
+        assert!(!text.contains('<') && !text.contains("&lt;"), "{text}");
+        // macOS's own dialog shows plain text
+        let (text, _) = prompt_text(
+            &chain,
+            &action,
+            PromptStyle::Macos,
+            None,
+            false,
+            None,
+        );
+        assert!(text.lines().next().unwrap().contains("<!--"), "{text}");
     }
 
     #[test]
