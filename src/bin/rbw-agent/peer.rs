@@ -592,25 +592,32 @@ struct Info {
 
 // Text from outside rbw (a process or entry name) made safe to show in a
 // prompt: control characters, non-space whitespace (including U+2028/U+2029),
-// and invisible formatting characters become '?', and text over max_chars
-// characters is cut and ends with "...".
+// and invisible formatting characters become '?', runs of spaces become one
+// (a dialog that wraps a long run could start what looks like a line of its
+// own), and text over max_chars characters is cut and ends with "...".
 pub fn printable(text: &str, max_chars: usize) -> String {
-    let mut out: String = text
-        .chars()
-        .take(max_chars)
-        .map(|c| {
-            if c.is_control()
-                || (c.is_whitespace() && c != ' ')
-                || is_invisible(c)
-            {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect();
-    if text.chars().nth(max_chars).is_some() {
-        out.push_str("...");
+    let mut out = String::new();
+    let mut kept = 0;
+    let mut after_space = false;
+    for c in text.chars() {
+        let c = if c.is_control()
+            || (c.is_whitespace() && c != ' ')
+            || is_invisible(c)
+        {
+            '?'
+        } else {
+            c
+        };
+        if c == ' ' && after_space {
+            continue;
+        }
+        if kept == max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(c);
+        kept += 1;
+        after_space = c == ' ';
     }
     out
 }
@@ -1825,6 +1832,13 @@ mod tests {
             ),
             "?hss?x????"
         );
+        // runs of spaces, which a dialog could wrap into a line of their own
+        assert_eq!(
+            super::printable(&format!("git{}fake line", " ".repeat(80)), 64),
+            "git fake line"
+        );
+        assert_eq!(super::printable("a \t  b", 64), "a ? b");
+        assert_eq!(super::printable("ab     cdef", 4), "ab c...");
         assert_eq!(super::printable("abcdef", 3), "abc...");
         assert_eq!(super::printable("abc", 3), "abc");
         assert_eq!(
