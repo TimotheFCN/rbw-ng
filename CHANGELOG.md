@@ -82,7 +82,9 @@
   when their output goes to a terminal, and the same goes for an error
   message that quotes one of them. A field that holds one line, such as a
   username, a URI or a custom field, also can't print a line break that
-  would make it pass for another field. Output to a pipe or a file, `--raw`,
+  would make it pass for another field. When a value on the screen lost
+  characters this way, rbw says so on stderr, since copying it from there
+  would give something else. Output to a pipe or a file, `--raw`,
   `rbw item`'s JSON, `--clipboard` and `RBW_ERROR_FORMAT=json` keep the
   exact bytes (m11y, #24).
 * `rbw-fzf` looks the selected entry up by its id and makes the text it shows

@@ -499,6 +499,9 @@ pub fn get(
         crate::text::printable_value(&value, to_terminal)
     };
     println!("{shown}");
+    if matches!(shown, std::borrow::Cow::Owned(_)) {
+        crate::text::note_replaced("pipe the output or leave out --field");
+    }
     Ok(())
 }
 

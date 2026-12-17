@@ -985,11 +985,14 @@ impl DecryptedCipher {
 
 // Where `rbw get`, `rbw code` and `rbw history` show what they found: stdout,
 // or the clipboard with --clipboard, which gets the exact value. Text printed
-// to a terminal is made printable (see text.rs). Tests print to a buffer.
+// to a terminal is made printable (see text.rs), and `replaced` remembers
+// whether a value lost characters that way, for `finish`. Tests print to a
+// buffer.
 struct Output<'a> {
     out: &'a mut dyn std::io::Write,
     to_terminal: bool,
     clipboard: bool,
+    replaced: bool,
 }
 
 impl<'a> Output<'a> {
@@ -1002,6 +1005,7 @@ impl<'a> Output<'a> {
             out,
             to_terminal,
             clipboard,
+            replaced: false,
         }
     }
 
@@ -1013,12 +1017,14 @@ impl<'a> Output<'a> {
     }
 
     // A value from the vault as the terminal will show it.
-    fn shown<'t>(&self, value: &'t str, one_line: bool) -> Cow<'t, str> {
-        if one_line {
+    fn shown<'t>(&mut self, value: &'t str, one_line: bool) -> Cow<'t, str> {
+        let shown = if one_line {
             printable(value, self.to_terminal)
         } else {
             printable_value(value, self.to_terminal)
-        }
+        };
+        self.replaced |= matches!(shown, Cow::Owned(_));
+        shown
     }
 
     // Copies `value` with --clipboard, or else calls `print`. Returns whether
@@ -1087,6 +1093,15 @@ impl<'a> Output<'a> {
     fn print_value(&mut self, value: &str) {
         let shown = self.shown(value, false);
         self.print(&shown);
+    }
+
+    // After the output: when a value printed to the terminal had characters
+    // replaced, copying it from the screen would give something else, so
+    // this says on stderr how to get it. `how` names the way.
+    fn finish(self, how: &str) {
+        if self.replaced {
+            crate::text::note_replaced(how);
+        }
     }
 }
 
@@ -1554,6 +1569,7 @@ pub fn get(
         } else {
             decrypted.display_short(&desc, &mut out);
         }
+        out.finish("use --clipboard or --raw");
     }
 
     Ok(())
@@ -3120,6 +3136,7 @@ pub fn history(
         let password = out.shown(&history.password, false);
         out.print(&format!("{date}: {password}"));
     }
+    out.finish("use `rbw get --raw`");
 
     Ok(())
 }
@@ -4427,18 +4444,23 @@ mod test {
         }
     }
 
-    // What `rbw get --full` prints.
-    fn display_long(cipher: &DecryptedCipher, to_terminal: bool) -> String {
+    // What `rbw get --full` prints, and whether it would add the note that
+    // characters were replaced.
+    fn display_long(
+        cipher: &DecryptedCipher,
+        to_terminal: bool,
+    ) -> (String, bool) {
         let mut printed = vec![];
         let mut out = Output::new(&mut printed, to_terminal, false);
         cipher.display_long("name", &mut out);
-        String::from_utf8(printed).unwrap()
+        let replaced = out.replaced;
+        (String::from_utf8(printed).unwrap(), replaced)
     }
 
     #[test]
     fn a_full_display_keeps_each_field_on_its_own_line() {
         let cipher = shared_login("pass\u{1b}]52;c;RVZJTA==\u{7}word");
-        let printed = display_long(&cipher, true);
+        let (printed, replaced) = display_long(&cipher, true);
         assert_eq!(
             printed.lines().collect::<Vec<_>>(),
             [
@@ -4452,12 +4474,16 @@ mod test {
                 "\tsecond line",
             ]
         );
+        // the password on the screen isn't the password, so rbw says how to
+        // get it
+        assert!(replaced);
     }
 
     #[test]
     fn a_full_display_in_a_pipe_keeps_the_exact_bytes() {
         let password = "pass\u{1b}]52;c;RVZJTA==\u{7}word";
-        let printed = display_long(&shared_login(password), false);
+        let (printed, replaced) =
+            display_long(&shared_login(password), false);
         assert_eq!(
             printed,
             format!(
@@ -4469,6 +4495,28 @@ mod test {
                  first line\n\tsecond line\n"
             )
         );
+        assert!(!replaced);
+    }
+
+    #[test]
+    fn a_field_name_alone_does_not_ask_for_the_note() {
+        let mut cipher = shared_login("password");
+        cipher.data = DecryptedData::Login {
+            username: Some("me".to_string()),
+            // a password may hold a tab, which a terminal only lays out
+            password: Some("pass\tword".to_string()),
+            totp: None,
+            uris: None,
+        };
+        cipher.fields[0].value = Some("1234".to_string());
+        let (printed, replaced) = display_long(&cipher, true);
+        assert_eq!(
+            printed,
+            "pass\tword\nUsername: me\npin?Password: 1234\n\n\
+             first line\n\tsecond line\n"
+        );
+        // what can be copied from the screen is the exact value
+        assert!(!replaced);
     }
 
     #[test]

@@ -89,6 +89,16 @@ pub fn error_message(error: &anyhow::Error, to_terminal: bool) -> String {
     printable_value(&format!("{error:#}"), to_terminal).into_owned()
 }
 
+// After a value printed to a terminal had characters replaced: copying it
+// from the screen would give something else, so this says how to get the
+// exact value. `how` names the way, such as "use --clipboard or --raw".
+pub fn note_replaced(how: &str) {
+    eprintln!(
+        "note: characters that a terminal would act on were shown as '?'; \
+         {how} for the exact value"
+    );
+}
+
 // Whether a character only lays text out, which a value may do: a line break,
 // a tab, or the CR of a CRLF pair, as a note pasted from Windows has.
 fn lays_out(c: char, next: Option<char>, keep_layout: bool) -> bool {
