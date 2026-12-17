@@ -1294,14 +1294,15 @@ def approving_device(server, email, password):
     return pending, answer
 
 
-def unlock_device(rbw, env):
-    """Starts rbw unlock --device; returns it once it waits for approval,
-    with the fingerprint it shows."""
+def unlock_device(rbw, env, args=("unlock", "--device")):
+    """Starts rbw unlock --device, or another command that unlocks with
+    device approval; returns it once it waits for approval, with the
+    fingerprint it shows on stderr."""
     import re
     import select
 
     proc = subprocess.Popen(
-        [os.path.join(BIN, "rbw"), "unlock", "--device"], stdin=subprocess.DEVNULL,
+        [os.path.join(BIN, "rbw"), *args], stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**rbw.env, **env})
     shown = b""
     deadline = time.time() + 60
@@ -1310,16 +1311,32 @@ def unlock_device(rbw, env):
         chunk = os.read(proc.stderr.fileno(), 4096) if ready else b""
         if not chunk:
             proc.kill()
-            raise AssertionError(f"rbw unlock --device doesn't wait: {shown.decode()!r}")
+            raise AssertionError(f"rbw {' '.join(args)} doesn't wait: {shown.decode()!r}")
         shown += chunk
     proc.shown = shown.decode()
     return proc, re.search(r"fingerprint: (.+)", proc.shown).group(1)
 
 
-def ended(proc):
-    """The exit status of an rbw unlock --device, and its stderr."""
+def outputs(proc):
+    """The exit status of a command that waited for approval, its stdout,
+    and its stderr."""
     stdout, stderr = proc.communicate(timeout=60)
-    return proc.returncode, stdout.decode() + proc.shown + stderr.decode()
+    return proc.returncode, stdout.decode(), proc.shown + stderr.decode()
+
+
+def ended(proc):
+    """The exit status of an rbw unlock --device, and its output."""
+    status, stdout, stderr = outputs(proc)
+    return status, stdout + stderr
+
+
+def json_error(stderr):
+    """The code of the JSON error on the last line of stderr."""
+    lines = stderr.strip().splitlines()
+    try:
+        return json.loads(lines[-1])["code"] if lines else None
+    except ValueError:
+        return None
 
 
 def device_approval(server, password):
@@ -1402,6 +1419,103 @@ def device_approval(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def device_unlock(server, password):
+    """RBW_UNLOCK=device: a command that finds the vault locked waits for
+    device approval, with the fingerprint on stderr and only its value on
+    stdout, even with RBW_NONINTERACTIVE; RBW_SESSION comes first."""
+    email = f"scripting-unlock-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, email)
+    quiet = {"RBW_NONINTERACTIVE": "1", "RBW_ERROR_FORMAT": "json"}
+    device = {**quiet, "RBW_UNLOCK": "device"}
+    get = ("get", "Ratune")
+    procs = []
+
+    def waits(env=device):
+        proc, fingerprint = unlock_device(rbw, env, get)
+        procs.append(proc)
+        return proc, fingerprint
+
+    def unlocked():
+        return rbw.json("status", "--json")["status"] == "unlocked"
+
+    try:
+        check("RBW_UNLOCK=device can't log in",
+              rbw.error(*get, env=device)["code"] == "not_logged_in")
+        rbw.run("config", "set", "device_approval_poll_interval", "1")
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 1, "name": "Ratune", "notes": None,
+            "login": {"username": "someone", "password": "ratune-secret", "uris": []}}))
+        pending, answer = approving_device(server, email, password)
+        error = rbw.error(*get, env={"RBW_UNLOCK": "pinentry"})
+        check("an unknown RBW_UNLOCK fails", error["code"] == "invalid_input", str(error))
+
+        # as a program that runs one command for a password would, with
+        # pinentry failing if it were asked
+        rbw.run("lock")
+        proc, fingerprint = waits({"RBW_UNLOCK": "device"})
+        answer(pending()[0], True)
+        status, stdout, stderr = outputs(proc)
+        check("RBW_UNLOCK=device unlocks a locked vault for get, which prints only its value",
+              status == 0 and stdout == "ratune-secret\n" and unlocked()
+              and f"fingerprint: {fingerprint}" in stderr, f"{status} {stdout!r} {stderr!r}")
+
+        rbw.run("lock")
+        proc, _ = waits()
+        answer(pending()[0], False)
+        status, stdout, stderr = outputs(proc)
+        check("a denied approval fails get, with nothing on stdout",
+              status != 0 and stdout == "" and json_error(stderr) == "device_approval_denied",
+              f"{status} {stdout!r} {stderr!r}")
+
+        rbw.run("lock")
+        proc, _ = waits()
+        rbw.run("lock")
+        status, stdout, stderr = outputs(proc)
+        check("rbw lock cancels a get that waits for approval",
+              status != 0 and stdout == "" and json_error(stderr) == "device_approval_canceled",
+              f"{status} {stdout!r} {stderr!r}")
+        for request in pending():
+            answer(request, False)
+
+        rbw.run("lock")
+        first, fingerprint = waits()
+        second, same = waits()
+        requests = pending()
+        check("two locked get at once share one request",
+              same == fingerprint and len(requests) == 1, f"{fingerprint} {same} {requests}")
+        answer(requests[0], True)
+        results = [outputs(first), outputs(second)]
+        check("one approval answers both",
+              [result[:2] for result in results] == [(0, "ratune-secret\n")] * 2,
+              str(results))
+
+        session = rbw.run("unlock", "--password-stdin", "--session", stdin=password,
+                          env=quiet).stdout.strip().splitlines()[-1]
+        rbw.stop()
+        proc = subprocess.Popen(
+            [os.path.join(BIN, "rbw"), *get], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**rbw.env, **device, "RBW_SESSION": session})
+        procs.append(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+        check("RBW_SESSION comes before RBW_UNLOCK=device",
+              proc.returncode == 0 and stdout.decode() == "ratune-secret\n"
+              and not stderr and not pending(), f"{stdout!r} {stderr!r} {pending()}")
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def wrong_server(server, password):
     """A server address that leads to no Bitwarden server."""
     home = tempfile.mkdtemp(prefix="rbw-scripting-")
@@ -1437,6 +1551,7 @@ def main():
         security_key(args.server, args.password)
         registering(args.server, args.password)
         device_approval(args.server, args.password)
+        device_unlock(args.server, args.password)
         wrong_server(args.server, args.password)
     except AssertionError as e:
         print(f"FAIL {e}")
