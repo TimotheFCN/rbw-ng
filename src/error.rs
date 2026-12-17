@@ -282,6 +282,16 @@ pub enum Error {
     #[error("unimplemented cipherstring type: {ty}")]
     UnimplementedCipherStringType { ty: String },
 
+    // A V2 account: Bitwarden's newer encryption (COSE keys, XAES-256-GCM
+    // and items stored as one encrypted blob), which every new account has
+    // had since late 2026 and to which existing accounts are moved.
+    #[error(
+        "this account uses Bitwarden's newer account encryption, which this \
+         version of rbw-ng can't read yet \
+         (https://github.com/TimotheFCN/rbw-ng/issues/35)"
+    )]
+    UnsupportedAccountEncryption,
+
     #[error("error writing to pinentry stdin")]
     WriteStdin { source: tokio::io::Error },
 
@@ -344,6 +354,7 @@ impl Error {
                 ErrorCode::Server { status: None }
             }
             Self::IconRead { .. } => ErrorCode::Network,
+            Self::UnsupportedAccountEncryption => ErrorCode::Unsupported,
             Self::RequestFailed { status: 403 } => ErrorCode::Forbidden,
             Self::RequestFailed { status: 404 } => ErrorCode::NotFound,
             Self::RequestFailed { status } => ErrorCode::Server {

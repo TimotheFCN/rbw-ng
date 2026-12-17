@@ -66,6 +66,14 @@
 
 ### Fixed
 
+* `rbw` tells Bitwarden it is version 2026.11.1 of a client instead of
+  2024.12.0. Bitwarden refuses to log in accounts with its newer ("V2")
+  account encryption, which every account created since November 2026
+  has, from older clients, and answered "Please update your app to
+  continue using Bitwarden". Such an account still can't be read: logging
+  in, unlocking or syncing it now fails with a message that says so, and
+  with the `unsupported` error code, instead of "unimplemented cipherstring
+  type: 7" or a JSON error (RoryCL, #35).
 * On macOS, `rbw` finds the agent from a shell that sets a `TMPDIR` of its
   own. The agent's socket was under `TMPDIR`, so `rbw` started a second agent
   there, which asked for the master password again and kept running after
