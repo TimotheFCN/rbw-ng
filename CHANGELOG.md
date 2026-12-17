@@ -57,6 +57,18 @@
   leaves collections the account can write in, and the change fails with a
   conflict if the entry's collections changed elsewhere since the last
   sync (Arthur Andersen, doy/rbw#379).
+* Accounts with Bitwarden's newer ("V2") account encryption, which every
+  account created since November 2026 has and to which the official
+  clients move older ones, are read and written like the others, with
+  every way of logging in and unlocking. Their entries were unreadable
+  ("unimplemented cipherstring type: 7", or a JSON error at sync). Unlocking
+  checks the signatures over the account's keys and fails if they don't
+  hold. On such an account, `rbw` seals the personal entries it creates or
+  edits as the official clients do, so older versions of rbw-ng can't read
+  them: update every copy of `rbw` that reads the account. Bank accounts,
+  passports and driver's licences are still left out, as are other types
+  `rbw` doesn't know (RoryCL, #35; see
+  [docs/scripting.md](docs/scripting.md)).
 
 ### Changed
 
@@ -70,10 +82,7 @@
   2024.12.0. Bitwarden refuses to log in accounts with its newer ("V2")
   account encryption, which every account created since November 2026
   has, from older clients, and answered "Please update your app to
-  continue using Bitwarden". Such an account still can't be read: logging
-  in, unlocking or syncing it now fails with a message that says so, and
-  with the `unsupported` error code, instead of "unimplemented cipherstring
-  type: 7" or a JSON error (RoryCL, #35).
+  continue using Bitwarden" (RoryCL, #35).
 * On macOS, `rbw` finds the agent from a shell that sets a `TMPDIR` of its
   own. The agent's socket was under `TMPDIR`, so `rbw` started a second agent
   there, which asked for the master password again and kept running after

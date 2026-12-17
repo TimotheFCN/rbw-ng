@@ -1836,6 +1836,18 @@ pub fn add(
         }
     };
 
+    let sealed = seal_entry(
+        &db,
+        new_entry(
+            &name,
+            &data,
+            &fields,
+            notes.as_deref(),
+            folder_id.as_deref(),
+            false,
+            target.as_ref(),
+        ),
+    )?;
     let written = rbw::actions::add(
         &access_token,
         &refresh_token,
@@ -1847,6 +1859,7 @@ pub fn add(
         folder_id.as_deref(),
         false,
         target.as_ref(),
+        sealed.as_ref(),
     )?;
     after_server_write(written, |_| Ok(()))?;
 
@@ -1970,22 +1983,36 @@ pub fn generate(
             }
         }
 
+        let data = rbw::db::EntryData::Login {
+            username,
+            password: Some(encrypted),
+            uris,
+            totp: None,
+        };
+        let sealed = seal_entry(
+            &db,
+            new_entry(
+                &name,
+                &data,
+                &[],
+                None,
+                folder_id.as_deref(),
+                false,
+                target.as_ref(),
+            ),
+        )?;
         let written = rbw::actions::add(
             &access_token,
             &refresh_token,
             &user_id,
             &name,
-            &rbw::db::EntryData::Login {
-                username,
-                password: Some(encrypted),
-                uris,
-                totp: None,
-            },
+            &data,
             &[],
             None,
             folder_id.as_deref(),
             false,
             target.as_ref(),
+            sealed.as_ref(),
         );
         // shown once the server has it, so that a password that wasn't
         // saved isn't used
@@ -2117,6 +2144,19 @@ fn write_edit(
             "not logged in",
         ));
     };
+    let revision_date =
+        require_revision_date(entry.revision_date.as_deref())?;
+    let sealed = seal_entry(
+        db,
+        rbw::db::Entry {
+            name: name.clone(),
+            data: data.clone(),
+            fields: fields.clone(),
+            notes: notes.clone(),
+            history: history.clone(),
+            ..entry.clone()
+        },
+    )?;
     Ok(rbw::actions::edit(
         access_token,
         refresh_token,
@@ -2132,8 +2172,9 @@ fn write_edit(
         entry.key.as_deref(),
         // the server refuses the edit if the entry changed since this
         // snapshot, instead of silently overwriting the other change
-        Some(require_revision_date(entry.revision_date.as_deref())?),
+        Some(revision_date),
         None,
+        sealed.as_ref(),
     )?)
 }
 
@@ -4238,15 +4279,119 @@ pub fn update_tokens(
     }
 }
 
+// For a V2 account, the sealed item to write for a new entry, which has no
+// id, or for an edit of one (see Action::SealEntry). None for an entry to
+// write as before, which every entry of a V1 account is.
+pub fn seal_entry(
+    db: &rbw::db::Db,
+    entry: rbw::db::Entry,
+) -> anyhow::Result<Option<rbw::api::SealedCipher>> {
+    let was_sealed = entry.blob.is_some();
+    if db.account_keys.is_none() && !was_sealed {
+        return Ok(None);
+    }
+    let sealed = crate::actions::seal_entry(entry)?;
+    // its values are those of a view, which only the agent can read
+    if was_sealed && sealed.is_none() {
+        return Err(anyhow::anyhow!("the agent didn't encrypt the entry"));
+    }
+    Ok(sealed)
+}
+
+// A new entry, as seal_entry takes it.
+#[allow(clippy::too_many_arguments)]
+pub fn new_entry(
+    name: &str,
+    data: &rbw::db::EntryData,
+    fields: &[rbw::db::Field],
+    notes: Option<&str>,
+    folder_id: Option<&str>,
+    favorite: bool,
+    org: Option<&rbw::api::InOrganization>,
+) -> rbw::db::Entry {
+    rbw::db::Entry {
+        id: String::new(),
+        org_id: org.map(|org| org.org_id.clone()),
+        collection_ids: vec![],
+        folder: None,
+        folder_id: folder_id.map(ToString::to_string),
+        name: name.to_string(),
+        data: data.clone(),
+        fields: fields.to_vec(),
+        notes: notes.map(ToString::to_string),
+        history: vec![],
+        key: None,
+        master_password_reprompt: rbw::api::CipherRepromptType::None,
+        revision_date: None,
+        favorite,
+        archived: false,
+        read_only: false,
+        blob: None,
+    }
+}
+
+// The local copy of the vault, with views of its sealed items (see
+// Action::OpenEntries) in place of the items, which the agent then decrypts
+// like the others. Every caller has unlocked the agent first, and none
+// saves this copy.
 pub fn load_db() -> anyhow::Result<rbw::db::Db> {
     let config = rbw::config::Config::load()?;
-    config.email.as_ref().map_or_else(
+    let mut db = config.email.as_ref().map_or_else(
         || Err(anyhow::anyhow!("failed to find email address in config")),
         |email| {
             rbw::db::Db::load(&config.server_name(), email)
                 .map_err(anyhow::Error::new)
         },
-    )
+    )?;
+    open_sealed_entries(&mut db)?;
+    Ok(db)
+}
+
+fn open_sealed_entries(db: &mut rbw::db::Db) -> anyhow::Result<()> {
+    let sealed: Vec<_> = db
+        .entries
+        .iter()
+        .filter(|entry| entry.blob.is_some())
+        .cloned()
+        .collect();
+    if sealed.is_empty() {
+        return Ok(());
+    }
+    let count = sealed.len();
+    let mut opened = crate::actions::open_entries(sealed)?.into_iter();
+    if opened.len() != count {
+        return Err(anyhow::anyhow!(
+            "the agent opened {} entries of {count}",
+            opened.len()
+        ));
+    }
+    let mut failed = std::collections::HashSet::new();
+    // in place, keeping the order of the local copy
+    for entry in db.entries.iter_mut().filter(|entry| entry.blob.is_some()) {
+        match opened.next().expect("as many as were sent") {
+            Ok(view) if view.id == entry.id && view.blob == entry.blob => {
+                *entry = view;
+            }
+            Ok(_) => {
+                return Err(anyhow::anyhow!(
+                    "the agent opened another entry than {}",
+                    entry.id
+                ));
+            }
+            // like an item of a type rbw-ng doesn't show, rather than
+            // failing every command
+            Err(error) => {
+                log::warn!(
+                    "skipping the entry {}: {}",
+                    entry.id,
+                    error.error
+                );
+                failed.insert(entry.id.clone());
+            }
+        }
+    }
+    db.entries.retain(|entry| !failed.contains(&entry.id));
+    Ok(())
 }
 
 // What the db says of the login, without reading its entries.
@@ -5877,6 +6022,7 @@ mod test {
             favorite: false,
             archived: false,
             read_only: false,
+            blob: None,
         }
     }
 
@@ -6208,6 +6354,7 @@ mod test {
                 favorite: false,
                 archived: false,
                 read_only: false,
+                blob: None,
             },
             DecryptedSearchCipher {
                 id: id.to_string(),
@@ -6378,6 +6525,7 @@ mod test_editable_fields {
             favorite: false,
             archived: false,
             read_only: false,
+            blob: None,
         }
     }
 

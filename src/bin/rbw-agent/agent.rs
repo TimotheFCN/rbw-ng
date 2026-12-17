@@ -210,6 +210,21 @@ async fn handle_request(
             .await?;
             true
         }
+        rbw::protocol::Action::OpenEntries { entries } => {
+            crate::actions::open_entries(sock, state.clone(), entries)
+                .await?;
+            true
+        }
+        rbw::protocol::Action::SealEntry { entry } => {
+            crate::actions::seal_entry(
+                sock,
+                state.clone(),
+                &environment,
+                entry,
+            )
+            .await?;
+            true
+        }
         rbw::protocol::Action::Encrypt {
             plaintext,
             entry_key,

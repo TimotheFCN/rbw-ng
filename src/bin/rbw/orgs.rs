@@ -538,6 +538,7 @@ pub mod test {
             favorite: false,
             archived: false,
             read_only: false,
+            blob: None,
         }
     }
 

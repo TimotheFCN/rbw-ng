@@ -252,7 +252,6 @@ impl Request {
             .as_deref()
             .context("missing device approval key")?;
         let bytes = self.decrypt_key(key)?;
-        let mut key = locked::Vec::new();
         if let Some(hash) = response.master_password_hash.as_deref() {
             // Older approvers sent the unstretched master key plus the
             // encrypted login hash. The latter is never used to log in here.
@@ -261,29 +260,18 @@ impl Request {
                 "unsupported device approval master key"
             );
             drop(self.decrypt_key(hash)?);
+            let mut key = locked::Vec::new();
             key.extend(bytes.iter().copied());
             key.extend([0; 32].into_iter());
             crate::identity::stretch_master_key(&mut key)?;
-            key = CipherString::new(protected_key)?
-                .decrypt_locked_symmetric(&locked::Keys::new(key))?;
-            let len = crate::cipherstring::pkcs7_unpad(key.data())
-                .context("invalid wrapped device approval key")?
-                .len();
-            key.truncate(len);
-        } else {
-            key.extend(bytes.iter().copied());
+            return CipherString::new(protected_key)?
+                .decrypt_key(&locked::Keys::new(key))
+                .context("invalid wrapped device approval key");
         }
-        // a V2 account's user key is a padded COSE key
-        if key.data().len() > 64 {
-            return Err(
-                crate::error::Error::UnsupportedAccountEncryption.into()
-            );
-        }
-        anyhow::ensure!(
-            key.data().len() == 64,
-            "unsupported device approval user key"
-        );
-        Ok(locked::Keys::new(key))
+        // the user key as it is encoded: 64 bytes, or a V2 account's padded
+        // COSE key
+        locked::Keys::from_encoded(&bytes)
+            .context("unsupported device approval user key")
     }
 
     fn decrypt_key(

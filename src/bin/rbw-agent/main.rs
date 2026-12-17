@@ -20,6 +20,7 @@ mod sock;
 mod ssh_agent;
 mod state;
 mod timeout;
+mod views;
 #[cfg(feature = "fido2")]
 mod webauthn;
 
@@ -55,6 +56,8 @@ async fn tokio_main(
         std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::State {
             priv_key: None,
             org_keys: None,
+            security_version: 1,
+            views: None,
             timeout,
             timeout_duration,
             sync_timeout,

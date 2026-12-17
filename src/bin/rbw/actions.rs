@@ -202,6 +202,51 @@ pub fn encrypt(
     }
 }
 
+// Views of the sealed items of V2 accounts (see Action::OpenEntries), in the
+// same order.
+pub fn open_entries(
+    entries: Vec<rbw::db::Entry>,
+) -> anyhow::Result<Vec<Result<rbw::db::Entry, rbw::protocol::DecryptError>>>
+{
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::OpenEntries { entries },
+    ))?;
+
+    let res = sock.recv()?;
+    match res {
+        rbw::protocol::Response::Entries { entries } => Ok(entries),
+        rbw::protocol::Response::Error { error, code } => {
+            Err(agent_error(error, code)
+                .context("failed to open the entries"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
+// The sealed item to write for an entry (see Action::SealEntry), or None to
+// write it as it is.
+pub fn seal_entry(
+    entry: rbw::db::Entry,
+) -> anyhow::Result<Option<rbw::api::SealedCipher>> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::SealEntry { entry },
+    ))?;
+
+    let res = sock.recv()?;
+    match res {
+        rbw::protocol::Response::Sealed { sealed } => Ok(sealed),
+        rbw::protocol::Response::Error { error, code } => {
+            Err(agent_error(error, code)
+                .context("failed to encrypt the entry"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
 pub fn clipboard_store(text: &str) -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::ClipboardStore {
         text: text.to_string().into(),

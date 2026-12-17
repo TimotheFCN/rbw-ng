@@ -87,10 +87,8 @@ pub fn unlock<S: std::hash::BuildHasher>(
     protected_key: &str,
     protected_private_key: &str,
     protected_org_keys: &std::collections::HashMap<String, String, S>,
-) -> Result<(
-    crate::locked::Keys,
-    std::collections::HashMap<String, crate::locked::Keys>,
-)> {
+    account_keys: Option<&crate::db::AccountKeys>,
+) -> Result<Unlocked> {
     let key = vault_key(
         email,
         password,
@@ -100,7 +98,22 @@ pub fn unlock<S: std::hash::BuildHasher>(
         parallelism,
         protected_key,
     )?;
-    unlock_with_key(key, protected_private_key, protected_org_keys)
+    unlock_with_key(
+        key,
+        protected_private_key,
+        protected_org_keys,
+        account_keys,
+    )
+}
+
+// What an account's key opens.
+pub struct Unlocked {
+    pub keys: crate::locked::Keys,
+    pub org_keys: std::collections::HashMap<String, crate::locked::Keys>,
+    // The version of the account's signed security state, which says which
+    // formats its data may use: 2 and up stores personal items as one
+    // encrypted blob. Accounts without one are at 1.
+    pub security_version: u64,
 }
 
 // The vault key that the master password decrypts from the protected key.
@@ -124,17 +137,17 @@ pub fn vault_key(
 
     let protected_key =
         crate::cipherstring::CipherString::new(protected_key)?;
-    match protected_key.decrypt_locked_symmetric(&identity.keys) {
-        // a V2 account's key is a padded COSE key instead of the 64 bytes
-        // of an AES-256 key and an HMAC key (the decrypted value keeps its
-        // PKCS#7 padding)
-        Ok(master_keys)
-            if crate::cipherstring::pkcs7_unpad(master_keys.data())
-                .is_none_or(|key| key.len() != 64) =>
+    // a V1 account's key is 64 bytes, a V2 account's a padded COSE key
+    match protected_key.decrypt_key(&identity.keys) {
+        Ok(key)
+            if key.kind() == crate::locked::KeyKind::AesCbcHmac
+                || key.kind() == crate::locked::KeyKind::XAes256Gcm =>
         {
-            Err(Error::UnsupportedAccountEncryption)
+            Ok(key)
         }
-        Ok(master_keys) => Ok(crate::locked::Keys::new(master_keys)),
+        Ok(_) => Err(Error::InvalidKey {
+            reason: "the account key is of another kind".to_string(),
+        }),
         Err(Error::InvalidMac) => Err(Error::IncorrectPassword {
             message: "Password is incorrect. Try again.".to_string(),
         }),
@@ -146,27 +159,103 @@ pub fn unlock_with_key<S: std::hash::BuildHasher>(
     key: crate::locked::Keys,
     protected_private_key: &str,
     protected_org_keys: &std::collections::HashMap<String, String, S>,
-) -> Result<(
-    crate::locked::Keys,
-    std::collections::HashMap<String, crate::locked::Keys>,
-)> {
+    account_keys: Option<&crate::db::AccountKeys>,
+) -> Result<Unlocked> {
     let protected_private_key =
         crate::cipherstring::CipherString::new(protected_private_key)?;
     let private_key = crate::locked::PrivateKey::new(
         protected_private_key.decrypt_locked_symmetric(&key)?,
     );
+    let security_version = match (key.kind(), account_keys) {
+        (crate::locked::KeyKind::XAes256Gcm, Some(account_keys)) => {
+            verify_account_keys(&key, account_keys)?
+        }
+        // a V2 account has signed keys: without them, whoever served the
+        // account could hide its security state
+        (crate::locked::KeyKind::XAes256Gcm, None) => {
+            return Err(Error::InvalidSignature {
+                reason: "the account's signing key is missing".to_string(),
+            });
+        }
+        (_, Some(_)) => {
+            return Err(Error::InvalidSignature {
+                reason: "an account key of V1 with signed keys".to_string(),
+            });
+        }
+        (_, None) => 1,
+    };
 
     let mut org_keys = std::collections::HashMap::new();
     for (org_id, protected_org_key) in protected_org_keys {
         let protected_org_key =
             crate::cipherstring::CipherString::new(protected_org_key)?;
-        let org_key = crate::locked::Keys::new(
-            protected_org_key.decrypt_locked_asymmetric(&private_key)?,
-        );
+        let org_key =
+            protected_org_key.decrypt_key_asymmetric(&private_key)?;
         org_keys.insert(org_id.clone(), org_key);
     }
 
-    Ok((key, org_keys))
+    Ok(Unlocked {
+        keys: key,
+        org_keys,
+        security_version,
+    })
+}
+
+// Checks the signatures over a V2 account's public key and security state,
+// with the signing key that the account key decrypts, as Bitwarden's
+// clients do before they use the account. Returns the security version.
+fn verify_account_keys(
+    key: &crate::locked::Keys,
+    account_keys: &crate::db::AccountKeys,
+) -> Result<u64> {
+    let crate::cipherstring::CipherString::Cose(signing_key) =
+        crate::cipherstring::CipherString::new(
+            &account_keys.wrapped_signing_key,
+        )?
+    else {
+        return Err(Error::InvalidKey {
+            reason: "the signing key isn't a COSE message".to_string(),
+        });
+    };
+    if signing_key.content() != Some(crate::cose::Content::CoseKey) {
+        return Err(Error::InvalidKey {
+            reason: "the signing key isn't a COSE key".to_string(),
+        });
+    }
+    let public_key =
+        crate::cose::signing_key_public_key(&signing_key.decrypt(key)?)?;
+    let decode = |signed: &str| {
+        crate::base64::decode(signed)
+            .map_err(|source| Error::InvalidBase64 { source })
+    };
+
+    crate::cose::verify_signed(
+        &decode(&account_keys.signed_public_key)?,
+        &public_key,
+        crate::cose::SIGNING_NAMESPACE_PUBLIC_KEY,
+    )?;
+    let state = crate::cose::verify_signed(
+        &decode(&account_keys.security_state)?,
+        &public_key,
+        crate::cose::SIGNING_NAMESPACE_SECURITY_STATE,
+    )?;
+    let state: ciborium::Value = ciborium::from_reader(state.as_slice())
+        .map_err(|_| Error::InvalidCose {
+            reason: "the security state isn't CBOR".to_string(),
+        })?;
+    state
+        .as_map()
+        .and_then(|state| {
+            state.iter().find_map(|(name, value)| {
+                (name.as_text() == Some("version"))
+                    .then(|| value.as_integer())
+                    .flatten()
+            })
+        })
+        .and_then(|version| u64::try_from(version).ok())
+        .ok_or_else(|| Error::InvalidCose {
+            reason: "the security state has no version".to_string(),
+        })
 }
 
 pub async fn sync(
@@ -189,6 +278,27 @@ async fn sync_once(access_token: &str) -> Result<crate::api::SyncData> {
     client.sync(access_token).await
 }
 
+// The cipher as the server has it (see api::Client::cipher_async).
+pub async fn cipher(
+    access_token: &str,
+    refresh_token: &str,
+    id: &str,
+) -> Result<(Option<RefreshedTokens>, serde_json::Value)> {
+    with_exchange_refresh_token_async(
+        access_token,
+        refresh_token,
+        |access_token| {
+            let access_token = access_token.to_string();
+            let id = id.to_string();
+            Box::pin(async move {
+                let (client, _) = api_client_async().await?;
+                client.cipher_async(&access_token, &id).await
+            })
+        },
+    )
+    .await
+}
+
 pub fn add(
     access_token: &str,
     refresh_token: &str,
@@ -200,6 +310,7 @@ pub fn add(
     folder_id: Option<&str>,
     favorite: bool,
     org: Option<&crate::api::InOrganization>,
+    sealed: Option<&crate::api::SealedCipher>,
 ) -> Result<(Option<RefreshedTokens>, crate::api::SavedCipher)> {
     with_exchange_refresh_token(access_token, refresh_token, |access_token| {
         add_once(
@@ -212,6 +323,7 @@ pub fn add(
             folder_id,
             favorite,
             org,
+            sealed,
         )
     })
 }
@@ -226,6 +338,7 @@ fn add_once(
     folder_id: Option<&str>,
     favorite: bool,
     org: Option<&crate::api::InOrganization>,
+    sealed: Option<&crate::api::SealedCipher>,
 ) -> Result<crate::api::SavedCipher> {
     let (client, _) = api_client()?;
     client.add(
@@ -238,6 +351,7 @@ fn add_once(
         folder_id,
         favorite,
         org,
+        sealed,
     )
 }
 
@@ -256,6 +370,7 @@ pub fn edit(
     key: Option<&str>,
     last_known_revision_date: Option<&str>,
     favorite: Option<bool>,
+    sealed: Option<&crate::api::SealedCipher>,
 ) -> Result<(Option<RefreshedTokens>, crate::api::SavedCipher)> {
     with_exchange_refresh_token(access_token, refresh_token, |access_token| {
         edit_once(
@@ -272,6 +387,7 @@ pub fn edit(
             key,
             last_known_revision_date,
             favorite,
+            sealed,
         )
     })
 }
@@ -290,6 +406,7 @@ fn edit_once(
     key: Option<&str>,
     last_known_revision_date: Option<&str>,
     favorite: Option<bool>,
+    sealed: Option<&crate::api::SealedCipher>,
 ) -> Result<crate::api::SavedCipher> {
     let (client, _) = api_client()?;
     client.edit(
@@ -306,6 +423,7 @@ fn edit_once(
         key,
         last_known_revision_date,
         favorite,
+        sealed,
     )
 }
 
@@ -659,8 +777,176 @@ pub async fn api_client_async(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::Rejected;
+    use coset::{iana::EnumI64 as _, CborSerializable as _};
+
+    // A Sign1 object of a V2 account, signed with the signing key `seed`.
+    fn sign(seed: [u8; 32], namespace: i64, payload: &[u8]) -> String {
+        use fips204::traits::{KeyGen as _, Signer as _};
+
+        let (_, private_key) =
+            fips204::ml_dsa_44::KG::keygen_from_seed(&seed);
+        let mut protected = coset::HeaderBuilder::new()
+            .value(-80000, ciborium::Value::from(namespace))
+            .build();
+        protected.alg = Some(coset::Algorithm::Assigned(
+            coset::iana::Algorithm::ML_DSA_44,
+        ));
+        let signed = coset::CoseSign1Builder::new()
+            .protected(protected)
+            .payload(payload.to_vec())
+            .create_signature(&[], |tbs| {
+                private_key
+                    .try_sign_with_seed(&[9; 32], tbs, &[])
+                    .unwrap()
+                    .to_vec()
+            })
+            .build();
+        crate::base64::encode(signed.to_vec().unwrap())
+    }
+
+    // The signed keys of a V2 account whose account key is `user_key`,
+    // signed with the signing key `seed`, at security version `version`.
+    pub fn v2_account_keys(
+        user_key: &crate::locked::Keys,
+        seed: [u8; 32],
+        version: u64,
+    ) -> crate::db::AccountKeys {
+        let mut signing_key = coset::CoseKey {
+            kty: coset::KeyType::Assigned(coset::iana::KeyType::AKP),
+            alg: Some(coset::Algorithm::Assigned(
+                coset::iana::Algorithm::ML_DSA_44,
+            )),
+            ..Default::default()
+        };
+        signing_key.params.push((
+            coset::Label::Int(coset::iana::AkpKeyParameter::Priv.to_i64()),
+            ciborium::Value::Bytes(seed.to_vec()),
+        ));
+        let wrapped_signing_key = crate::cipherstring::CipherString::Cose(
+            crate::cose::Encrypt0::seal(
+                user_key,
+                crate::cose::Content::CoseKey,
+                &[],
+                &signing_key.to_vec().unwrap(),
+            )
+            .unwrap(),
+        )
+        .to_string();
+        let mut state = vec![];
+        ciborium::into_writer(
+            &ciborium::Value::Map(vec![(
+                ciborium::Value::Text("version".to_string()),
+                ciborium::Value::from(version),
+            )]),
+            &mut state,
+        )
+        .unwrap();
+        crate::db::AccountKeys {
+            wrapped_signing_key,
+            signed_public_key: sign(seed, 1, b"a public key"),
+            security_state: sign(seed, 2, &state),
+        }
+    }
+
+    // A private key of a V2 account, as Bitwarden's clients wrap it.
+    pub fn v2_private_key(
+        user_key: &crate::locked::Keys,
+        der: &[u8],
+    ) -> String {
+        crate::cipherstring::CipherString::Cose(
+            crate::cose::Encrypt0::seal(
+                user_key,
+                crate::cose::Content::Pkcs8,
+                &[],
+                der,
+            )
+            .unwrap(),
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn v2_accounts_unlock_once_their_keys_are_verified() {
+        use crate::error::Error;
+        use crate::locked::{KeyKind, Keys};
+
+        let unlock = |key: &Keys, keys: Option<&crate::db::AccountKeys>| {
+            super::unlock_with_key(
+                key.clone(),
+                &v2_private_key(key, b"a private key"),
+                &std::collections::HashMap::<String, String>::new(),
+                keys,
+            )
+        };
+        let key = Keys::generate(KeyKind::XAes256Gcm);
+        for version in [1, 2, 3] {
+            let unlocked =
+                unlock(&key, Some(&v2_account_keys(&key, [1; 32], version)))
+                    .unwrap();
+            assert_eq!(unlocked.security_version, version);
+            assert!(unlocked.keys.same_as(&key));
+        }
+
+        let keys = v2_account_keys(&key, [1; 32], 2);
+        let other = v2_account_keys(&key, [2; 32], 2);
+        let invalid = |keys: crate::db::AccountKeys| {
+            let result = unlock(&key, Some(&keys));
+            assert!(
+                matches!(result, Err(Error::InvalidSignature { .. })),
+                "{:?}",
+                result.err()
+            );
+        };
+        // signed by another key
+        invalid(crate::db::AccountKeys {
+            security_state: other.security_state.clone(),
+            ..keys.clone()
+        });
+        invalid(crate::db::AccountKeys {
+            signed_public_key: other.signed_public_key,
+            ..keys.clone()
+        });
+        // one signed object in place of the other
+        invalid(crate::db::AccountKeys {
+            security_state: keys.signed_public_key.clone(),
+            ..keys.clone()
+        });
+        // without its signed keys, a V2 account could be served as one of a
+        // lower security version
+        assert!(matches!(
+            unlock(&key, None),
+            Err(Error::InvalidSignature { .. })
+        ));
+        // a V1 account has none
+        let mut v1 = crate::locked::Vec::new();
+        v1.extend(std::iter::repeat_n(5, 64));
+        let v1 = Keys::new(v1);
+        let unlock_v1 = |keys| {
+            super::unlock_with_key(
+                v1.clone(),
+                &crate::cipherstring::CipherString::encrypt_symmetric(
+                    &v1, b"key",
+                )
+                .unwrap()
+                .to_string(),
+                &std::collections::HashMap::<String, String>::new(),
+                keys,
+            )
+        };
+        assert_eq!(unlock_v1(None).unwrap().security_version, 1);
+        assert!(matches!(
+            unlock_v1(Some(&keys)),
+            Err(Error::InvalidSignature { .. })
+        ));
+        // a signing key wrapped by another account key
+        let stranger = Keys::generate(KeyKind::XAes256Gcm);
+        assert!(matches!(
+            unlock(&key, Some(&v2_account_keys(&stranger, [1; 32], 2))),
+            Err(Error::WrongKey)
+        ));
+    }
 
     fn db_with_tokens(refresh_token: &str) -> crate::db::Db {
         let mut db = crate::db::Db::new();
@@ -670,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v2_user_key_is_unsupported() {
+    fn v1_and_v2_user_keys_unlock() {
         let password = || {
             let mut password = crate::locked::Vec::new();
             password.extend(b"hunter2".iter().copied());
@@ -707,11 +993,21 @@ mod tests {
         };
 
         let key = vault_key(&protect(&[7; 64])).unwrap();
-        assert_eq!(key.as_bytes(), [7; 64]);
-        // a padded COSE key is longer
+        assert_eq!(key.secret(), [7; 64]);
+        // a V2 account's key is a padded COSE key
+        let v2 =
+            crate::locked::Keys::generate(crate::locked::KeyKind::XAes256Gcm);
+        let key = vault_key(&protect(v2.to_encoded().data())).unwrap();
+        assert!(key.same_as(&v2));
+        assert_eq!(key.kind(), crate::locked::KeyKind::XAes256Gcm);
+        // neither
         assert!(matches!(
             vault_key(&protect(&[7; 112])),
-            Err(crate::error::Error::UnsupportedAccountEncryption)
+            Err(crate::error::Error::InvalidCose { .. })
+        ));
+        assert!(matches!(
+            vault_key(&protect(&[7; 32])),
+            Err(crate::error::Error::InvalidKey { .. })
         ));
     }
 

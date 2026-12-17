@@ -62,7 +62,7 @@ fn approved_keys_unlock_personal_and_organization_data() {
     crate::identity::stretch_master_key(&mut master_key).unwrap();
     let wrapper = CipherString::encrypt_symmetric(
         &locked::Keys::new(master_key),
-        vault_key.as_bytes(),
+        vault_key.secret(),
     )
     .unwrap();
     let private_key = request.private_key.to_pkcs8_der().unwrap();
@@ -81,13 +81,9 @@ fn approved_keys_unlock_personal_and_organization_data() {
         master_password_hash: None,
     };
     for (key, hash) in [
-        (share(vault_key.as_bytes()), None),
+        (share(vault_key.secret()), None),
         (
-            encrypt(
-                3,
-                rsa::Oaep::new::<sha2::Sha256>(),
-                vault_key.as_bytes(),
-            ),
+            encrypt(3, rsa::Oaep::new::<sha2::Sha256>(), vault_key.secret()),
             None,
         ),
         (share(&[3; 32]), Some(share(b"encrypted login hash"))),
@@ -97,14 +93,16 @@ fn approved_keys_unlock_personal_and_organization_data() {
         let key = request
             .recover_user_key(&response, &wrapper.to_string())
             .unwrap();
-        let (personal, organizations) = crate::actions::unlock_with_key(
+        let unlocked = crate::actions::unlock_with_key(
             key,
             &protected_private_key.to_string(),
             &org_keys,
+            None,
         )
         .unwrap();
-        assert_eq!(personal.as_bytes(), &[42; 64]);
-        assert_eq!(organizations["org"].as_bytes(), &[17; 64]);
+        assert_eq!(unlocked.keys.secret(), &[42; 64]);
+        assert_eq!(unlocked.org_keys["org"].secret(), &[17; 64]);
+        assert_eq!(unlocked.security_version, 1);
     }
     response.master_password_hash = None;
     for key in [share(&[3; 32]), "9.ciphertext".into(), "4.bad!".into()] {
@@ -116,9 +114,77 @@ fn approved_keys_unlock_personal_and_organization_data() {
     assert!(crate::actions::unlock_with_key(
         wrong_key,
         &protected_private_key.to_string(),
-        &org_keys
+        &org_keys,
+        None,
     )
     .is_err());
+}
+
+#[test]
+fn approved_keys_unlock_v2_accounts() {
+    let request = Request::new().unwrap();
+    let public_key = rsa::RsaPublicKey::from_public_key_der(
+        request.public_key().unwrap().as_bytes(),
+    )
+    .unwrap();
+    let share = |bytes: &[u8]| {
+        let encrypted = public_key
+            .encrypt(
+                &mut rand_8::rngs::OsRng,
+                rsa::Oaep::new::<sha1::Sha1>(),
+                bytes,
+            )
+            .unwrap();
+        format!("4.{}", crate::base64::encode(&encrypted))
+    };
+    let vault_key = locked::Keys::generate(locked::KeyKind::XAes256Gcm);
+    let mut master_key = locked::Vec::new();
+    master_key.extend([3; 32].into_iter().chain([0; 32]));
+    crate::identity::stretch_master_key(&mut master_key).unwrap();
+    let wrapper = CipherString::encrypt_symmetric(
+        &locked::Keys::new(master_key),
+        vault_key.to_encoded().data(),
+    )
+    .unwrap();
+    let private_key = request.private_key.to_pkcs8_der().unwrap();
+    let protected_private_key = crate::actions::tests::v2_private_key(
+        &vault_key,
+        private_key.as_bytes(),
+    );
+    let account_keys =
+        crate::actions::tests::v2_account_keys(&vault_key, [1; 32], 2);
+    let org_keys = std::collections::HashMap::from([(
+        "org".to_string(),
+        share(&[17; 64]),
+    )]);
+    let mut response = Response {
+        id: String::new(),
+        request_approved: Some(true),
+        response_date: Some("now".to_string()),
+        key: None,
+        master_password_hash: None,
+    };
+    // the user key as approvers encode it, or the master key of older ones
+    for (key, hash) in [
+        (share(vault_key.to_encoded().data()), None),
+        (share(&[3; 32]), Some(share(b"encrypted login hash"))),
+    ] {
+        response.key = Some(key);
+        response.master_password_hash = hash;
+        let key = request
+            .recover_user_key(&response, &wrapper.to_string())
+            .unwrap();
+        assert!(key.same_as(&vault_key));
+        let unlocked = crate::actions::unlock_with_key(
+            key,
+            &protected_private_key,
+            &org_keys,
+            Some(&account_keys),
+        )
+        .unwrap();
+        assert_eq!(unlocked.org_keys["org"].secret(), &[17; 64]);
+        assert_eq!(unlocked.security_version, 2);
+    }
 }
 
 #[tokio::test]

@@ -25,12 +25,23 @@ pub fn protected(entries: &[rbw::db::Entry]) -> Protected {
         .iter()
         .filter(|entry| entry.master_password_reprompt())
         .flat_map(|entry| {
-            entry.protected_values().into_iter().filter_map(|value| {
-                // a value that doesn't parse can't be decrypted either
-                let cipherstring =
-                    rbw::cipherstring::CipherString::new(value).ok()?;
-                Some((cipherstring.fingerprint(), entry.id.clone()))
-            })
+            // a sealed item, by its own fingerprint: its views note their
+            // values (see views.rs)
+            let sealed = entry.blob.as_deref().and_then(|blob| {
+                // one that doesn't parse can't be opened either
+                let sealed = rbw::blob::Sealed::parse(blob).ok()?;
+                Some((sealed.fingerprint(), entry.id.clone()))
+            });
+            entry
+                .protected_values()
+                .into_iter()
+                .filter_map(|value| {
+                    // a value that doesn't parse can't be decrypted either
+                    let cipherstring =
+                        rbw::cipherstring::CipherString::new(value).ok()?;
+                    Some((cipherstring.fingerprint(), entry.id.clone()))
+                })
+                .chain(sealed)
         })
         .collect()
 }
@@ -55,10 +66,13 @@ fn digest(
     // a key of its own, so that no other MAC the vault key makes, such as
     // the ones of the cipherstrings the agent encrypts, can pass for this one
     let mut key = [0; 32];
-    hkdf::Hkdf::<sha2::Sha256>::from_prk(keys.mac_key())
-        .expect("the MAC key is as long as a SHA-256 hash")
-        .expand(b"rbw-ng master password reprompt", &mut key)
-        .expect("32 bytes is a valid length for HKDF-SHA256");
+    // the MAC key of a V1 account key, the only secret of a V2 one
+    hkdf::Hkdf::<sha2::Sha256>::from_prk(
+        keys.mac_key().unwrap_or_else(|| keys.secret()),
+    )
+    .expect("the MAC key is as long as a SHA-256 hash")
+    .expand(b"rbw-ng master password reprompt", &mut key)
+    .expect("32 bytes is a valid length for HKDF-SHA256");
     let mut digest = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key)
         .expect("HMAC takes keys of any length");
     let mut sorted: Vec<_> = protected.iter().collect();
@@ -122,6 +136,7 @@ mod test {
             favorite: false,
             archived: false,
             read_only: false,
+            blob: None,
         }
     }
 

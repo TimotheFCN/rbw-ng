@@ -157,12 +157,13 @@ pub async fn unlock(
                 .context("missing cached protected key")?,
         )?;
         drop(request);
-        let (keys, org_keys) = rbw::actions::unlock_with_key(
+        let unlocked = rbw::actions::unlock_with_key(
             key,
             db.protected_private_key
                 .as_deref()
                 .context("missing cached private key")?,
             &db.protected_org_keys,
+            db.account_keys.as_ref(),
         )
         .context("device approval key could not unlock the cached vault")?;
 
@@ -178,7 +179,7 @@ pub async fn unlock(
         {
             return Err(expired());
         }
-        state.set_unlocked(keys, org_keys);
+        state.set_unlocked(unlocked);
         state.set_timeout();
         Ok(())
     })

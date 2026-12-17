@@ -13,7 +13,10 @@ use security_framework::passwords::AccessControlOptions;
 
 pub const HELPER_ARGUMENT: &str = "--biometric-helper";
 
-const VAULT_KEY_LEN: usize = 64;
+// The vault key goes through the helper's pipes as its encoding (see
+// rbw::locked::Keys::to_encoded) after a byte of its length: 64 bytes for
+// the key of a V1 account, a few more for the COSE key of a V2 account.
+const VAULT_KEY_MAX_LEN: usize = 255;
 const REQUEST_UNLOCK: u8 = 1;
 const RESPONSE_SUCCESS: u8 = 0;
 const RESPONSE_CANCELED: u8 = 1;
@@ -70,9 +73,14 @@ impl Session {
                     .to_string(),
             ));
         }
+        let encoded = vault_key.to_encoded();
+        let len = u8::try_from(encoded.data().len()).map_err(|_| {
+            UnlockError::Unavailable("the vault key is too long".to_string())
+        })?;
+        helper.stdin.write_all(&[len]).map_err(unavailable)?;
         helper
             .stdin
-            .write_all(vault_key.as_bytes())
+            .write_all(encoded.data())
             .map_err(unavailable)?;
         helper.stdin.flush().map_err(unavailable)?;
         if helper.read_init_response()? != RESPONSE_READY {
@@ -110,16 +118,23 @@ impl Session {
             .map_err(unavailable)?;
         match response[0] {
             RESPONSE_SUCCESS => {
+                let mut len = [0_u8; 1];
+                helper.stdout.read_exact(&mut len).map_err(unavailable)?;
+                let len = usize::from(len[0]);
                 let mut key = rbw::locked::Vec::new();
                 key.zero();
-                if let Err(error) = helper
-                    .stdout
-                    .read_exact(&mut key.data_mut()[..VAULT_KEY_LEN])
+                if let Err(error) =
+                    helper.stdout.read_exact(&mut key.data_mut()[..len])
                 {
                     return Err(unavailable(error));
                 }
-                key.truncate(VAULT_KEY_LEN);
-                Ok(rbw::locked::Keys::new(key))
+                key.truncate(len);
+                rbw::locked::Keys::from_encoded(key.data()).map_err(|_| {
+                    UnlockError::Unavailable(
+                        "the biometric helper returned an invalid vault key"
+                            .to_string(),
+                    )
+                })
             }
             RESPONSE_CANCELED => Err(UnlockError::Canceled),
             RESPONSE_PASSWORD_REQUESTED => {
@@ -232,7 +247,7 @@ impl KeyMaterial {
                     error.to_string(),
                 )
             })?;
-        if plaintext.len() != VAULT_KEY_LEN {
+        if plaintext.is_empty() || plaintext.len() > VAULT_KEY_MAX_LEN {
             plaintext.zeroize();
             return Err(UnlockError::Unavailable(
                 "Secure Enclave returned an invalid vault key".to_string(),
@@ -242,8 +257,8 @@ impl KeyMaterial {
         // CFData. Minimize that unavoidable window before zeroizing it.
         let mut locked = rbw::locked::Vec::new();
         locked.zero();
-        locked.data_mut()[..VAULT_KEY_LEN].copy_from_slice(&plaintext);
-        locked.truncate(VAULT_KEY_LEN);
+        locked.data_mut()[..plaintext.len()].copy_from_slice(&plaintext);
+        locked.truncate(plaintext.len());
         plaintext.zeroize();
         Ok(locked)
     }
@@ -258,10 +273,13 @@ pub fn helper_main() -> anyhow::Result<()> {
     let stdout = unsafe { BorrowedFd::borrow_raw(libc::STDOUT_FILENO) };
 
     write_all_fd(stdout, &[RESPONSE_HARDENED])?;
+    let mut len = [0_u8; 1];
+    read_exact_fd(stdin, &mut len)?;
+    let len = usize::from(len[0]);
     let mut vault_key = rbw::locked::Vec::new();
     vault_key.zero();
-    read_exact_fd(stdin, &mut vault_key.data_mut()[..VAULT_KEY_LEN])?;
-    let key_material = KeyMaterial::new(&vault_key.data()[..VAULT_KEY_LEN]);
+    read_exact_fd(stdin, &mut vault_key.data_mut()[..len])?;
+    let key_material = KeyMaterial::new(&vault_key.data()[..len]);
     drop(vault_key);
 
     let key_material = match key_material {
@@ -291,7 +309,9 @@ pub fn helper_main() -> anyhow::Result<()> {
 
         match key_material.unlock() {
             Ok(plaintext) => {
-                write_all_fd(stdout, &[RESPONSE_SUCCESS])?;
+                // KeyMaterial::unlock checked the length
+                let len = u8::try_from(plaintext.data().len())?;
+                write_all_fd(stdout, &[RESPONSE_SUCCESS, len])?;
                 let result = write_all_fd(stdout, plaintext.data());
                 drop(plaintext);
                 result?;

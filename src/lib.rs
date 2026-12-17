@@ -1,8 +1,10 @@
 pub mod actions;
 pub mod api;
 pub mod base64;
+pub mod blob;
 pub mod cipherstring;
 pub mod config;
+pub mod cose;
 pub mod db;
 pub mod device_approval;
 pub mod dirs;
@@ -18,3 +20,4 @@ pub mod pwgen;
 pub mod totp;
 pub mod uri_match;
 pub mod wordlist;
+pub mod xaes;
