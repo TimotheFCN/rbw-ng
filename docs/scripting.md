@@ -277,7 +277,10 @@ Commands that wait at once share one request, and an unlock with the master
 password meanwhile lets them go on, as with `rbw unlock --device`.
 
 Device approval only unlocks; it can't log in. A profile that isn't logged
-in fails with `not_logged_in`, as without `RBW_UNLOCK`. The command fails
+in fails with `not_logged_in`, as without `RBW_UNLOCK`. Nor does it open
+[entries that ask for the master password again](#entries-that-ask-for-the-master-password-again):
+reading their closed values still asks through pinentry, or fails with
+`reprompt_required` under `RBW_NONINTERACTIVE`. The command fails
 with the codes of `rbw unlock --device`: `device_approval_denied`,
 `device_approval_expired`, `device_approval_canceled` (for example after
 `rbw lock`) and `device_approval_session_invalid`. Ending the command
