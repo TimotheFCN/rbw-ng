@@ -583,14 +583,21 @@ target, and the programs the prompt listed and any they start. The target
 is:
 
 * for a login, the user and the server's host key, on a connection that
-  OpenSSH (8.9 or later) bound to that server with
+  OpenSSH's `ssh` (8.9 or later) made and bound to that server with
   `session-bind@openssh.com`;
 * for a signature by `ssh-keygen -Y sign`, which is how git signs, its
   namespace (`git`, `file`, ...), when the program that connected is
   `ssh-keygen`.
 
-Anything else, such as a forwarded agent or a login on a connection that
-isn't bound, is asked every time. The programs an approval covers stop
+The program that connected is matched by the kernel's name for it.
+Anything else, such as a login on a connection that isn't bound, or an
+agent forwarded with OpenSSH's own forwarding (`ssh -A`), which binds the
+connection as forwarded, is asked every time. A relay of the agent's
+socket, such as socat, `ssh -R` onto the socket or a container's socket
+service, passes on whatever the far end sends, including a binding that
+says it isn't forwarded, so the agent can't tell it from a local login. A
+login through a relay is kept only when the relay itself is `ssh`, as it is
+for `ssh -R`. The programs an approval covers stop
 below the nearest interactive shell, one started without `-c` or a script,
 and below a known terminal multiplexer, display server or compositor: a
 command run from a terminal is asked again in another terminal, while a

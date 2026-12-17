@@ -17,11 +17,15 @@
   every signature. An approval holds for one key, one target, and the
   programs the prompt listed and any they start. On macOS, where it isn't
   known how much of a long text the Touch ID dialog shows, the prompt
-  lists at most five programs. For a login, the target is
-  the user and the server's host key, on a connection OpenSSH bound to that
+  lists at most five programs. For a login, the target is the user and the
+  server's host key, on a connection that `ssh` made and bound to that
   server with `session-bind@openssh.com`. For `ssh-keygen -Y sign`, as git
-  uses to sign commits, it is the namespace. A forwarded agent, and anything
-  else the agent can't tie to a target, is asked every time. The programs
+  uses to sign commits, it is the namespace, on a connection that
+  `ssh-keygen` made. An agent forwarded by OpenSSH (`ssh -A`, 8.9 or
+  later), and anything else the agent can't tie to a target, is asked
+  every time. A relay of the agent's socket (socat, `ssh -R` onto it, a
+  container's socket service) isn't known to be forwarded: a login through
+  one is kept only when the relay itself is `ssh`. The programs
   covered stop below the nearest interactive shell (one started without
   `-c` or a script), or below a known multiplexer, display server or
   compositor. They never include another user's process. Without such a

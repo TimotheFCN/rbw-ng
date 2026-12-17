@@ -77,8 +77,12 @@ const MAX_PROMPT_NAME_CHARS: usize = 32;
 // Whether this agent connection is known to be a local user authentication
 // or a forwarded agent connection, from OpenSSH's session-bind@openssh.com
 // extension. Forwarded connections, and connections where we can't tell
-// (older OpenSSH, non-OpenSSH clients, or raw socket forwarding), never use
-// or store cached approvals for logging in.
+// (older OpenSSH, non-OpenSSH clients), never use or store cached approvals
+// for logging in. Only OpenSSH's own agent forwarding binds a connection as
+// forwarded: a relay of the socket itself (socat, `ssh -R` onto the agent's
+// socket, a container's socket service) passes on whatever the far end
+// sends, including a session-bind that says it isn't forwarded, which is why
+// target() also wants the program that connected to be ssh.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SessionBinding {
     Unbound,
@@ -181,15 +185,21 @@ impl SshSession {
     // approval for it can be kept:
     // - for logging in, on a connection bound to the server that the data
     //   names, so that what it is for is the server's own host key and not
-    //   something the program asking could choose;
+    //   something the program asking could choose, when the program that
+    //   connected is ssh by the kernel's name for it (`asking`). A relay of
+    //   the socket (socat, `ssh -R` onto the agent's socket, a container's
+    //   socket service) passes on the far end's session-bind, which can say
+    //   that it isn't forwarded, but the program that connected is then the
+    //   relay;
     // - for a signature by `ssh-keygen -Y sign` (how git signs commits),
     //   which never binds its connection, when the program that connected
-    //   is ssh-keygen by the kernel's name for it (`asking`). An agent
-    //   forwarded by OpenSSH 8.9 or later always binds the connection as
-    //   forwarded, and the program on this end of it is ssh, so that
-    //   excludes a forwarded request, and a relay that doesn't bind isn't
+    //   is ssh-keygen. An agent forwarded by OpenSSH 8.9 or later always
+    //   binds the connection as forwarded, and the program on this end of
+    //   it is ssh, so that excludes a forwarded request, and a relay isn't
     //   ssh-keygen.
-    // Anything else is asked every time.
+    // Anything else is asked every time. A relay that runs as ssh itself,
+    // such as the `ssh -R` that forwards a socket, still looks like a local
+    // ssh.
     fn target(
         &self,
         data: &[u8],
@@ -215,7 +225,7 @@ impl SshSession {
                     }
                     _ => None,
                 };
-                let keep = server.is_some();
+                let keep = server.is_some() && asking == Some("ssh");
                 (
                     Some(Target::Login {
                         user,
@@ -1092,6 +1102,28 @@ mod tests {
             dummy_session().target(b"data", Some("ssh")),
             (None, false)
         );
+
+        // a relay of the socket passes on a session-bind from the far end
+        // that says it isn't forwarded: a login is kept only when the
+        // program that connected is ssh
+        let to_server = Target::Login {
+            user: "git".to_string(),
+            host_key: Some(fingerprint(&host_key_blob()).unwrap()),
+        };
+        for asking in [
+            Some("socat"),
+            Some("node"),
+            Some("sshd"),
+            Some("ssh-keygen"),
+            Some("sshx"),
+            None,
+        ] {
+            assert_eq!(
+                bound().target(&login(SESSION_ID, "git", None), asking),
+                (Some(to_server.clone()), false),
+                "{asking:?}"
+            );
+        }
     }
 
     // A connection whose program exited, and whose pid then went to another
