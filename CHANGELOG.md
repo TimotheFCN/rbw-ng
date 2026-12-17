@@ -89,7 +89,8 @@
   exact bytes (m11y, #24).
 * `rbw-fzf` looks the selected entry up by its id and makes the text it shows
   printable, so a name that holds a control character, a tab or a quote can't
-  select another entry (m11y, #24).
+  select another entry. It now needs Perl's JSON::PP module, which Fedora
+  and RHEL package as `perl-JSON-PP` (m11y, #24).
 
 ## [1.20.0] - 2026-12-01
 

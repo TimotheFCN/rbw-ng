@@ -2,6 +2,14 @@
 set -eu
 set -o pipefail
 
+# Needs fzf, and Perl with its JSON::PP module, which Perl has included since
+# 5.14 but some distributions package on its own (perl-JSON-PP on Fedora and
+# RHEL).
+if ! perl -MJSON::PP -e1 2>/dev/null; then
+    echo "rbw-fzf needs Perl's JSON::PP module (perl-JSON-PP on Fedora and RHEL)" >&2
+    exit 1
+fi
+
 # `rbw list --raw` escapes the vault's text, so a name that holds a tab, a
 # quote or a newline can't shift the columns as it would in the plain list.
 # The id after the NUL picks the entry (`--with-nth=1` keeps it out of sight),
