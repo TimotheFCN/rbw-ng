@@ -230,9 +230,13 @@ default and retries rate limits and temporary network failures until its
 15-minute deadline. To change the interval for a profile, run
 `rbw config set device_approval_poll_interval SECONDS` with a positive
 integer shorter than the approval deadline. Shorter intervals can hit
-Vaultwarden's rate limit. Password unlock remains available while it
-waits. To cancel, end the `rbw unlock --device` process or run `rbw lock`.
-Entries that ask for the master password still require it.
+Vaultwarden's rate limit. Several `rbw unlock --device` that run at once
+share one request: they show the same fingerprint, and one approval unlocks
+for all of them. Password unlock remains available while it waits; once the
+vault is unlocked any way, the waiting commands succeed. A change to
+`lock_timeout` or another setting that applies at once leaves the request
+waiting. To cancel, end every waiting `rbw unlock --device` process or run
+`rbw lock`. Entries that ask for the master password still require it.
 
 ### Session keys
 
@@ -405,8 +409,14 @@ an identity's title and names, an SSH key's public key and fingerprint. Its
 notes, custom fields and password history stay closed too. With
 `RBW_NONINTERACTIVE`, reading a closed value fails with `reprompt_required`,
 and `rbw item list --secrets` lists the entry as `rbw item list` does; in a
-terminal, pinentry asks for the master password. Searches by name
-(`rbw search`, `rbw get NAME`) don't look into its notes and fields.
+terminal, pinentry asks for the master password. The same goes for
+`rbw get` (with `--field`, `--full`, `--raw` or `--clipboard` too),
+`rbw code`, `rbw history`, `rbw edit` and `rbw remove`: without the master
+password they fail and print nothing, rather than show the entry without
+its closed values. `rbw get --field` still reads what `rbw item list`
+shows without asking: a login's `username` and `uris`, a card's `brand`, an
+identity's `name`, an SSH key's `public_key` and `fingerprint`. Searches by
+name (`rbw search`, `rbw get NAME`) don't look into its notes and fields.
 
 Ask the person for the master password and pass it to
 `rbw item unlock ID --password-stdin`. The agent checks that it opens the

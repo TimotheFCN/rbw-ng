@@ -42,8 +42,10 @@
   approval in another Bitwarden app. Compare the request fingerprint shown
   in the terminal before approving. The command can refresh an expired
   login, works without a local GUI or master password prompt, and reports
-  separate scripting errors for denied, expired, and canceled requests. The
-  approval polling interval is configurable (20 seconds by default).
+  separate scripting errors for denied, expired, and canceled requests.
+  Commands that wait at once share one request, and unlocking with the
+  master password while they wait lets them succeed. The approval polling
+  interval is configurable (20 seconds by default).
 
 * Security keys (FIDO2, or U2F for older keys) as the second step of a
   login, for accounts that have one. In a terminal, `rbw` asks to touch the
@@ -100,11 +102,40 @@
 
 ### Fixed
 
+* `rbw get` on an entry that asks for the master password again printed
+  nothing and exited 0, with or without `RBW_NONINTERACTIVE`, so a program
+  read an empty password as a success; `rbw code` failed with `other`. Like
+  `rbw item get`, they now ask for the master password through pinentry in a
+  terminal, and with `RBW_NONINTERACTIVE` fail with `reprompt_required` and
+  print nothing, as do `--field`, `--full`, `--raw`, `--clipboard`,
+  `rbw history`, `rbw edit` and `rbw remove`. `rbw get --field` still reads
+  the values that `rbw item list` shows, such as the username, without
+  asking.
 * On macOS, `rbw` finds the agent from a shell that sets a `TMPDIR` of its
   own. The agent's socket was under `TMPDIR`, so `rbw` started a second agent
   there, which asked for the master password again and kept running after
   the shell closed. The socket is now under the per-user temporary folder
   that launchd gives the login.
+* Text that rbw prints to a terminal can no longer be turned into terminal
+  commands by the vault's contents. A name, username, folder, URI, note or
+  field name that holds control characters (an escape sequence written by
+  another member of an organization, for example), or invisible and
+  bidirectional characters that make it read as something else, is printed
+  with `?` in their place, so `rbw list`, `rbw search`, `rbw get`,
+  `rbw history`, `rbw get --list-fields`, `rbw get --list-editable-fields`
+  and `rbw item get --field` can't set the clipboard or rewrite the screen
+  when their output goes to a terminal, and the same goes for an error
+  message that quotes one of them. A field that holds one line, such as a
+  username, a URI or a custom field, also can't print a line break that
+  would make it pass for another field. When a value on the screen lost
+  characters this way, rbw says so on stderr, since copying it from there
+  would give something else. Output to a pipe or a file, `--raw`,
+  `rbw item`'s JSON, `--clipboard` and `RBW_ERROR_FORMAT=json` keep the
+  exact bytes (m11y, #24).
+* `rbw-fzf` looks the selected entry up by its id and makes the text it shows
+  printable, so a name that holds a control character, a tab or a quote can't
+  select another entry. It now needs Perl's JSON::PP module, which Fedora
+  and RHEL package as `perl-JSON-PP` (m11y, #24).
 
 ## [1.20.0] - 2026-12-01
 
