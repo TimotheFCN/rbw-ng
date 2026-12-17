@@ -31,13 +31,16 @@ use std::io::IsTerminal as _;
 // C1 control characters (which include ESC, CR, LF, TAB, BEL and DEL), the
 // line and paragraph separators, zero width characters and the byte order
 // mark, the bidirectional marks, overrides and isolates, and the tag
-// characters. bin/rbw-fzf has the same set as a Perl character class.
+// characters. The zero width joiner and non-joiner are left alone: Persian
+// and Indic text needs them, as do emoji such as a woman technologist.
+// bin/rbw-fzf has the same set as a Perl character class.
 fn acts_on(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{061c}'
-                | '\u{200b}'..='\u{200f}'
+                | '\u{200b}'
+                | '\u{200e}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{feff}'
@@ -209,6 +212,10 @@ mod test {
             "Caf\u{e9} \u{1f512}",
             // right-to-left text needs no marks to be shown as it is
             "\u{05e9}\u{05dc}\u{05d5}\u{05dd}",
+            // Persian with a zero width non-joiner, and an emoji sequence
+            // with a zero width joiner
+            "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}",
+            "\u{1f469}\u{200d}\u{1f4bb}",
         ] {
             assert!(
                 matches!(printable(text, true), Cow::Borrowed(_)),
