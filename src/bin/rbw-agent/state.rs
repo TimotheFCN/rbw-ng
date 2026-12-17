@@ -81,8 +81,8 @@ pub struct State {
     // last read
     pub unlocked_entries: std::collections::HashMap<String, LastUse>,
     pub unlock_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    pub device_approval_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    pub device_approval_revoked: tokio::sync::watch::Sender<()>,
+    // the device approval in flight, which unlock requests share
+    pub device_approval: crate::device_approval::Slot,
     pub sync_flight: std::sync::Arc<SyncFlight>,
     #[cfg(target_os = "macos")]
     // Read at startup and when `rbw config` changes it, so that a password
@@ -128,8 +128,8 @@ impl State {
         keys: rbw::locked::Keys,
         org_keys: std::collections::HashMap<String, rbw::locked::Keys>,
     ) {
-        // A different unlock method may have finished during device approval.
-        self.device_approval_revoked.send_replace(());
+        // Whoever waits for a device approval has what they wanted.
+        self.device_approval.unlocked();
         self.priv_key = Some(keys);
         self.org_keys = Some(org_keys);
     }
@@ -147,7 +147,7 @@ impl State {
     }
 
     pub fn clear(&mut self) {
-        self.device_approval_revoked.send_replace(());
+        self.device_approval.cancel();
         self.priv_key = None;
         self.org_keys = None;
         self.unlocked_entries.clear();
