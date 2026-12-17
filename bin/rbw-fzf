@@ -19,7 +19,8 @@ rbw list --raw | perl -MJSON::PP -e '
             grep { length }
                 map { $_ // "" } @{$item}{qw(folder name user)}
         );
-        $display =~ s/[\x00-\x1f\x7f-\x{9f}\x{202a}-\x{202e}\x{2066}-\x{2069}]/?/g;
+        # the characters text.rs in rbw replaces
+        $display =~ s/[\x00-\x1f\x7f-\x{9f}\x{61c}\x{200b}-\x{200f}\x{2028}-\x{202e}\x{2060}-\x{2069}\x{feff}\x{e0000}-\x{e007f}]/?/g;
         print $display, "\0", $item->{id}, "\n";
     }
 ' | sort | fzf --with-nth=1 -d '\x00' | \

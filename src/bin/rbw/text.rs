@@ -21,12 +21,22 @@
 use std::borrow::Cow;
 use std::io::IsTerminal as _;
 
-// What a terminal acts on: C0 and C1 control characters (which include ESC,
-// CR, LF, TAB, BEL and DEL), and the bidirectional overrides and isolates,
-// which can make a name read as something else.
+// What a terminal acts on, or what makes text read as something else: C0 and
+// C1 control characters (which include ESC, CR, LF, TAB, BEL and DEL), the
+// line and paragraph separators, zero width characters and the byte order
+// mark, the bidirectional marks, overrides and isolates, and the tag
+// characters. bin/rbw-fzf has the same set as a Perl character class.
 fn acts_on(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
 }
 
 // Whether stdout is a terminal, which interprets the bytes it is given.
@@ -119,6 +129,28 @@ mod test {
     }
 
     #[test]
+    fn invisible_characters_are_replaced() {
+        for c in [
+            '\u{061c}',  // arabic letter mark
+            '\u{200b}',  // zero width space
+            '\u{200e}',  // left-to-right mark
+            '\u{200f}',  // right-to-left mark
+            '\u{2028}',  // line separator
+            '\u{2029}',  // paragraph separator
+            '\u{2060}',  // word joiner
+            '\u{2064}',  // invisible plus
+            '\u{feff}',  // byte order mark
+            '\u{e0001}', // language tag
+            '\u{e0041}', // tag latin capital letter a
+            '\u{e007f}', // cancel tag
+        ] {
+            let text = format!("a{c}b");
+            assert_eq!(printable(&text, true), "a?b", "{c:?}");
+            assert_eq!(printable_value(&text, true), "a?b", "{c:?}");
+        }
+    }
+
+    #[test]
     fn a_value_may_keep_its_line_breaks_and_tabs() {
         assert_eq!(
             printable_value("one\ntwo\tthree\rfour", true),
@@ -133,7 +165,13 @@ mod test {
 
     #[test]
     fn plain_text_is_left_alone() {
-        for text in ["github", "me@example.com", "Caf\u{e9} \u{1f512}"] {
+        for text in [
+            "github",
+            "me@example.com",
+            "Caf\u{e9} \u{1f512}",
+            // right-to-left text needs no marks to be shown as it is
+            "\u{05e9}\u{05dc}\u{05d5}\u{05dd}",
+        ] {
             assert!(
                 matches!(printable(text, true), Cow::Borrowed(_)),
                 "{text}"

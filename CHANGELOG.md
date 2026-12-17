@@ -74,13 +74,14 @@
 * Text that rbw prints to a terminal can no longer be turned into terminal
   commands by the vault's contents. A name, username, folder, URI, note or
   field name that holds control characters (an escape sequence written by
-  another member of an organization, for example) is printed with `?` in
-  their place, so `rbw list`, `rbw search`, `rbw get --full`, `rbw history`,
-  `rbw get --list-fields`, `rbw get --list-editable-fields` and
-  `rbw item get --field` can't set the clipboard or rewrite the screen when
-  their output goes to a terminal, and the same goes for an error message
-  that quotes one of them. Output to a pipe or a file, `--raw`, `rbw item`'s
-  JSON and `--clipboard` keep the exact bytes (m11y, #24).
+  another member of an organization, for example), or invisible and
+  bidirectional characters that make it read as something else, is printed
+  with `?` in their place, so `rbw list`, `rbw search`, `rbw get --full`,
+  `rbw history`, `rbw get --list-fields`, `rbw get --list-editable-fields`
+  and `rbw item get --field` can't set the clipboard or rewrite the screen
+  when their output goes to a terminal, and the same goes for an error
+  message that quotes one of them. Output to a pipe or a file, `--raw`,
+  `rbw item`'s JSON and `--clipboard` keep the exact bytes (m11y, #24).
 * `rbw-fzf` looks the selected entry up by its id and makes the text it shows
   printable, so a name that holds a control character, a tab or a quote can't
   select another entry (m11y, #24).
