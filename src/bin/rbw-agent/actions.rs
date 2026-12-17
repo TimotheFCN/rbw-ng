@@ -723,7 +723,9 @@ pub async fn reload_config(
     // the next request makes a client with the settings as they are now
     rbw::api::forget_clients();
     let mut state = state.lock().await;
-    state.device_approval_revoked.send_replace(());
+    // these settings leave a device approval as it is, unless the file
+    // also changed the account it is for
+    state.device_approval.config_changed(&config);
     state.timeout_duration =
         std::time::Duration::from_secs(config.lock_timeout);
     if !state.needs_unlock() {
