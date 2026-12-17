@@ -178,11 +178,23 @@ impl SshSession {
     }
 
     // What a signature with `data` is for, for the prompt, and whether an
-    // approval for it can be kept: only for logging in on a connection bound
-    // to the server that the data names, so that what it is for is the
-    // server's own host key and not something the program asking could
-    // choose.
-    fn target(&self, data: &[u8]) -> (Option<crate::signed::Target>, bool) {
+    // approval for it can be kept:
+    // - for logging in, on a connection bound to the server that the data
+    //   names, so that what it is for is the server's own host key and not
+    //   something the program asking could choose;
+    // - for a signature by `ssh-keygen -Y sign` (how git signs commits),
+    //   which never binds its connection, when the program that connected
+    //   is ssh-keygen by the kernel's name for it (`asking`). An agent
+    //   forwarded by OpenSSH 8.9 or later always binds the connection as
+    //   forwarded, and the program on this end of it is ssh, so that
+    //   excludes a forwarded request, and a relay that doesn't bind isn't
+    //   ssh-keygen.
+    // Anything else is asked every time.
+    fn target(
+        &self,
+        data: &[u8],
+        asking: Option<&str>,
+    ) -> (Option<crate::signed::Target>, bool) {
         use crate::signed::{Signed, Target};
 
         match crate::signed::parse(data) {
@@ -213,7 +225,9 @@ impl SshSession {
                 )
             }
             Signed::Sshsig { namespace } => {
-                (Some(Target::Sshsig { namespace }), false)
+                let keep = self.binding == SessionBinding::Unbound
+                    && asking == Some("ssh-keygen");
+                (Some(Target::Sshsig { namespace }), keep)
             }
             Signed::Other => (None, false),
         }
@@ -240,11 +254,15 @@ impl SshSession {
             return Ok(());
         }
 
-        let (programs, one_line) = {
+        let (programs, one_line, asking) = {
             let chain = self.ensure_chain();
-            (chain.ids(), chain.one_line())
+            (
+                chain.ids(),
+                chain.one_line(),
+                chain.asking_kernel_name().map(str::to_string),
+            )
         };
-        let (target, keep) = self.target(data);
+        let (target, keep) = self.target(data, asking.as_deref());
         // an approval is kept only for something to keep it for
         let kept_for =
             target.as_ref().filter(|_| keep && !programs.is_empty());
@@ -909,7 +927,7 @@ mod tests {
         session
             .handle_session_bind(&make_session_bind_extension(false, false));
         let data = crate::signed::tests::login(SESSION_ID, "git", None);
-        let (target, keep) = session.target(&data);
+        let (target, keep) = session.target(&data, Some("ssh"));
         assert!(keep);
         let ids = session.ensure_chain().ids();
         assert_ne!(ids, Vec::new());
@@ -942,7 +960,7 @@ mod tests {
     // server's host key.
     #[tokio::test]
     async fn an_approval_is_kept_for_the_server_the_connection_is_bound_to() {
-        use crate::signed::tests::{login, sshsig};
+        use crate::signed::tests::login;
         use crate::signed::Target;
 
         let host_key = fingerprint(&host_key_blob()).unwrap();
@@ -963,17 +981,21 @@ mod tests {
         };
 
         assert_eq!(
-            bound().target(&login(SESSION_ID, "git", None)),
+            bound().target(&login(SESSION_ID, "git", None), Some("ssh")),
             (Some(to_server.clone()), true)
         );
         assert_eq!(
-            bound().target(&login(SESSION_ID, "git", Some(&host_key_blob()))),
+            bound().target(
+                &login(SESSION_ID, "git", Some(&host_key_blob())),
+                Some("ssh")
+            ),
             (Some(to_server), true)
         );
         // a login for another session, or that names another server, is not
         // for the server the connection is bound to
         assert_eq!(
-            bound().target(&login(b"another session", "git", None)),
+            bound()
+                .target(&login(b"another session", "git", None), Some("ssh")),
             (Some(unknown_server.clone()), false)
         );
         let other_host = ssh_agent_lib::ssh_key::PublicKey::from(
@@ -987,11 +1009,17 @@ mod tests {
         .to_bytes()
         .unwrap();
         assert_eq!(
-            bound().target(&login(SESSION_ID, "git", Some(&other_host))),
+            bound().target(
+                &login(SESSION_ID, "git", Some(&other_host)),
+                Some("ssh")
+            ),
             (Some(unknown_server.clone()), false)
         );
         assert_eq!(
-            bound().target(&login(SESSION_ID, "git", Some(b"not a key"))),
+            bound().target(
+                &login(SESSION_ID, "git", Some(b"not a key")),
+                Some("ssh")
+            ),
             (Some(unknown_server.clone()), false)
         );
 
@@ -1000,26 +1028,66 @@ mod tests {
         forwarded
             .handle_session_bind(&make_session_bind_extension(true, false));
         assert_eq!(
-            forwarded.target(&login(SESSION_ID, "git", None)),
+            forwarded.target(&login(SESSION_ID, "git", None), Some("ssh")),
             (Some(unknown_server.clone()), false)
         );
         assert_eq!(
-            dummy_session().target(&login(SESSION_ID, "git", None)),
+            dummy_session()
+                .target(&login(SESSION_ID, "git", None), Some("ssh")),
             (Some(unknown_server), false)
         );
 
-        // a signature by ssh-keygen says its namespace
+        // anything else says nothing
         assert_eq!(
-            bound().target(&sshsig("git")),
-            (
-                Some(Target::Sshsig {
-                    namespace: "git".to_string()
-                }),
-                false
-            )
+            dummy_session().target(b"data", Some("ssh")),
+            (None, false)
         );
-        // and anything else says nothing
-        assert_eq!(dummy_session().target(b"data"), (None, false));
+    }
+
+    // ssh-keygen -Y sign never sends session-bind, so a signature by it is
+    // kept when the connection is unbound and the program that connected is
+    // ssh-keygen.
+    #[tokio::test]
+    async fn an_approval_for_ssh_keygen_is_kept_for_its_namespace() {
+        use crate::signed::tests::sshsig;
+        use crate::signed::Target;
+
+        let git = Some(Target::Sshsig {
+            namespace: "git".to_string(),
+        });
+        assert_eq!(
+            dummy_session().target(&sshsig("git"), Some("ssh-keygen")),
+            (git.clone(), true)
+        );
+        // not when another program asks: a relay, or an ssh that forwards
+        // the agent
+        for asking in [Some("ssh"), Some("socat"), Some("ssh-keygenx"), None]
+        {
+            assert_eq!(
+                dummy_session().target(&sshsig("git"), asking),
+                (git.clone(), false),
+                "{asking:?}"
+            );
+        }
+        // nor on a bound connection, which ssh-keygen never makes
+        let mut forwarded = dummy_session();
+        forwarded
+            .handle_session_bind(&make_session_bind_extension(true, false));
+        assert_eq!(
+            forwarded.target(&sshsig("git"), Some("ssh-keygen")),
+            (git.clone(), false)
+        );
+        let mut bound = dummy_session();
+        bound.handle_session_bind(&make_session_bind_extension(false, false));
+        assert_eq!(
+            bound.target(&sshsig("git"), Some("ssh-keygen")),
+            (git, false)
+        );
+        // nor for data that isn't a signature by ssh-keygen
+        assert_eq!(
+            dummy_session().target(b"SSHSIG", Some("ssh-keygen")),
+            (None, false)
+        );
     }
 
     #[test]

@@ -99,6 +99,12 @@ impl Chain {
         self.started_from.as_deref()
     }
 
+    // The kernel's name for the program that connected, when an approval
+    // can cover it.
+    pub fn asking_kernel_name(&self) -> Option<&str> {
+        self.covered.first().map(|step| step.kernel_name.as_str())
+    }
+
     // What an approval for this request covers.
     pub fn ids(&self) -> Vec<Id> {
         self.covered.iter().filter_map(|step| step.id).collect()
