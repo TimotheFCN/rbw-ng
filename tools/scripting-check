@@ -434,8 +434,9 @@ def organizations(rbw, quiet, shared_id, server, email, password):
     check("generate --org --collection saves what it prints",
           len(generated) == 20 and rbw.run("get", "--org", "Family", "Family NAS",
                                           env=quiet).stdout.strip() == generated)
-    result = rbw.run("get", "--device-unlock", "--org", "Family", "Family NAS", env=quiet)
-    check("get --device-unlock reads an unlocked vault without approval",
+    result = rbw.run("get", "--org", "Family", "Family NAS",
+                     env={**quiet, "RBW_UNLOCK": "device"})
+    check("RBW_UNLOCK=device reads an unlocked vault without approval",
           result.stdout.strip() == generated and not result.stderr)
     failed = rbw.fails("generate", "--org", "Family", "--collection", "Nowhere", "20",
                        "Family TV", env=quiet, needle="Nowhere")

@@ -1520,13 +1520,8 @@ pub fn get(
     ignore_case: bool,
     list_fields: bool,
     list_editable_fields: bool,
-    device_unlock: bool,
 ) -> anyhow::Result<()> {
-    if device_unlock {
-        crate::scripting::unlock(false, false, false, true)?;
-    } else {
-        unlock()?;
-    }
+    unlock()?;
 
     let db = load_db()?;
 

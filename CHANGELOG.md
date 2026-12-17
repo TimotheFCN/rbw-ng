@@ -4,9 +4,6 @@
 
 ### Added
 
-* `rbw get --device-unlock` can open a locked vault using Bitwarden device
-  approval before reading an entry.
-
 * `rbw unlock --device` lets an already logged-in profile unlock after
   approval in another Bitwarden app. Compare the request fingerprint shown
   in the terminal before approving. The command can refresh an expired
@@ -15,6 +12,12 @@
   Commands that wait at once share one request, and unlocking with the
   master password while they wait lets them succeed. The approval polling
   interval is configurable (20 seconds by default).
+* `RBW_UNLOCK=device` makes any command that finds the vault locked, such
+  as `rbw get`, unlock it with device approval first, for programs that run
+  one command and can't show pinentry. The fingerprint and progress go to
+  stderr, so stdout holds only the value. `RBW_SESSION` still comes first,
+  and the command waits for the approval even with `RBW_NONINTERACTIVE`
+  (Bjørn Polat-Snoen, #36).
 
 * Security keys (FIDO2, or U2F for older keys) as the second step of a
   login, for accounts that have one. In a terminal, `rbw` asks to touch the
