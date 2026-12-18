@@ -221,8 +221,10 @@ rbw unlock --device
 This uses the Bitwarden and Vaultwarden Log in with Device API. Start with a
 normally logged-in, synced rbw profile and an official Bitwarden app that can
 approve requests for the same account. Compare the fingerprint on stderr with
-the one on the approving device before approving. The requesting machine can
-be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
+the one on the approving device before approving. If you can't see the
+fingerprint where the request came from, deny the request on your device:
+anyone who knows the account's email can send one, and approving it gives
+the requester the key to the vault. The requesting machine can be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
 push; where supported, you can also open pending requests in the approving
 app directly.
 
@@ -257,7 +259,7 @@ SSH requests and `rbw unlock --device` that wait at once share one request.
 On Linux the agent writes the fingerprint, and the programs that asked, to
 the terminal of the program that connected, if it has one. The agent's log
 has them too. Compare the fingerprint with the one on your other device
-before approving.
+before approving, and deny a request whose fingerprint you can't see.
 
 A tool that runs Git without a terminal can relay the fingerprint to the
 person approving:
