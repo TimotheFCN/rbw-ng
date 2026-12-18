@@ -126,6 +126,9 @@ pub struct SshSession {
 }
 
 impl SshSession {
+    // Unlocks the vault for a request that needs it: with device approval
+    // when ssh_unlock_with_device is on, and the connection isn't one that
+    // OpenSSH forwarded, or with the usual prompt.
     async fn unlock_if_needed(
         &self,
     ) -> anyhow::Result<rbw::protocol::Environment> {
@@ -133,7 +136,19 @@ impl SshSession {
             let mut state = self.state.lock().await;
             state.lock_if_expired();
             let locked = state.needs_unlock();
-            let use_device = state.ssh_unlock_with_device;
+            let mut use_device = state.ssh_unlock_with_device;
+            if locked && use_device && !self.may_ask_for_device_approval() {
+                log::warn!(
+                    "{} asked through a forwarded SSH agent connection \
+                     while the vault was locked: device approval is never \
+                     used for a forwarded connection, so the usual unlock \
+                     prompt asks instead",
+                    crate::peer::describe_pid(
+                        self.peer.map(|peer| peer.pid())
+                    )
+                );
+                use_device = false;
+            }
             if !locked || !use_device {
                 state.set_timeout();
             }
@@ -165,6 +180,15 @@ impl SshSession {
             }
         }
         Ok(environment)
+    }
+
+    // A host the agent is forwarded to must not be able to send approval
+    // requests to the person's phone: approving one there unlocks the vault
+    // here. ssh-add and ssh-keygen don't bind their connections, so an
+    // unbound one can ask; a relay of the socket (socat, `ssh -R` onto it)
+    // arrives unbound too, and can ask as well.
+    fn may_ask_for_device_approval(&self) -> bool {
+        !self.binding.is_forwarded()
     }
 
     fn ensure_chain(&mut self) -> &crate::peer::Chain {
@@ -1038,6 +1062,20 @@ mod tests {
             .handle_session_bind(&make_session_bind_extension(false, true));
         assert!(matches!(resp, Response::Failure));
         assert_eq!(session.binding, SessionBinding::Invalid);
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_connection_never_asks_for_device_approval() {
+        let mut session = dummy_session();
+        assert!(session.may_ask_for_device_approval());
+        session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        assert!(session.may_ask_for_device_approval());
+
+        let mut session = dummy_session();
+        session
+            .handle_session_bind(&make_session_bind_extension(true, false));
+        assert!(!session.may_ask_for_device_approval());
     }
 
     #[tokio::test]

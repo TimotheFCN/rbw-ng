@@ -258,9 +258,16 @@ Compare the fingerprint with the one on your other device before approving.
 No local GUI or terminal prompt is needed to unlock. A denial, disconnect or
 timeout fails the waiting request. The existing cached-session requirements
 still apply, and approval leaves `ssh_confirm` and item reprompts in effect.
-Only enable this on an agent socket you trust; access to the socket, including
-via forwarding, can trigger a request. Run
-`rbw config unset ssh_unlock_with_device` to restore the default unlock prompt.
+A connection that OpenSSH forwarded (`ssh -A`, which binds it as
+forwarded with `session-bind@openssh.com`) never starts a device approval:
+a host you log in to could otherwise send approval requests to your phone.
+It gets the usual unlock prompt instead, and the agent's log says why.
+`ssh-add` and `ssh-keygen` don't bind their connections, so an unbound
+connection can still ask. A relay of the agent's socket (socat, `ssh -R`
+onto the socket, a container's socket service) arrives unbound too, so
+whoever can reach a relayed socket can start a request: only enable this
+on an agent socket you trust. Run `rbw config unset ssh_unlock_with_device`
+to restore the default unlock prompt.
 
 ### Session keys
 
