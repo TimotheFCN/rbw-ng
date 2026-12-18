@@ -79,7 +79,7 @@ pub async fn unlock_ssh(
     };
     let phrase = tokio::select! {
         biased;
-        () = ssh_closed(socket) => return Err(canceled()),
+        () = ssh_stops(socket, state) => return Err(canceled()),
         phrase = approval.fingerprint() => phrase?,
     };
     let Some(phrase) = phrase else {
@@ -104,7 +104,7 @@ pub async fn unlock_ssh(
     }
     tokio::select! {
         biased;
-        () = ssh_closed(socket) => Err(canceled()),
+        () = ssh_stops(socket, state) => Err(canceled()),
         result = approval.finished() => result,
     }
 }
@@ -201,6 +201,22 @@ impl Drop for Waiting {
         self.waiting.send_modify(|waiting| {
             waiting.retain(|waiter| waiter.id != self.id);
         });
+    }
+}
+
+// Resolves once an SSH request stops waiting: its client hung up, or
+// ssh_unlock_with_device was turned off.
+async fn ssh_stops(socket: &OwnedFd, state: &Arc<Mutex<State>>) {
+    tokio::select! {
+        () = ssh_closed(socket) => {}
+        () = async {
+            while state.lock().await.ssh_unlock_with_device {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        } => log::info!(
+            "ssh_unlock_with_device was turned off: an SSH request stops \
+             waiting for device approval"
+        ),
     }
 }
 
