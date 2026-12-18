@@ -540,20 +540,6 @@ pub fn icon(host: &str) -> Result<Option<Vec<u8>>> {
     client.icon(&config.icons_url(), host)
 }
 
-pub fn list_folders(
-    access_token: &str,
-    refresh_token: &str,
-) -> Result<(Option<RefreshedTokens>, Vec<(String, String)>)> {
-    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
-        list_folders_once(access_token)
-    })
-}
-
-fn list_folders_once(access_token: &str) -> Result<Vec<(String, String)>> {
-    let (client, _) = api_client()?;
-    client.folders(access_token)
-}
-
 pub fn create_folder(
     access_token: &str,
     refresh_token: &str,
