@@ -52,11 +52,17 @@
   stderr, so stdout holds only the value. `RBW_SESSION` still comes first,
   and the command waits for the approval even with `RBW_NONINTERACTIVE`
   (Bjørn Polat-Snoen, #36).
-
-* `rbw config set ssh_unlock_with_device true` lets key listing and signing
-  requests unlock the vault through device approval, including on headless
-  systems. The fingerprint appears in the requesting terminal on Linux,
-  or a tool can read it with `rbw ssh-agent approval`.
+* `rbw config set ssh_unlock_with_device true` lets SSH key listing and
+  signing requests on a locked vault wait for device approval, including on
+  headless systems, and go on once it is approved. They share the request
+  with `rbw unlock --device`, and an unlock with the master password
+  meanwhile lets them go on. On Linux, the fingerprint and the programs
+  that asked appear in the requesting terminal; `rbw ssh-agent approval`
+  prints the fingerprint for a tool to relay, or with `--json` the programs
+  too, and fails with `ssh_approval_not_pending` when no request waits. A
+  connection that OpenSSH forwarded (`ssh -A`) never starts an approval,
+  and after a denial or a timeout, SSH requests start none for a minute
+  (Bjørn Polat-Snoen, #33).
 
 * Security keys (FIDO2, or U2F for older keys) as the second step of a
   login, for accounts that have one. In a terminal, `rbw` asks to touch the

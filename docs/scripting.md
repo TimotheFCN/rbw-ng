@@ -288,6 +288,13 @@ approving device one request after another; it still waits for one that
 `rbw unlock --device` started, which the minute doesn't hold back. The
 existing cached-session requirements still apply, and approval leaves
 `ssh_confirm` and item reprompts in effect.
+
+An approval can take longer than a server waits for a login: `sshd` closes
+a connection that hasn't authenticated after its `LoginGraceTime`, two
+minutes by default. A login that waits longer fails even once the approval
+unlocks the vault; run it again, or unlock first with
+`rbw unlock --device`.
+
 A connection that OpenSSH forwarded (`ssh -A`, which binds it as
 forwarded with `session-bind@openssh.com`) never starts a device approval:
 a host you log in to could otherwise send approval requests to your phone.
