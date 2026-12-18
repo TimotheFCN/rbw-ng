@@ -249,7 +249,15 @@ impl CipherString {
                     )
                     .map_err(|source| Error::Decrypt { source })
             }
+            // a value is text: anything else, such as a key or a sealed
+            // item, must not come out as one
             Self::Cose(message) => {
+                if message.content() != Some(crate::cose::Content::Utf8) {
+                    return Err(Error::InvalidCose {
+                        reason: "a value of another content type than text"
+                            .to_string(),
+                    });
+                }
                 Ok(std::mem::take(&mut *message.decrypt_value(keys)?))
             }
             Self::Asymmetric { .. } => Err(Error::InvalidCipherString {
@@ -260,10 +268,12 @@ impl CipherString {
         }
     }
 
-    // The plaintext, in locked memory, without its padding.
+    // The plaintext, in locked memory, without its padding. A type 7
+    // cipherstring must say it holds `content`.
     pub fn decrypt_locked_symmetric(
         &self,
         keys: &crate::locked::Keys,
+        content: crate::cose::Content,
     ) -> Result<crate::locked::Vec> {
         let mut res = crate::locked::Vec::new();
         match self {
@@ -284,6 +294,11 @@ impl CipherString {
                 res.truncate(len);
             }
             Self::Cose(message) => {
+                if message.content() != Some(content) {
+                    return Err(Error::InvalidCose {
+                        reason: "a value of another content type".to_string(),
+                    });
+                }
                 res.extend(message.decrypt_value(keys)?.iter().copied());
             }
             Self::Asymmetric { .. } => {
@@ -319,7 +334,11 @@ impl CipherString {
             };
         }
         crate::locked::Keys::from_encoded(
-            self.decrypt_locked_symmetric(keys)?.data(),
+            self.decrypt_locked_symmetric(
+                keys,
+                crate::cose::Content::LegacyKey,
+            )?
+            .data(),
         )
     }
 
@@ -501,6 +520,62 @@ mod test {
         ));
         for broken in ["2.", "2.a|b", "!.x", "2.AAAA|AAAA|AAAA"] {
             assert!(CipherString::new(broken).is_err(), "{broken}");
+        }
+    }
+
+    // A V2 account encrypts values, keys, private keys and sealed items
+    // with the same keys: each comes out only as what it says it is.
+    #[test]
+    fn type_7_cipherstrings_decrypt_as_their_content_type() {
+        use crate::cose::Content;
+        use crate::locked::{KeyKind, Keys};
+
+        let key = Keys::generate(KeyKind::XAes256Gcm);
+        let seal = |content, plaintext: &[u8]| {
+            CipherString::Cose(
+                crate::cose::Encrypt0::seal(&key, content, &[], plaintext)
+                    .unwrap(),
+            )
+        };
+        let text = CipherString::encrypt_symmetric(&key, b"hunter2").unwrap();
+        assert_eq!(text.decrypt_symmetric(&key, None).unwrap(), b"hunter2");
+        let item_key = Keys::generate(KeyKind::AesCbcHmac);
+        let wrapped = CipherString::encrypt_key(&key, &item_key).unwrap();
+        assert!(wrapped.decrypt_key(&key).unwrap().same_as(&item_key));
+        let private_key = seal(Content::Pkcs8, b"a private key");
+        assert_eq!(
+            private_key
+                .decrypt_locked_symmetric(&key, Content::Pkcs8)
+                .unwrap()
+                .data(),
+            b"a private key"
+        );
+
+        // not as a value
+        for other in [
+            &wrapped,
+            &private_key,
+            &seal(Content::PaddedCbor, b"\xa0"),
+            &seal(Content::OctetStream, b"bytes"),
+        ] {
+            assert!(matches!(
+                other.decrypt_symmetric(&key, None),
+                Err(Error::InvalidCose { .. })
+            ));
+        }
+        // not as a private key
+        for other in [&text, &wrapped] {
+            assert!(matches!(
+                other.decrypt_locked_symmetric(&key, Content::Pkcs8),
+                Err(Error::InvalidCose { .. })
+            ));
+        }
+        // not as a key
+        for other in [&text, &private_key] {
+            assert!(matches!(
+                other.decrypt_key(&key),
+                Err(Error::InvalidKey { .. })
+            ));
         }
     }
 

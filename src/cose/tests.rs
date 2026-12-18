@@ -177,6 +177,62 @@ fn tampering_is_detected() {
 }
 
 #[test]
+fn unknown_critical_headers_are_refused() {
+    use coset::RegisteredLabelWithPrivate::{Assigned, PrivateUse};
+
+    let header = |crit| coset::Header {
+        crit,
+        ..Default::default()
+    };
+    check_critical(&header(vec![])).unwrap();
+    check_critical(&header(vec![
+        PrivateUse(SAFE_OBJECT_NAMESPACE),
+        PrivateUse(SIGNING_NAMESPACE),
+    ]))
+    .unwrap();
+    for crit in [
+        PrivateUse(-90000),
+        Assigned(coset::iana::HeaderParameter::Alg),
+    ] {
+        assert!(matches!(
+            check_critical(&header(vec![crit])),
+            Err(Error::UnsupportedEncryption { .. })
+        ));
+    }
+
+    // checked before anything is decrypted
+    let key = Keys::generate(KeyKind::XAes256Gcm);
+    let cipherstring =
+        CipherString::encrypt_symmetric(&key, b"hunter2").unwrap();
+    let marked = changed(message(&cipherstring), |message| {
+        message.protected.original_data = None;
+        message.protected.header.crit.push(PrivateUse(-90000));
+    });
+    assert!(matches!(
+        marked.decrypt(&key),
+        Err(Error::UnsupportedEncryption { .. })
+    ));
+    let signed = coset::CoseSign1Builder::new()
+        .protected(
+            coset::HeaderBuilder::new()
+                .algorithm(coset::iana::Algorithm::ML_DSA_44)
+                .value(SIGNING_NAMESPACE, ciborium::Value::from(1))
+                .add_critical_label(PrivateUse(-90000))
+                .build(),
+        )
+        .payload(b"x".to_vec())
+        .signature(vec![0; fips204::ml_dsa_44::SIG_LEN])
+        .build()
+        .to_vec()
+        .unwrap();
+    let public_key = signing_key_public_key(&signing_key([1; 32])).unwrap();
+    assert!(matches!(
+        verify_signed(&signed, &public_key, 1),
+        Err(Error::UnsupportedEncryption { .. })
+    ));
+}
+
+#[test]
 fn the_wrong_key_is_refused() {
     let key = Keys::generate(KeyKind::XAes256Gcm);
     let cipherstring =

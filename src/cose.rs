@@ -336,6 +336,7 @@ impl Encrypt0 {
                 ));
             }
         };
+        check_critical(header)?;
         if algorithm != key.kind() {
             return Err(Error::WrongKeyType);
         }
@@ -528,6 +529,32 @@ fn cbc_hmac_mac(
     Ok(mac)
 }
 
+// A header may mark labels as critical: a message whose critical labels
+// aren't all understood must be refused (RFC 9052, section 3.1). rbw
+// understands Bitwarden's namespaces; the clients mark none.
+fn check_critical(header: &coset::Header) -> Result<()> {
+    let understood = |label: &coset::RegisteredLabelWithPrivate<
+        coset::iana::HeaderParameter,
+    >| {
+        matches!(
+            label,
+            coset::RegisteredLabelWithPrivate::PrivateUse(
+                SIGNING_NAMESPACE
+                    | SAFE_CONTENT_NAMESPACE
+                    | SAFE_OBJECT_NAMESPACE
+            )
+        )
+    };
+    if header.crit.iter().all(understood) {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedEncryption {
+            what: "a COSE message with a critical header rbw doesn't know"
+                .to_string(),
+        })
+    }
+}
+
 fn protected_int(header: &coset::Header, label: i64) -> Option<Result<i64>> {
     header.rest.iter().find_map(|(l, value)| match l {
         coset::Label::Int(l) if *l == label => Some(
@@ -629,6 +656,7 @@ pub fn verify_signed(
             what: "a signature other than ML-DSA-44".to_string(),
         });
     }
+    check_critical(header)?;
     if protected_int(header, SIGNING_NAMESPACE).transpose()?
         != Some(namespace)
     {

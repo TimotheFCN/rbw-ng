@@ -91,13 +91,10 @@ pub fn unwrap(
     key.extend(decoded.iter().copied());
     zeroize::Zeroize::zeroize(&mut decoded);
     let wrapping_keys = rbw::locked::Keys::new(key);
-    let vault_key =
-        rbw::cipherstring::CipherString::new(&wrapped.wrapped_key)
-            .context("the wrapped vault key is damaged")?
-            .decrypt_locked_symmetric(&wrapping_keys)
-            .context("the session key doesn't open the wrapped vault key")?;
-    rbw::locked::Keys::from_encoded(vault_key.data())
-        .context("the wrapped vault key is damaged")
+    rbw::cipherstring::CipherString::new(&wrapped.wrapped_key)
+        .context("the wrapped vault key is damaged")?
+        .decrypt_key(&wrapping_keys)
+        .context("the session key doesn't open the wrapped vault key")
 }
 
 pub fn load() -> Option<Wrapped> {

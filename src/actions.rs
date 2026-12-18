@@ -170,11 +170,12 @@ pub fn unlock_with_key<S: std::hash::BuildHasher>(
     let protected_private_key =
         crate::cipherstring::CipherString::new(protected_private_key)?;
     let private_key = crate::locked::PrivateKey::new(
-        protected_private_key.decrypt_locked_symmetric(&key)?,
+        protected_private_key
+            .decrypt_locked_symmetric(&key, crate::cose::Content::Pkcs8)?,
     );
     let security_version = match (key.kind(), account_keys) {
         (crate::locked::KeyKind::XAes256Gcm, Some(account_keys)) => {
-            verify_account_keys(&key, account_keys)?
+            verify_account_keys(&key, &private_key, account_keys)?
         }
         // a V2 account has signed keys: without them, whoever served the
         // account could hide its security state
@@ -216,9 +217,11 @@ pub fn unlock_with_key<S: std::hash::BuildHasher>(
 
 // Checks the signatures over a V2 account's public key and security state,
 // with the signing key that the account key decrypts, as Bitwarden's
-// clients do before they use the account. Returns the security version.
+// clients do before they use the account, and that the signed public key
+// is that of the account's private key. Returns the security version.
 fn verify_account_keys(
     key: &crate::locked::Keys,
+    private_key: &crate::locked::PrivateKey,
     account_keys: &crate::db::AccountKeys,
 ) -> Result<u64> {
     let crate::cipherstring::CipherString::Cose(signing_key) =
@@ -242,11 +245,12 @@ fn verify_account_keys(
             .map_err(|source| Error::InvalidBase64 { source })
     };
 
-    crate::cose::verify_signed(
+    let signed_public_key = crate::cose::verify_signed(
         &decode(&account_keys.signed_public_key)?,
         &public_key,
         crate::cose::SIGNING_NAMESPACE_PUBLIC_KEY,
     )?;
+    check_signed_public_key(&signed_public_key, private_key)?;
     let state = crate::cose::verify_signed(
         &decode(&account_keys.security_state)?,
         &public_key,
@@ -269,6 +273,46 @@ fn verify_account_keys(
         .ok_or_else(|| Error::InvalidCose {
             reason: "the security state has no version".to_string(),
         })
+}
+
+// That the public key a V2 account signed, `{"publicKey": SPKI DER, ...}`
+// in CBOR, is that of its private key, which organizations encrypt their
+// keys for.
+fn check_signed_public_key(
+    signed: &[u8],
+    private_key: &crate::locked::PrivateKey,
+) -> Result<()> {
+    use rsa::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _};
+
+    let mismatch = || Error::InvalidSignature {
+        reason: "the signed public key isn't the account's".to_string(),
+    };
+    let signed: ciborium::Value = ciborium::from_reader(signed)
+        .map_err(|_| invalid_signed_public_key())?;
+    let spki = signed
+        .as_map()
+        .and_then(|signed| {
+            signed.iter().find_map(|(name, value)| {
+                (name.as_text() == Some("publicKey"))
+                    .then(|| value.as_bytes())
+                    .flatten()
+            })
+        })
+        .ok_or_else(invalid_signed_public_key)?;
+    let signed = rsa::RsaPublicKey::from_public_key_der(spki)
+        .map_err(|_| mismatch())?;
+    let own = rsa::RsaPrivateKey::from_pkcs8_der(private_key.private_key())
+        .map_err(|source| Error::RsaPkcs8 { source })?;
+    if signed != own.to_public_key() {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn invalid_signed_public_key() -> Error {
+    Error::InvalidCose {
+        reason: "the signed public key has no public key".to_string(),
+    }
 }
 
 pub async fn sync(
@@ -819,10 +863,53 @@ pub(crate) mod tests {
         crate::base64::encode(signed.to_vec().unwrap())
     }
 
-    // The signed keys of a V2 account whose account key is `user_key`,
-    // signed with the signing key `seed`, at security version `version`.
+    // A PKCS#8 RSA private key: that of the V2 account of the fixtures,
+    // as generating one takes a while.
+    pub fn rsa_private_key() -> Vec<u8> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/v2-account.json"))
+                .unwrap();
+        crate::base64::decode(fixture["private_key"].as_str().unwrap())
+            .unwrap()
+    }
+
+    // What a V2 account signs of the public key of its private key `der`.
+    pub fn public_key_payload(der: &[u8]) -> Vec<u8> {
+        use rsa::pkcs8::{DecodePrivateKey as _, EncodePublicKey as _};
+
+        let public_key = rsa::RsaPrivateKey::from_pkcs8_der(der)
+            .unwrap()
+            .to_public_key()
+            .to_public_key_der()
+            .unwrap();
+        let mut payload = vec![];
+        ciborium::into_writer(
+            &ciborium::Value::Map(vec![
+                (
+                    ciborium::Value::Text("algorithm".to_string()),
+                    ciborium::Value::from(0),
+                ),
+                (
+                    ciborium::Value::Text("contentFormat".to_string()),
+                    ciborium::Value::from(0),
+                ),
+                (
+                    ciborium::Value::Text("publicKey".to_string()),
+                    ciborium::Value::Bytes(public_key.as_bytes().to_vec()),
+                ),
+            ]),
+            &mut payload,
+        )
+        .unwrap();
+        payload
+    }
+
+    // The signed keys of a V2 account whose account key is `user_key` and
+    // private key `private_key` (PKCS#8), signed with the signing key
+    // `seed`, at security version `version`.
     pub fn v2_account_keys(
         user_key: &crate::locked::Keys,
+        private_key: &[u8],
         seed: [u8; 32],
         version: u64,
     ) -> crate::db::AccountKeys {
@@ -858,7 +945,11 @@ pub(crate) mod tests {
         .unwrap();
         crate::db::AccountKeys {
             wrapped_signing_key,
-            signed_public_key: sign(seed, 1, b"a public key"),
+            signed_public_key: sign(
+                seed,
+                1,
+                &public_key_payload(private_key),
+            ),
             security_state: sign(seed, 2, &state),
         }
     }
@@ -888,7 +979,7 @@ pub(crate) mod tests {
         let unlock = |key: &Keys, keys: Option<&crate::db::AccountKeys>| {
             super::unlock_with_key(
                 key.clone(),
-                &v2_private_key(key, b"a private key"),
+                &v2_private_key(key, &rsa_private_key()),
                 &std::collections::HashMap::<String, String>::new(),
                 keys,
                 None,
@@ -896,15 +987,22 @@ pub(crate) mod tests {
         };
         let key = Keys::generate(KeyKind::XAes256Gcm);
         for version in [1, 2, 3] {
-            let unlocked =
-                unlock(&key, Some(&v2_account_keys(&key, [1; 32], version)))
-                    .unwrap();
+            let unlocked = unlock(
+                &key,
+                Some(&v2_account_keys(
+                    &key,
+                    &rsa_private_key(),
+                    [1; 32],
+                    version,
+                )),
+            )
+            .unwrap();
             assert_eq!(unlocked.security_version, version);
             assert!(unlocked.keys.same_as(&key));
         }
 
-        let keys = v2_account_keys(&key, [1; 32], 2);
-        let other = v2_account_keys(&key, [2; 32], 2);
+        let keys = v2_account_keys(&key, &rsa_private_key(), [1; 32], 2);
+        let other = v2_account_keys(&key, &rsa_private_key(), [2; 32], 2);
         let invalid = |keys: crate::db::AccountKeys| {
             let result = unlock(&key, Some(&keys));
             assert!(
@@ -922,6 +1020,43 @@ pub(crate) mod tests {
             signed_public_key: other.signed_public_key,
             ..keys.clone()
         });
+        // the public key of another private key, signed
+        let other_public_key = {
+            use rsa::pkcs8::{DecodePrivateKey as _, EncodePublicKey as _};
+            use rsa::traits::PublicKeyParts as _;
+
+            let own = rsa::RsaPrivateKey::from_pkcs8_der(&rsa_private_key())
+                .unwrap()
+                .to_public_key();
+            rsa::RsaPublicKey::new(own.n() + 2_u32, own.e().clone())
+                .unwrap()
+                .to_public_key_der()
+                .unwrap()
+        };
+        let mut payload = vec![];
+        ciborium::into_writer(
+            &ciborium::Value::Map(vec![(
+                ciborium::Value::Text("publicKey".to_string()),
+                ciborium::Value::Bytes(other_public_key.as_bytes().to_vec()),
+            )]),
+            &mut payload,
+        )
+        .unwrap();
+        invalid(crate::db::AccountKeys {
+            signed_public_key: sign([1; 32], 1, &payload),
+            ..keys.clone()
+        });
+        // or no public key
+        assert!(matches!(
+            unlock(
+                &key,
+                Some(&crate::db::AccountKeys {
+                    signed_public_key: sign([1; 32], 1, b"\xa0"),
+                    ..keys.clone()
+                })
+            ),
+            Err(Error::InvalidCose { .. })
+        ));
         // one signed object in place of the other
         invalid(crate::db::AccountKeys {
             security_state: keys.signed_public_key.clone(),
@@ -958,7 +1093,15 @@ pub(crate) mod tests {
         // a signing key wrapped by another account key
         let stranger = Keys::generate(KeyKind::XAes256Gcm);
         assert!(matches!(
-            unlock(&key, Some(&v2_account_keys(&stranger, [1; 32], 2))),
+            unlock(
+                &key,
+                Some(&v2_account_keys(
+                    &stranger,
+                    &rsa_private_key(),
+                    [1; 32],
+                    2
+                ))
+            ),
             Err(Error::WrongKey)
         ));
     }
@@ -972,10 +1115,17 @@ pub(crate) mod tests {
         let unlock = |version: Option<u64>, seen: Option<u64>| {
             super::unlock_with_key(
                 key.clone(),
-                &v2_private_key(&key, b"a private key"),
+                &v2_private_key(&key, &rsa_private_key()),
                 &std::collections::HashMap::<String, String>::new(),
                 version
-                    .map(|version| v2_account_keys(&key, [1; 32], version))
+                    .map(|version| {
+                        v2_account_keys(
+                            &key,
+                            &rsa_private_key(),
+                            [1; 32],
+                            version,
+                        )
+                    })
                     .as_ref(),
                 seen,
             )

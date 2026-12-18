@@ -108,7 +108,7 @@ fn a_v2_account_reads_as_its_clients_wrote_it() {
     assert_eq!(unlocked.security_version, 2);
     let private_key = CipherString::new(&sync.profile.private_key)
         .unwrap()
-        .decrypt_locked_symmetric(&unlocked.keys)
+        .decrypt_locked_symmetric(&unlocked.keys, crate::cose::Content::Pkcs8)
         .unwrap();
     assert_eq!(
         private_key.data(),

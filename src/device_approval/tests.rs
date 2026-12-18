@@ -153,8 +153,12 @@ fn approved_keys_unlock_v2_accounts() {
         &vault_key,
         private_key.as_bytes(),
     );
-    let account_keys =
-        crate::actions::tests::v2_account_keys(&vault_key, [1; 32], 2);
+    let account_keys = crate::actions::tests::v2_account_keys(
+        &vault_key,
+        private_key.as_bytes(),
+        [1; 32],
+        2,
+    );
     let org_keys = std::collections::HashMap::from([(
         "org".to_string(),
         share(&[17; 64]),
