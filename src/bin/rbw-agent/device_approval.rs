@@ -1096,6 +1096,39 @@ mod tests {
         assert_eq!(error.to_string(), "device approval was canceled");
     }
 
+    // An SSH request that pinentry is to unlock sets the lock timer on a
+    // locked vault.
+    #[tokio::test]
+    async fn the_lock_timer_leaves_an_approval_of_a_locked_vault_alone() {
+        let mut keys = rbw::locked::Vec::new();
+        keys.extend(std::iter::repeat_n(7, 64));
+        let mut state =
+            State::unlocked_for_test(rbw::locked::Keys::new(keys));
+        state.clear();
+        let mut approval = state.device_approval.start(
+            Asking::Person,
+            account(),
+            APPROVAL_TIMEOUT,
+            |flight| async move {
+                flight.publish("fingerprint".to_string());
+                std::future::pending().await
+            },
+        );
+        approval.fingerprint().await.unwrap();
+        state.timed_out();
+        assert!(state.device_approval.join(Asking::Person).is_some());
+        // and it still locks a vault that is unlocked, which ends what
+        // waits for the unlock
+        let mut keys = rbw::locked::Vec::new();
+        keys.extend(std::iter::repeat_n(7, 64));
+        state.priv_key = Some(rbw::locked::Keys::new(keys));
+        state.org_keys = Some(std::collections::HashMap::new());
+        state.timed_out();
+        assert!(state.needs_unlock());
+        let error = approval.finished().await.unwrap_err();
+        assert_eq!(code(&error), ErrorCode::DeviceApprovalCanceled);
+    }
+
     #[tokio::test]
     async fn a_stop_beats_an_approval_that_is_ready() {
         let mut slot = Slot::default();

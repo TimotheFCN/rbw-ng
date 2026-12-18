@@ -357,6 +357,18 @@ impl State {
     // check its deadline before serving a request.
     pub fn lock_if_expired(&mut self) {
         if self.timeout.expired() {
+            self.timed_out();
+        }
+    }
+
+    // The lock timer ran out. Requests on a locked vault set it too, as an
+    // SSH request that pinentry is to unlock does, and then it has nothing
+    // to lock: what waits to unlock the vault, such as a device approval,
+    // isn't the timer's to stop.
+    pub fn timed_out(&mut self) {
+        if self.needs_unlock() {
+            self.timeout.clear();
+        } else {
             self.clear();
         }
     }
