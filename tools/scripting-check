@@ -1605,7 +1605,7 @@ def ssh_device_unlock(server, password):
     """ssh_unlock_with_device: an SSH agent request on a locked vault waits
     for device approval, shares it with other requests, and goes on once
     the vault is unlocked any way; a forwarded connection never asks, and a
-    denial holds off new requests for a while."""
+    denial, or a client that hangs up, holds off new requests for a while."""
     tools = ("ssh-add", "ssh-keygen", "script")
     if not all(shutil.which(tool) for tool in tools):
         print(f"skip SSH agent device unlock: needs {', '.join(tools)}")
@@ -1732,6 +1732,18 @@ def ssh_device_unlock(server, password):
         answer(requests[0], True)
         time.sleep(3)
         check("approving after the SSH client hung up doesn't unlock", not unlocked())
+        # a program that gives up and tries again would add a request to
+        # the approving device each time
+        started = time.time()
+        proc = ssh("ssh-add", "-L")
+        status, _, stderr = done(proc)
+        check("right after a client hung up, an SSH request fails at once, without a new request",
+              status != 0 and time.time() - started < 10 and not pending(), stderr)
+        proc, _ = unlock_device(rbw, quiet)
+        procs.append(proc)
+        answer(waiting()[0], True)
+        check("but rbw unlock --device still asks", ended(proc)[0] == 0 and unlocked())
+        rbw.run("lock")
 
         # rbw lock while a request waits
         proc = ssh("ssh-add", "-L")

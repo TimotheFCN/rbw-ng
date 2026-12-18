@@ -284,10 +284,14 @@ No local GUI or terminal prompt is needed to unlock. A denial, disconnect or
 timeout fails the waiting request. After a denial or a timeout, an SSH
 request starts no new device approval for a minute, and fails at once
 instead, so that a program that retries on its own doesn't send the
-approving device one request after another; it still waits for one that
-`rbw unlock --device` started, which the minute doesn't hold back. The
-existing cached-session requirements still apply, and approval leaves
-`ssh_confirm` and item reprompts in effect.
+approving device one request after another. The same holds for 30 seconds
+after every request that waited for an approval stopped waiting once its
+fingerprint was shown, such as a client that gave up: the approving device
+still shows that request. An approval that `rbw lock` ended, or that an
+unlock some other way ended, holds nothing back. An SSH request still
+waits for an approval that `rbw unlock --device` started, which these
+delays don't hold back. The existing cached-session requirements still
+apply, and approval leaves `ssh_confirm` and item reprompts in effect.
 
 An approval can take longer than a server waits for a login: `sshd` closes
 a connection that hasn't authenticated after its `LoginGraceTime`, two

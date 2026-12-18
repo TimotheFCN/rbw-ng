@@ -61,7 +61,8 @@
   prints the fingerprint for a tool to relay, or with `--json` the programs
   too, and fails with `ssh_approval_not_pending` when no request waits. A
   connection that OpenSSH forwarded (`ssh -A`) never starts an approval,
-  and after a denial or a timeout, SSH requests start none for a minute
+  and after a denial or a timeout, SSH requests start none for a minute,
+  or for 30 seconds after every request for one stopped waiting
   (Bjørn Polat-Snoen, #33).
 
 * Security keys (FIDO2, or U2F for older keys) as the second step of a
