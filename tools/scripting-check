@@ -1604,8 +1604,9 @@ def session_bind(forwarding):
 def ssh_device_unlock(server, password):
     """ssh_unlock_with_device: an SSH agent request on a locked vault waits
     for device approval, shares it with other requests, and goes on once
-    the vault is unlocked any way; a forwarded connection never asks, and a
-    denial, or a client that hangs up, holds off new requests for a while."""
+    the vault is unlocked any way; a forwarded or badly bound connection
+    never asks, and a denial, or a client that hangs up, holds off new
+    requests for a while."""
     tools = ("ssh-add", "ssh-keygen", "script")
     if not all(shutil.which(tool) for tool in tools):
         print(f"skip SSH agent device unlock: needs {', '.join(tools)}")
@@ -1799,6 +1800,12 @@ def ssh_device_unlock(server, password):
                 if "agent.err" in files]
         check("and the agent's log says so",
               any("forwarded SSH agent connection" in open(log).read() for log in logs))
+        # the signature's last bytes zeroed, before the forwarding flag
+        badly_signed = session_bind(False)[:-10] + bytes(10)
+        answers = ssh_agent_answers(socket_path, badly_signed, bytes([11]))
+        time.sleep(2)
+        check("nor does a connection with a badly signed session-bind",
+              answers == [5, 5] and not pending() and not unlocked(), str(answers))
 
         # a denial, after which SSH requests start none for a while
         proc = ssh("ssh-add", "-L")

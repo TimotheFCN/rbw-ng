@@ -302,7 +302,9 @@ unlocks the vault; run it again, or unlock first with
 A connection that OpenSSH forwarded (`ssh -A`, which binds it as
 forwarded with `session-bind@openssh.com`) never starts a device approval:
 a host you log in to could otherwise send approval requests to your phone.
-It gets the usual unlock prompt instead, and the agent's log says why.
+Neither does a connection whose `session-bind@openssh.com` is malformed or
+badly signed, which OpenSSH never sends. Such a connection gets the usual
+unlock prompt instead, and the agent's log says why.
 `ssh-add` and `ssh-keygen` don't bind their connections, so an unbound
 connection can still ask. A relay of the agent's socket (socat, `ssh -R`
 onto the socket, a container's socket service) arrives unbound too, so

@@ -139,10 +139,10 @@ impl SshSession {
             let mut use_device = state.ssh_unlock_with_device;
             if locked && use_device && !self.may_ask_for_device_approval() {
                 log::warn!(
-                    "{} asked through a forwarded SSH agent connection \
-                     while the vault was locked: device approval is never \
-                     used for a forwarded connection, so the usual unlock \
-                     prompt asks instead",
+                    "{} asked through a forwarded SSH agent connection, or \
+                     one with an invalid session-bind, while the vault was \
+                     locked: device approval is never used for such a \
+                     connection, so the usual unlock prompt asks instead",
                     crate::peer::describe_pid(
                         self.peer.map(|peer| peer.pid())
                     )
@@ -188,9 +188,14 @@ impl SshSession {
     // requests to the person's phone: approving one there unlocks the vault
     // here. ssh-add and ssh-keygen don't bind their connections, so an
     // unbound one can ask; a relay of the socket (socat, `ssh -R` onto it)
-    // arrives unbound too, and can ask as well.
+    // arrives unbound too, and can ask as well. OpenSSH never sends a
+    // malformed or badly signed session-bind, so a connection that did
+    // can't ask either.
     fn may_ask_for_device_approval(&self) -> bool {
-        !self.binding.is_forwarded()
+        matches!(
+            self.binding,
+            SessionBinding::Unbound | SessionBinding::LocalAuth(_)
+        )
     }
 
     fn ensure_chain(&mut self) -> &crate::peer::Chain {
@@ -1077,6 +1082,25 @@ mod tests {
         let mut session = dummy_session();
         session
             .handle_session_bind(&make_session_bind_extension(true, false));
+        assert!(!session.may_ask_for_device_approval());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_session_bind_never_asks_for_device_approval() {
+        // badly signed
+        let mut session = dummy_session();
+        session
+            .handle_session_bind(&make_session_bind_extension(false, true));
+        assert_eq!(session.binding, SessionBinding::Invalid);
+        assert!(!session.may_ask_for_device_approval());
+
+        // bound again after binding for a login
+        let mut session = dummy_session();
+        session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        assert_eq!(session.binding, SessionBinding::Invalid);
         assert!(!session.may_ask_for_device_approval());
     }
 
