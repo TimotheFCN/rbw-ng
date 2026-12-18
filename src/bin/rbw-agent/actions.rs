@@ -878,17 +878,14 @@ pub async fn unlock_success(
     };
 
     let security_version = signed_security_version(&unlocked);
-    let mut state = state.lock().await;
-    state.set_unlocked(unlocked);
+    let mut locked = state.lock().await;
+    locked.set_unlocked(unlocked);
     #[cfg(target_os = "macos")]
     {
-        state.biometric_unlock = biometric_unlock;
+        locked.biometric_unlock = biometric_unlock;
     }
-    let macs = state.known_macs();
-    drop(state);
-    if let Some(macs) = macs {
-        store_known_macs(macs).await;
-    }
+    drop(locked);
+    store_known_macs(&state).await;
     if let Some(security_version) = security_version {
         store_security_version(security_version).await;
     }
@@ -927,8 +924,15 @@ pub async fn store_security_version(security_version: u64) {
 
 // After a sync while the vault was locked, which couldn't vouch for what
 // it learned of the vault. The MACs only spare a later agent a sync, so
-// failing to store them fails nothing.
-async fn store_known_macs(macs: crate::reprompt::Macs) {
+// failing to store them fails nothing. The state stays locked, so that no
+// sync writes the local copy meanwhile.
+async fn store_known_macs(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) {
+    let state = state.lock().await;
+    let Some(macs) = state.known_macs() else {
+        return;
+    };
     let stored = async {
         let mut db = load_db().await?;
         if db.known_mac.as_deref() != Some(macs.known.as_str())
@@ -1026,6 +1030,18 @@ async fn sync_once(
     let (tokens, synced) = rbw::actions::sync(&access_token, &refresh_token)
         .await
         .context("failed to sync database from server")?;
+    let known = crate::reprompt::Known::new(
+        &synced.entries,
+        &synced.folders,
+        &synced.collections,
+    );
+    // The state stays locked until the local copy is written, with no
+    // request to the server meanwhile, and the agent learns the new vault
+    // only once it is: a program that the agent tells a value is stale
+    // finds the values the agent knows when it reads the local copy again,
+    // and a local copy that fails to be written leaves the agent with the
+    // vault it knew.
+    let mut locked = state.lock().await;
     // the rbw command line can write the db while the sync is in flight, for
     // example to store tokens it refreshed, so apply the results to what is
     // on disk now rather than to the copy read before the request
@@ -1045,11 +1061,7 @@ async fn sync_once(
         return Err(rbw::error::Error::AccountKeysRolledBack)
             .context("failed to sync database from server");
     }
-    let macs = {
-        let mut state = state.lock().await;
-        state.set_known(&synced);
-        state.known_macs()
-    };
+    let macs = locked.macs_of(&known);
     if let Some(tokens) = tokens {
         tokens.store_in(&mut db);
     }
@@ -1071,14 +1083,16 @@ async fn sync_once(
     db.last_sync =
         Some(rbw::api::format_rfc3339(std::time::SystemTime::now()));
     save_db(&db).await?;
+    locked.set_known(known);
     #[cfg(target_os = "macos")]
     if protected_key_changed {
         // Changing the password wrapper does not necessarily rotate the live
         // vault key. Revoke only the cached alternative unlock route; changing
         // the cross-platform lock state here would be an unrelated behavior
         // change. A later unlock also checks the digest before using a session.
-        state.lock().await.biometric_unlock = None;
+        locked.biometric_unlock = None;
     }
+    drop(locked);
 
     if let Some(access_token) = db.access_token {
         if let Err(e) =

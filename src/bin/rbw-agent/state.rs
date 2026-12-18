@@ -261,12 +261,7 @@ impl State {
 
     // Learns the vault (see reprompt.rs) from what the agent synced from
     // the server.
-    pub fn set_known(&mut self, synced: &rbw::api::SyncData) {
-        let known = crate::reprompt::Known::new(
-            &synced.entries,
-            &synced.folders,
-            &synced.collections,
-        );
+    pub fn set_known(&mut self, known: crate::reprompt::Known) {
         self.minted.forget_known(&known);
         self.known = Some(known);
     }
@@ -286,10 +281,16 @@ impl State {
     // The MACs that let a later agent trust the local copy of the vault,
     // when the vault is unlocked and the agent knows the vault.
     pub fn known_macs(&self) -> Option<crate::reprompt::Macs> {
-        Some(crate::reprompt::macs(
-            self.priv_key.as_ref()?,
-            self.known.as_ref()?,
-        ))
+        self.macs_of(self.known.as_ref()?)
+    }
+
+    // The same for a vault the agent is about to learn, when the vault is
+    // unlocked.
+    pub fn macs_of(
+        &self,
+        known: &crate::reprompt::Known,
+    ) -> Option<crate::reprompt::Macs> {
+        Some(crate::reprompt::macs(self.priv_key.as_ref()?, known))
     }
 
     pub fn last_environment(&self) -> &rbw::protocol::Environment {

@@ -490,6 +490,9 @@ def member(server, password):
 
     home = tempfile.mkdtemp(prefix="rbw-scripting-")
     rbw = Rbw(home, server, email)
+    # the owner's changes would reach the agent at once, and the conflicts
+    # below are of changes made since the last sync
+    rbw.run("config", "set", "notifications_url", "http://127.0.0.1:9/hub")
     quiet = {"RBW_NONINTERACTIVE": "1"}
     try:
         rbw.run("login", "--password-stdin", stdin=password, env=quiet)
