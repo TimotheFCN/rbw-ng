@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Writes src/testdata/v2-account.json: the sync data of an account with
+Bitwarden's newer ("V2") account encryption, for rbw-ng's unit tests.
+
+    tools/v2-fixtures [OUTPUT]
+
+The data is made with tools/scripting-check's implementation of the format,
+written from its description apart from rbw-ng's Rust code, so that the
+tests check one against the other. Its keys are new each time: the tests
+read the file, they don't compare it with a fresh one.
+
+The account has a master password, signed keys at security version 2, a
+folder, an organization, and items as the official clients write them:
+sealed with a key of their own (of either kind) or with the account key,
+older ones whose values are each encrypted (with the account key or with a
+key of their own), one of the organization, and one of a type rbw-ng
+doesn't show. `expected` holds what each should read as.
+
+Needs Python 3.10+ and a `cryptography` with ML-DSA (see scripting-check).
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import secrets
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUTPUT = os.path.join(HERE, "..", "src", "testdata", "v2-account.json")
+
+EMAIL = "fixture@example.com"
+PASSWORD = "correct horse battery staple"
+# few, so that the tests are quick: the derivation is the same
+ITERATIONS = 5000
+
+
+def checker():
+    """tools/scripting-check as a module."""
+    path = os.path.join(HERE, "scripting-check")
+    loader = importlib.machinery.SourceFileLoader("scripting_check", path)
+    spec = importlib.util.spec_from_loader("scripting_check", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def fixture():
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    sc = checker()
+    user_key = sc.Key.new(sc.XAES_256_GCM)
+    public_der, private_der = sc.rsa_keys()
+    keys = sc.signed_keys(user_key, public_der, 2)
+    wrapped_private = "7." + sc.b64(sc.encrypt0(user_key, sc.CONTENT_PKCS8, private_der))
+    protected_key = sc.encrypt(*sc.stretched_key(EMAIL, PASSWORD, ITERATIONS),
+                               user_key.encoded())
+
+    org_key = secrets.token_bytes(64)
+    org_wrapped = serialization.load_der_public_key(public_der).encrypt(
+        org_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA1()),
+                              algorithm=hashes.SHA1(), label=None))
+    org_seal = lambda text: sc.encrypt(org_key[:32], org_key[32:], text.encode())
+
+    folder_id = "f0000000-0000-4000-8000-000000000001"
+    org_id = "o0000000-0000-4000-8000-000000000001"
+    ciphers, expected = [], {}
+
+    def sealed(cipher_id, name, ty, type_data, item_key=None, reprompt=0, folder=False,
+               want=None, **content):
+        ciphers.append({
+            "id": cipher_id, "type": ty, "name": None, "reprompt": reprompt,
+            "folderId": folder_id if folder else None, "organizationId": None,
+            "favorite": False, "edit": True, "collectionIds": [],
+            "revisionDate": "2026-12-01T00:00:00Z", "deletedDate": None,
+            "key": sc.wrap(user_key, item_key) if item_key else None,
+            "data": sc.sealed_item(item_key or user_key, {
+                "name": name, "notes": content.pop("notes", None),
+                "typeData": type_data, **content}),
+        })
+        if want is not None:
+            expected[cipher_id] = {"name": name, "folder": "Work" if folder else None,
+                                   "reprompt": reprompt, **want}
+
+    # sealed, with a 64-byte key of its own
+    sealed("e0000000-0000-4000-8000-000000000001", "Sealed login", 1, {
+        "type": "login", "username": "octo", "password": "sealed-password",
+        "passwordRevisionDate": "2025-01-01T00:00:00Z",
+        "uris": [{"uri": "https://github.com", "match": 1},
+                 {"uri": "https://gist.github.com", "match": None}],
+        "totp": "JBSWY3DPEHPK3PXP", "autofillOnPageLoad": True,
+        "httpAuthenticationEnabled": False, "laterSetting": "kept"},
+        item_key=sc.Key.new(), notes="sealed notes", folder=True,
+        fields=[{"name": "pin", "value": "1234", "type": 1, "linkedId": None}],
+        passwordHistory=[{"password": "older-password",
+                          "lastUsedDate": "2024-06-01T00:00:00Z"}],
+        laterContent={"kept": True},
+        want={"type": "login", "username": "octo", "password": "sealed-password",
+              "totp": "JBSWY3DPEHPK3PXP", "notes": "sealed notes",
+              "uris": ["https://github.com", "https://gist.github.com"],
+              "fields": [["pin", "1234"]], "history": ["older-password"]})
+    # sealed, with a COSE key of its own, and the re-prompt
+    sealed("e0000000-0000-4000-8000-000000000002", "Sealed card", 3, {
+        "type": "card", "cardholderName": "Alex Martin", "expMonth": "09",
+        "expYear": "2029", "code": "123", "brand": "Visa",
+        "number": "4111111111111111"},
+        item_key=sc.Key.new(sc.XAES_256_GCM), reprompt=1, notes="card notes",
+        want={"type": "card", "number": "4111111111111111", "code": "123",
+              "cardholder_name": "Alex Martin", "notes": "card notes",
+              "fields": [], "history": []})
+    # sealed with the account key
+    sealed("e0000000-0000-4000-8000-000000000003", "Keyless note", 2,
+           {"type": "secureNote", "secureNoteType": 0}, notes="keyless notes",
+           want={"type": "note", "notes": "keyless notes", "fields": [],
+                 "history": []})
+    sealed("e0000000-0000-4000-8000-000000000004", "Deploy key", 5, {
+        "type": "sshKey", "privateKey": sc.SSH_PRIVATE_KEY,
+        "publicKey": sc.SSH_PUBLIC_KEY, "fingerprint": sc.SSH_FINGERPRINT},
+        item_key=sc.Key.new(),
+        want={"type": "ssh_key", "public_key": sc.SSH_PUBLIC_KEY,
+              "fingerprint": sc.SSH_FINGERPRINT, "notes": None, "fields": [],
+              "history": []})
+    # a type rbw-ng leaves out
+    sealed("e0000000-0000-4000-8000-000000000005", "Passport", 8,
+           {"type": "passport", "surname": "Martin"}, item_key=sc.Key.new())
+
+    def legacy(cipher_id, name, item_key, want, **cipher):
+        seal = lambda text: sc.seal(item_key or user_key, text)
+        login = cipher.pop("login")
+        ciphers.append({
+            "id": cipher_id, "type": 1, "reprompt": 0, "folderId": None,
+            "favorite": False, "edit": True, "collectionIds": [],
+            "revisionDate": "2026-12-01T00:00:00Z", "deletedDate": None,
+            "key": sc.wrap(user_key, item_key) if item_key else None,
+            "name": seal(name), "notes": seal(cipher.pop("notes")),
+            "organizationId": None, "fields": [], "passwordHistory": None,
+            "login": {"username": seal(login["username"]),
+                      "password": seal(login["password"]), "totp": None,
+                      "uris": [{"uri": seal(uri), "match": None}
+                               for uri in login.get("uris", [])]},
+        })
+        expected[cipher_id] = {"name": name, "folder": None, "reprompt": 0, **want}
+
+    # written before the account moved over: a 64-byte key of its own, which
+    # the account key wraps
+    legacy("e0000000-0000-4000-8000-000000000006", "Old login", sc.Key.new(),
+           notes="old notes",
+           login={"username": "old-user", "password": "old-password",
+                  "uris": ["https://old.example"]},
+           want={"type": "login", "username": "old-user", "password": "old-password",
+                 "totp": None, "notes": "old notes", "uris": ["https://old.example"],
+                 "fields": [], "history": []})
+    # values each encrypted with the account key ("7." strings)
+    legacy("e0000000-0000-4000-8000-000000000007", "Account key login", None,
+           notes="account key notes",
+           login={"username": "acct-user", "password": "acct-password"},
+           want={"type": "login", "username": "acct-user", "password": "acct-password",
+                 "totp": None, "notes": "account key notes", "uris": [],
+                 "fields": [], "history": []})
+
+    # an organization's, with its key
+    ciphers.append({
+        "id": "e0000000-0000-4000-8000-000000000008", "type": 2, "reprompt": 0,
+        "folderId": None, "favorite": False, "edit": True,
+        "organizationId": org_id, "collectionIds": [],
+        "revisionDate": "2026-12-01T00:00:00Z", "deletedDate": None,
+        "key": None, "name": org_seal("Shared note"), "notes": org_seal("shared notes"),
+        "fields": [], "passwordHistory": None, "secureNote": {"type": 0},
+    })
+    expected["e0000000-0000-4000-8000-000000000008"] = {
+        "name": "Shared note", "folder": None, "reprompt": 0, "type": "note",
+        "notes": "shared notes", "fields": [], "history": [], "org": org_id}
+
+    return {
+        "comment": "Generated by tools/v2-fixtures: new keys each time.",
+        "email": EMAIL,
+        "password": PASSWORD,
+        "iterations": ITERATIONS,
+        "private_key": sc.b64(private_der),
+        "sync": {
+            "profile": {
+                "id": "u0000000-0000-4000-8000-000000000001",
+                "key": protected_key,
+                "privateKey": wrapped_private,
+                "organizations": [{"id": org_id, "name": "Family",
+                                   "key": f"4.{sc.b64(org_wrapped)}"}],
+                "accountKeys": {
+                    "publicKeyEncryptionKeyPair": {
+                        "wrappedPrivateKey": wrapped_private,
+                        "publicKey": sc.b64(public_der),
+                        "signedPublicKey": keys["signedPublicKey"],
+                    },
+                    "signatureKeyPair": keys["signatureKeyPair"],
+                    "securityState": keys["securityState"],
+                },
+            },
+            "folders": [{"id": folder_id, "name": sc.seal(user_key, "Work")}],
+            "collections": [],
+            "ciphers": ciphers,
+        },
+        "expected": expected,
+    }
+
+
+def main():
+    output = sys.argv[1] if len(sys.argv) > 1 else OUTPUT
+    os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+    with open(output, "w") as f:
+        json.dump(fixture(), f, indent=1)
+        f.write("\n")
+    print(output)
+
+
+if __name__ == "__main__":
+    main()

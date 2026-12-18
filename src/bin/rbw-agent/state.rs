@@ -193,6 +193,11 @@ pub struct State {
     pub priv_key: Option<rbw::locked::Keys>,
     pub org_keys:
         Option<std::collections::HashMap<String, rbw::locked::Keys>>,
+    // the version of the account's signed security state, once unlocked
+    // (see rbw::actions::Unlocked)
+    pub security_version: u64,
+    // the views of sealed items handed out since the unlock (see views.rs)
+    pub views: Option<crate::views::Views>,
     pub timeout: crate::timeout::Timeout,
     pub timeout_duration: std::time::Duration,
     pub sync_timeout: crate::timeout::Timeout,
@@ -255,15 +260,13 @@ impl State {
         self.priv_key.is_none() || self.org_keys.is_none()
     }
 
-    pub fn set_unlocked(
-        &mut self,
-        keys: rbw::locked::Keys,
-        org_keys: std::collections::HashMap<String, rbw::locked::Keys>,
-    ) {
+    pub fn set_unlocked(&mut self, unlocked: rbw::actions::Unlocked) {
         // Whoever waits for a device approval has what they wanted.
         self.device_approval.unlocked();
-        self.priv_key = Some(keys);
-        self.org_keys = Some(org_keys);
+        self.priv_key = Some(unlocked.keys);
+        self.org_keys = Some(unlocked.org_keys);
+        self.security_version = unlocked.security_version;
+        self.views = Some(crate::views::Views::new());
     }
 
     pub fn set_timeout(&self) {
@@ -282,6 +285,8 @@ impl State {
         self.device_approval.cancel();
         self.priv_key = None;
         self.org_keys = None;
+        self.security_version = 1;
+        self.views = None;
         self.unlocked_entries.clear();
         if !self.ssh_approvals.is_empty() {
             // otherwise the next signature looks like one that was never

@@ -102,6 +102,37 @@ pub enum Error {
     #[error("invalid mac")]
     InvalidMac,
 
+    #[error("invalid sealed item: {reason}")]
+    InvalidBlob { reason: String },
+
+    #[error("invalid COSE structure: {reason}")]
+    InvalidCose { reason: String },
+
+    #[error("invalid key: {reason}")]
+    InvalidKey { reason: String },
+
+    // a signature over an account's keys or security state that doesn't
+    // hold: whoever served them changed them
+    #[error(
+        "the account's keys failed their signature check ({reason}): they \
+         may have been tampered with on the server"
+    )]
+    InvalidSignature { reason: String },
+
+    // keys that verify, but older than those the account unlocked with here
+    // before: whoever served them went back to them
+    #[error(
+        "the server sent the account's keys in an older form than it did \
+         before: they may have been tampered with on the server"
+    )]
+    AccountKeysRolledBack,
+
+    #[error("the value is encrypted for another kind of key")]
+    WrongKeyType,
+
+    #[error("the value is encrypted with another key")]
+    WrongKey,
+
     #[error(
         "extra_headers can't set the HTTP header {header_name:?}, which rbw \
          or the HTTP connection sets itself"
@@ -282,15 +313,10 @@ pub enum Error {
     #[error("unimplemented cipherstring type: {ty}")]
     UnimplementedCipherStringType { ty: String },
 
-    // A V2 account: Bitwarden's newer encryption (COSE keys, XAES-256-GCM
-    // and items stored as one encrypted blob), which every new account has
-    // had since late 2026 and to which existing accounts are moved.
-    #[error(
-        "this account uses Bitwarden's newer account encryption, which this \
-         version of rbw-ng can't read yet \
-         (https://github.com/TimotheFCN/rbw-ng/issues/35)"
-    )]
-    UnsupportedAccountEncryption,
+    // something of Bitwarden's newer encryption that rbw-ng doesn't
+    // support, such as a key of another algorithm or a newer blob format
+    #[error("rbw-ng can't read {what} yet")]
+    UnsupportedEncryption { what: String },
 
     #[error("error writing to pinentry stdin")]
     WriteStdin { source: tokio::io::Error },
@@ -354,7 +380,7 @@ impl Error {
                 ErrorCode::Server { status: None }
             }
             Self::IconRead { .. } => ErrorCode::Network,
-            Self::UnsupportedAccountEncryption => ErrorCode::Unsupported,
+            Self::UnsupportedEncryption { .. } => ErrorCode::Unsupported,
             Self::RequestFailed { status: 403 } => ErrorCode::Forbidden,
             Self::RequestFailed { status: 404 } => ErrorCode::NotFound,
             Self::RequestFailed { status } => ErrorCode::Server {

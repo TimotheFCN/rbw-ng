@@ -240,6 +240,22 @@ pub enum Action {
         entry_key: Option<String>,
         org_id: Option<String>,
     },
+    // Views of the sealed items of V2 accounts (see rbw-agent's views.rs):
+    // each entry comes back like an entry of a V1 account, its values
+    // encrypted with a key that only the agent holds until it locks, for
+    // Decrypt and DecryptMany to decrypt like any other value. Answered
+    // with Response::Entries.
+    OpenEntries {
+        entries: Vec<crate::db::Entry>,
+    },
+    // The sealed item to write for an entry whose values Decrypt can
+    // decrypt, when the entry is to be written sealed: an item that was
+    // sealed, or one of the account's own items once its security state
+    // asks for it, as Bitwarden's clients do. Answered with
+    // Response::Sealed.
+    SealEntry {
+        entry: crate::db::Entry,
+    },
     ClipboardStore {
         text: Secret,
     },
@@ -427,6 +443,12 @@ pub enum Response {
     },
     Encrypt {
         cipherstring: String,
+    },
+    Entries {
+        entries: Vec<Result<crate::db::Entry, DecryptError>>,
+    },
+    Sealed {
+        sealed: Option<crate::api::SealedCipher>,
     },
     Version {
         version: u32,

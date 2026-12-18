@@ -1027,6 +1027,18 @@ pub fn create() -> anyhow::Result<()> {
     let notes = encrypt(item.notes.as_deref(), keys)?;
     let fields = encrypt_fields(item.fields.as_deref().unwrap_or(&[]), keys)?;
     let data = encrypt_data(&item, None, keys, &mut vec![])?;
+    let sealed = crate::commands::seal_entry(
+        &db,
+        crate::commands::new_entry(
+            &name,
+            &data,
+            &fields,
+            notes.as_deref(),
+            item.folder_id.as_deref(),
+            item.favorite.unwrap_or(false),
+            target.as_ref(),
+        ),
+    )?;
     let written = rbw::actions::add(
         &access_token,
         &refresh_token,
@@ -1038,6 +1050,7 @@ pub fn create() -> anyhow::Result<()> {
         item.folder_id.as_deref(),
         item.favorite.unwrap_or(false),
         target.as_ref(),
+        sealed.as_ref(),
     )?;
     let id = written.1.id.clone();
     print_saved(written, &id)
@@ -1097,6 +1110,17 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
             .filter(|date| !date.trim().is_empty())
             .or(entry.revision_date.as_deref()),
     )?;
+    let sealed = crate::commands::seal_entry(
+        &db,
+        rbw::db::Entry {
+            name: name.clone(),
+            data: data.clone(),
+            fields: fields.clone(),
+            notes: notes.clone(),
+            history: history.clone(),
+            ..entry.clone()
+        },
+    )?;
     let written = rbw::actions::edit(
         &access_token,
         &refresh_token,
@@ -1112,6 +1136,7 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
         entry.key.as_deref(),
         Some(revision_date),
         item.favorite,
+        sealed.as_ref(),
     )?;
     print_saved(written, &entry.id)
 }
@@ -1395,6 +1420,7 @@ mod test {
                 favorite: false,
                 archived: false,
                 read_only: false,
+                blob: None,
             })
             .collect()
     }

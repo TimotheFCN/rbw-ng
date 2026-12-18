@@ -988,6 +988,8 @@ mod tests {
             crate::state::State {
                 priv_key: None,
                 org_keys: None,
+                security_version: 1,
+                views: None,
                 timeout,
                 timeout_duration: std::time::Duration::from_secs(60),
                 sync_timeout,

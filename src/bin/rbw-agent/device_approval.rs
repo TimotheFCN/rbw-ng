@@ -863,14 +863,17 @@ async fn approve(
             .context("missing cached protected key")?,
     )?;
     drop(request);
-    let (keys, org_keys) = rbw::actions::unlock_with_key(
+    let unlocked = rbw::actions::unlock_with_key(
         key,
         db.protected_private_key
             .as_deref()
             .context("missing cached private key")?,
         &db.protected_org_keys,
+        db.account_keys.as_ref(),
+        db.security_version,
     )
     .context("device approval key could not unlock the cached vault")?;
+    let security_version = crate::actions::signed_security_version(&unlocked);
 
     let mut state = state.lock().await;
     // The agent may have stopped the approval since it was last polled.
@@ -898,8 +901,12 @@ async fn approve(
     {
         return Err(expired());
     }
-    state.set_unlocked(keys, org_keys);
+    state.set_unlocked(unlocked);
     state.set_timeout();
+    drop(state);
+    if let Some(security_version) = security_version {
+        crate::actions::store_security_version(security_version).await;
+    }
     Ok(())
 }
 

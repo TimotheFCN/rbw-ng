@@ -78,6 +78,20 @@ It needs Python 3.10+ with `cryptography`. `--bin DIR` runs another build,
 such as `target/release`. Without the raised rate limits, it fails late with
 HTTP 429.
 
+`--v2` also checks accounts with Bitwarden's newer ("V2") account
+encryption. It needs `vaultwarden/server:testing` (CI pins the digest in
+tests.yaml), started as above, and a `cryptography` with ML-DSA, which
+distributions' packages may lack:
+
+```sh
+python3 -m venv /tmp/rbw-venv && /tmp/rbw-venv/bin/pip install 'cryptography>=51'
+/tmp/rbw-venv/bin/python tools/scripting-check --server http://127.0.0.1:8080 --v2
+```
+
+The same Python code writes `src/testdata/v2-account.json`, the V2 account
+that the unit tests read: `tools/v2-fixtures` makes it again, with new keys,
+when the tests need more of it.
+
 When a change touches the command line, its JSON or its error codes, also
 run rbw-desktop's checks against your checkout:
 

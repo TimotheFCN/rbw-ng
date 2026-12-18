@@ -51,14 +51,15 @@ pub fn wrap(
     session_key.extend(std::iter::repeat_n(0, SESSION_KEY_LEN));
     rand::rng().fill_bytes(session_key.data_mut());
     let wrapping_keys = rbw::locked::Keys::new(session_key);
+    // the key's encoding: the same 64 bytes as before for a V1 account
     let wrapped_key = rbw::cipherstring::CipherString::encrypt_symmetric(
         &wrapping_keys,
-        vault_key.as_bytes(),
+        vault_key.to_encoded().data(),
     )
     .context("failed to encrypt the vault key")?;
     Ok((
         rbw::protocol::Secret::new(rbw::base64::encode(
-            wrapping_keys.as_bytes(),
+            wrapping_keys.secret(),
         )),
         Wrapped {
             protected_key_digest: digest(protected_key),
@@ -90,12 +91,10 @@ pub fn unwrap(
     key.extend(decoded.iter().copied());
     zeroize::Zeroize::zeroize(&mut decoded);
     let wrapping_keys = rbw::locked::Keys::new(key);
-    let vault_key =
-        rbw::cipherstring::CipherString::new(&wrapped.wrapped_key)
-            .context("the wrapped vault key is damaged")?
-            .decrypt_locked_symmetric(&wrapping_keys)
-            .context("the session key doesn't open the wrapped vault key")?;
-    Ok(rbw::locked::Keys::new(vault_key))
+    rbw::cipherstring::CipherString::new(&wrapped.wrapped_key)
+        .context("the wrapped vault key is damaged")?
+        .decrypt_key(&wrapping_keys)
+        .context("the session key doesn't open the wrapped vault key")
 }
 
 pub fn load() -> Option<Wrapped> {
@@ -169,11 +168,15 @@ mod test {
 
     #[test]
     fn round_trip() {
-        let key = vault_key();
-        let (session_key, wrapped) = wrap(&key, "2.protected").unwrap();
-        let back = unwrap(&wrapped, &session_key, "2.protected").unwrap();
-        assert_eq!(back.enc_key(), key.enc_key());
-        assert_eq!(back.mac_key(), key.mac_key());
+        // the key of a V1 account, and the COSE key of a V2 one
+        for key in [
+            vault_key(),
+            rbw::locked::Keys::generate(rbw::locked::KeyKind::XAes256Gcm),
+        ] {
+            let (session_key, wrapped) = wrap(&key, "2.protected").unwrap();
+            let back = unwrap(&wrapped, &session_key, "2.protected").unwrap();
+            assert!(back.same_as(&key));
+        }
     }
 
     #[test]

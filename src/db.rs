@@ -35,6 +35,11 @@ pub struct Entry {
     // in a collection this account can only read
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    // The item of a V2 account, sealed as one blob (see blob.rs): its name,
+    // data, fields, notes and history above are then empty, and its data
+    // only says its type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
 }
 
 impl Entry {
@@ -119,6 +124,250 @@ impl Entry {
             } => values.push(private_key.as_deref()),
         }
         values.into_iter().flatten().collect()
+    }
+
+    // Wipes the values that map_values maps, of an entry that holds them
+    // in plaintext (see PlainEntry).
+    pub fn wipe_values(&mut self) {
+        use zeroize::Zeroize as _;
+
+        self.name.zeroize();
+        self.notes.zeroize();
+        match &mut self.data {
+            EntryData::Login {
+                username,
+                password,
+                totp,
+                uris,
+            } => {
+                for value in [username, password, totp] {
+                    value.zeroize();
+                }
+                for uri in uris {
+                    uri.uri.zeroize();
+                }
+            }
+            EntryData::Card {
+                cardholder_name,
+                number,
+                brand,
+                exp_month,
+                exp_year,
+                code,
+            } => {
+                for value in [
+                    cardholder_name,
+                    number,
+                    brand,
+                    exp_month,
+                    exp_year,
+                    code,
+                ] {
+                    value.zeroize();
+                }
+            }
+            EntryData::Identity {
+                title,
+                first_name,
+                middle_name,
+                last_name,
+                address1,
+                address2,
+                address3,
+                city,
+                state,
+                postal_code,
+                country,
+                phone,
+                email,
+                ssn,
+                license_number,
+                passport_number,
+                username,
+            } => {
+                for value in [
+                    title,
+                    first_name,
+                    middle_name,
+                    last_name,
+                    address1,
+                    address2,
+                    address3,
+                    city,
+                    state,
+                    postal_code,
+                    country,
+                    phone,
+                    email,
+                    ssn,
+                    license_number,
+                    passport_number,
+                    username,
+                ] {
+                    value.zeroize();
+                }
+            }
+            EntryData::SecureNote => {}
+            EntryData::SshKey {
+                private_key,
+                public_key,
+                fingerprint,
+            } => {
+                for value in [private_key, public_key, fingerprint] {
+                    value.zeroize();
+                }
+            }
+        }
+        for field in &mut self.fields {
+            field.name.zeroize();
+            field.value.zeroize();
+        }
+        for entry in &mut self.history {
+            entry.password.zeroize();
+        }
+    }
+
+    // The entry with each of its encrypted values replaced by
+    // `f(path, value)`, where the path names the value within the entry,
+    // such as "name", "data.password", "fields.0.value" or "history.1". A
+    // URI's checksum is left out: it goes with an encrypted URI.
+    pub fn map_values<E>(
+        &self,
+        mut f: impl FnMut(&str, &str) -> std::result::Result<String, E>,
+    ) -> std::result::Result<Self, E> {
+        let mut opt = |path: &str, value: &Option<String>| {
+            value.as_deref().map(|value| f(path, value)).transpose()
+        };
+        let data = match &self.data {
+            EntryData::Login {
+                username,
+                password,
+                totp,
+                uris,
+            } => EntryData::Login {
+                username: opt("data.username", username)?,
+                password: opt("data.password", password)?,
+                totp: opt("data.totp", totp)?,
+                uris: uris
+                    .iter()
+                    .enumerate()
+                    .map(|(i, uri)| {
+                        Ok(Uri {
+                            uri: opt(
+                                &format!("data.uris.{i}"),
+                                &Some(uri.uri.clone()),
+                            )?
+                            .unwrap_or_default(),
+                            match_type: uri.match_type,
+                            uri_checksum: None,
+                        })
+                    })
+                    .collect::<std::result::Result<_, E>>()?,
+            },
+            EntryData::Card {
+                cardholder_name,
+                number,
+                brand,
+                exp_month,
+                exp_year,
+                code,
+            } => EntryData::Card {
+                cardholder_name: opt(
+                    "data.cardholder_name",
+                    cardholder_name,
+                )?,
+                number: opt("data.number", number)?,
+                brand: opt("data.brand", brand)?,
+                exp_month: opt("data.exp_month", exp_month)?,
+                exp_year: opt("data.exp_year", exp_year)?,
+                code: opt("data.code", code)?,
+            },
+            EntryData::Identity {
+                title,
+                first_name,
+                middle_name,
+                last_name,
+                address1,
+                address2,
+                address3,
+                city,
+                state,
+                postal_code,
+                country,
+                phone,
+                email,
+                ssn,
+                license_number,
+                passport_number,
+                username,
+            } => EntryData::Identity {
+                title: opt("data.title", title)?,
+                first_name: opt("data.first_name", first_name)?,
+                middle_name: opt("data.middle_name", middle_name)?,
+                last_name: opt("data.last_name", last_name)?,
+                address1: opt("data.address1", address1)?,
+                address2: opt("data.address2", address2)?,
+                address3: opt("data.address3", address3)?,
+                city: opt("data.city", city)?,
+                state: opt("data.state", state)?,
+                postal_code: opt("data.postal_code", postal_code)?,
+                country: opt("data.country", country)?,
+                phone: opt("data.phone", phone)?,
+                email: opt("data.email", email)?,
+                ssn: opt("data.ssn", ssn)?,
+                license_number: opt("data.license_number", license_number)?,
+                passport_number: opt(
+                    "data.passport_number",
+                    passport_number,
+                )?,
+                username: opt("data.username", username)?,
+            },
+            EntryData::SecureNote => EntryData::SecureNote,
+            EntryData::SshKey {
+                private_key,
+                public_key,
+                fingerprint,
+            } => EntryData::SshKey {
+                private_key: opt("data.private_key", private_key)?,
+                public_key: opt("data.public_key", public_key)?,
+                fingerprint: opt("data.fingerprint", fingerprint)?,
+            },
+        };
+        let fields = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                Ok(Field {
+                    name: opt(&format!("fields.{i}.name"), &field.name)?,
+                    value: opt(&format!("fields.{i}.value"), &field.value)?,
+                    ..field.clone()
+                })
+            })
+            .collect::<std::result::Result<_, E>>()?;
+        let history = self
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                Ok(HistoryEntry {
+                    last_used_date: entry.last_used_date.clone(),
+                    password: opt(
+                        &format!("history.{i}"),
+                        &Some(entry.password.clone()),
+                    )?
+                    .unwrap_or_default(),
+                })
+            })
+            .collect::<std::result::Result<_, E>>()?;
+        Ok(Self {
+            name: opt("name", &Some(self.name.clone()))?.unwrap_or_default(),
+            notes: opt("notes", &self.notes)?,
+            data,
+            fields,
+            history,
+            ..self.clone()
+        })
     }
 }
 
@@ -323,6 +572,24 @@ pub struct Collection {
     pub manage: bool,
 }
 
+// An entry whose values are in plaintext, as an opened sealed item gives
+// them (see blob::Content::to_entry), wiped when it is dropped.
+pub struct PlainEntry(pub Entry);
+
+impl std::ops::Deref for PlainEntry {
+    type Target = Entry;
+
+    fn deref(&self) -> &Entry {
+        &self.0
+    }
+}
+
+impl Drop for PlainEntry {
+    fn drop(&mut self) {
+        self.0.wipe_values();
+    }
+}
+
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, Eq, PartialEq,
 )]
@@ -343,6 +610,16 @@ pub struct Db {
     pub protected_key: Option<String>,
     pub protected_private_key: Option<String>,
     pub protected_org_keys: std::collections::HashMap<String, String>,
+    // the signed keys of a V2 account; V1 accounts have none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_keys: Option<AccountKeys>,
+    // the highest security version that the account's signed security
+    // state had when it unlocked here. A server could serve older keys and
+    // an older signed state again, which still verify; rbw refuses them
+    // (see actions::unlock_with_key). Accounts that never unlocked here as
+    // V2 have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_version: Option<u64>,
 
     pub user_id: Option<String>,
 
@@ -366,6 +643,20 @@ pub struct Db {
     // trust the entries' reprompt flags without syncing first
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reprompt_mac: Option<String>,
+}
+
+// What a V2 account signs with its ML-DSA key, which its account key
+// encrypts.
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq,
+)]
+pub struct AccountKeys {
+    // the signing key: a type 7 cipherstring of a COSE key
+    pub wrapped_signing_key: String,
+    // the account's public key, signed (base64 COSE_Sign1)
+    pub signed_public_key: String,
+    // the account's security state, signed (base64 COSE_Sign1)
+    pub security_state: String,
 }
 
 // The beginning of the db: whether the account is logged in and when the
@@ -610,6 +901,7 @@ mod tests {
             favorite: false,
             archived: false,
             read_only: false,
+            blob: None,
         });
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), serde_json::to_string(&db).unwrap())

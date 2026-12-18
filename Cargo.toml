@@ -21,6 +21,7 @@ name = "rbw"
 
 [dependencies]
 aes = "0.8.4"
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 anyhow = "1.0.100"
 argon2 = "0.5.3"
 arrayvec = "0.7.6"
@@ -30,13 +31,18 @@ base32 = "0.5.1"
 base64 = "0.22.1"
 block-padding = "0.3.3"
 cbc = { version = "0.1.2", features = ["alloc", "std"] }
+ciborium = "0.2.2"
 clap_complete = "4.5.62"
 clap = { version = "4.5.53", features = ["wrap_help", "derive"] }
 clap_complete_nushell = "4.5.10"
 clap_complete_fig = "4.5.2"
+coset = "0.4.2"
 daemonize = "0.5.0"
 directories = "6.0.0"
 env_logger = "0.11.8"
+fips204 = { version = "0.5.1", default-features = false, features = [
+    "ml-dsa-44",
+] }
 futures = "0.3.31"
 futures-channel = "0.3.31"
 futures-util = "0.3.31"
@@ -77,6 +83,7 @@ sha1 = "0.10.6"
 sha2 = "0.10.9"
 signature = "2.2.0"
 ssh-agent-lib = "0.5.1"
+subtle = "2.6.1"
 tempfile = "3.24.0"
 terminal_size = "0.4.3"
 textwrap = "0.16.2"
@@ -115,6 +122,10 @@ objc2-local-authentication = { version = "0.3.2", default-features = false, feat
     "LAError",
 ] }
 security-framework = { version = "3.5.1", features = ["OSX_10_13"] }
+
+[dev-dependencies]
+# the accumulated XAES-256-GCM test vector of C2SP
+sha3 = "0.10.9"
 
 [features]
 default = ["clipboard"]

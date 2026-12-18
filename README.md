@@ -133,8 +133,10 @@ The code is in three parts:
 * `src/bin/rbw-agent` is the agent. It holds the keys, talks to the server,
   syncs, and runs the SSH agent and the Touch ID prompts.
 * `src/` holds the library both share: the API client (`api.rs`), the
-  encryption (`cipherstring.rs`, `identity.rs`), the local database (`db.rs`),
-  the configuration (`config.rs`) and the agent protocol (`protocol.rs`).
+  encryption (`cipherstring.rs`, `identity.rs`, and for Bitwarden's newer
+  account encryption `cose.rs`, `xaes.rs` and `blob.rs`), the local
+  database (`db.rs`), the configuration (`config.rs`) and the agent protocol
+  (`protocol.rs`).
 
 To try a development build without touching your own vault and agent, use a
 separate profile. `rbw` starts the `rbw-agent` beside it, so

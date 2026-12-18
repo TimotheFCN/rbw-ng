@@ -322,11 +322,13 @@ pub async fn unlock_with(
     let memory = db.memory;
     let parallelism = db.parallelism;
     let org_keys = db.protected_org_keys.clone();
+    let account_keys = db.account_keys.clone();
+    let security_version = db.security_version;
     let email = account.email.clone();
     let master_password = password(typed_password);
     let derive_key = protected_key.clone();
     // the key derivation takes a moment, so keep it off the event loop
-    let (keys, org_keys) = tokio::task::spawn_blocking(move || {
+    let unlocked = tokio::task::spawn_blocking(move || {
         rbw::actions::unlock(
             &email,
             &master_password,
@@ -337,6 +339,8 @@ pub async fn unlock_with(
             &derive_key,
             &private_key,
             &org_keys,
+            account_keys.as_ref(),
+            security_version,
         )
     })
     .await
@@ -347,13 +351,8 @@ pub async fn unlock_with(
         }
         e => anyhow::Error::new(e).context("failed to unlock database"),
     })?;
-    crate::actions::unlock_success(
-        state.clone(),
-        keys,
-        org_keys,
-        &protected_key,
-    )
-    .await?;
+    crate::actions::unlock_success(state.clone(), unlocked, &protected_key)
+        .await?;
     let session = new_session(&state, session).await?;
     respond(sock, session).await
 }
@@ -411,14 +410,21 @@ pub async fn unlock_session(
     let vault_key =
         crate::session::unwrap(&wrapped, session_key, protected_key)
             .map_err(|_| invalid())?;
-    let (keys, org_keys) = rbw::actions::unlock_with_key(
+    let unlocked = rbw::actions::unlock_with_key(
         vault_key,
         private_key,
         &db.protected_org_keys,
+        db.account_keys.as_ref(),
+        db.security_version,
     )
-    .map_err(|_| invalid())?;
-    crate::actions::unlock_success(state, keys, org_keys, protected_key)
-        .await?;
+    .map_err(|e| match e {
+        // the account's keys, not the session, are at fault
+        e @ rbw::error::Error::InvalidSignature { .. } => {
+            anyhow::Error::new(e).context("failed to unlock database")
+        }
+        _ => invalid(),
+    })?;
+    crate::actions::unlock_success(state, unlocked, protected_key).await?;
     sock.send(&rbw::protocol::Response::Ack).await
 }
 

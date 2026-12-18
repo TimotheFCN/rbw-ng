@@ -64,7 +64,7 @@ jobs:
           shellcheck packaging/*.sh packaging/*/*.sh \
             tools/check-macos tools/generate_wordlist tools/release
           python3 -I -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' \
-            tools/scripting-check
+            tools/scripting-check tools/v2-fixtures
 
   # rbw driven the way a program drives it, against a real Vaultwarden.
   scripting-check:
@@ -90,8 +90,26 @@ jobs:
         env:
           SERVER: ${{ steps.vaultwarden.outputs.url }}
           PYTHONDONTWRITEBYTECODE: 1
+      # V2 accounts (Bitwarden's newer account encryption): Vaultwarden has
+      # them in its testing image only, and the check signs their keys with
+      # ML-DSA, which Ubuntu's python3-cryptography lacks
+      - id: vaultwarden-v2
+        uses: ./.github/actions/vaultwarden
+        with:
+          image: vaultwarden/server:testing@sha256:02ac4cc517737e27e5d3d6480b8240e65884b3809f74e32bf1cdb7b1503c51e9
+          name: vaultwarden-v2
+          port: "8081"
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q cryptography==51.0.1
+          "$RUNNER_TEMP/venv/bin/python" tools/scripting-check --server "$SERVER" --v2
+        env:
+          SERVER: ${{ steps.vaultwarden-v2.outputs.url }}
+          PYTHONDONTWRITEBYTECODE: 1
       - if: failure()
-        run: docker logs vaultwarden 2>&1 | tail -100
+        run: |
+          docker logs vaultwarden 2>&1 | tail -100
+          docker logs vaultwarden-v2 2>&1 | tail -100 || true
 
   linux-musl:
     runs-on: ubuntu-24.04

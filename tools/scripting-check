@@ -15,6 +15,11 @@ It runs the debug build in target/debug; `--bin DIR` runs the `rbw` and
 The server must allow sign-ups (Vaultwarden with SIGNUPS_ALLOWED=true): the
 check creates throwaway accounts. Needs Python 3.10+ and the `cryptography`
 package.
+
+`--v2` also checks V2 accounts (Bitwarden's newer account encryption), which
+needs a server that has them, such as vaultwarden/server:testing, and a
+`cryptography` with ML-DSA, such as 51 from PyPI (`pip install
+'cryptography>=51'`); the one of a distribution may lack it.
 """
 
 import argparse
@@ -30,6 +35,8 @@ import time
 import urllib.request
 
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "debug")
+# the version of the official clients that rbw-ng says it is
+CLIENT_VERSION = "2026.11.1"
 
 def b64(data):
     return base64.b64encode(data).decode()
@@ -154,6 +161,8 @@ hR+hluo6BxMgeaE3LFX2AAAACHRlc3RAcmJ3AQIDBAU=
 -----END OPENSSH PRIVATE KEY-----
 """
 SSH_FINGERPRINT = "SHA256:82tRvuz0hLHtR5dkHl65L2UtySKaBT2BHA254wi5bkc"
+SSH_PUBLIC_KEY = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILgM5Vr6Sfwdm7tc+hKKkWr6hR+hluo6BxMgeaE3LFX2"
+                  " test@rbw")
 
 
 def kinds(rbw, quiet):
@@ -844,7 +853,10 @@ def api(server, email, password, device=None):
         "scope": "api offline_access", "client_id": "cli", "deviceType": "8",
         "deviceIdentifier": device or str(uuid.uuid4()), "deviceName": "embedded-host-sim",
     }).encode()
-    request = urllib.request.Request(server.rstrip("/") + "/identity/connect/token", data=form)
+    # servers refuse V2 accounts to clients that don't say their version
+    version = {"Bitwarden-Client-Version": CLIENT_VERSION}
+    request = urllib.request.Request(server.rstrip("/") + "/identity/connect/token",
+                                     data=form, headers=version)
     with urllib.request.urlopen(request) as response:
         access_token = json.loads(response.read())["access_token"]
 
@@ -853,7 +865,7 @@ def api(server, email, password, device=None):
             server.rstrip("/") + path,
             data=None if body is None else json.dumps(body).encode(),
             headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {access_token}"},
+                     "Authorization": f"Bearer {access_token}", **version},
             method=method)
         with urllib.request.urlopen(request) as response:
             answer = response.read()
@@ -887,7 +899,8 @@ def enable_authenticator(server, email, password):
 
 
 def cbor(value):
-    """The CBOR of ints, byte and text strings and maps, as WebAuthn needs."""
+    """The CBOR of ints, byte and text strings, lists, maps, booleans and
+    None, as WebAuthn and V2 accounts need."""
     import struct
 
     def head(major, n):
@@ -895,14 +908,338 @@ def cbor(value):
             return bytes([major << 5 | n])
         if n < 256:
             return bytes([major << 5 | 24, n])
-        return bytes([major << 5 | 25]) + struct.pack(">H", n)
+        if n < 65536:
+            return bytes([major << 5 | 25]) + struct.pack(">H", n)
+        if n < 2**32:
+            return bytes([major << 5 | 26]) + struct.pack(">I", n)
+        return bytes([major << 5 | 27]) + struct.pack(">Q", n)
+    if value is None:
+        return b"\xf6"
+    if isinstance(value, bool):
+        return b"\xf5" if value else b"\xf4"
     if isinstance(value, int):
         return head(0, value) if value >= 0 else head(1, -1 - value)
     if isinstance(value, bytes):
         return head(2, len(value)) + value
     if isinstance(value, str):
         return head(3, len(value.encode())) + value.encode()
+    if isinstance(value, list):
+        return head(4, len(value)) + b"".join(cbor(v) for v in value)
     return head(5, len(value)) + b"".join(cbor(k) + cbor(v) for k, v in value.items())
+
+
+def uncbor(data):
+    """The value of CBOR data, which must hold one value and no more."""
+    import struct
+
+    def item(at):
+        major, info = data[at] >> 5, data[at] & 31
+        at += 1
+        if info < 24:
+            n = info
+        elif info in (24, 25, 26, 27):
+            size = 1 << (info - 24)
+            if major == 7:
+                fmt = {2: ">e", 4: ">f", 8: ">d"}[size]
+                return struct.unpack(fmt, data[at:at + size])[0], at + size
+            n = int.from_bytes(data[at:at + size], "big")
+            at += size
+        else:
+            raise ValueError("indefinite or reserved CBOR")
+        if major == 0:
+            return n, at
+        if major == 1:
+            return -1 - n, at
+        if major in (2, 3):
+            raw = data[at:at + n]
+            if len(raw) != n:
+                raise ValueError("truncated CBOR")
+            return (raw if major == 2 else raw.decode()), at + n
+        if major == 4:
+            values = []
+            for _ in range(n):
+                value, at = item(at)
+                values.append(value)
+            return values, at
+        if major == 5:
+            values = {}
+            for _ in range(n):
+                key, at = item(at)
+                values[key], at = item(at)
+            return values, at
+        if major == 6:
+            return item(at)
+        return {20: False, 21: True, 22: None}[n], at
+
+    value, at = item(0)
+    if at != len(data):
+        raise ValueError("trailing CBOR")
+    return value
+
+
+# V2 accounts: Bitwarden's newer account encryption, written here from its
+# description, apart from rbw-ng's own code. The account key is a COSE
+# XAES-256-GCM key; values are COSE_Encrypt0 messages ("7." cipherstrings);
+# items are sealed as one CBOR document; and the account signs its public
+# key and security state with ML-DSA-44.
+XAES_256_GCM = -70010
+A256GCM = 3
+ML_DSA_44 = -48
+CONTENT_UTF8 = "application/x.bitwarden.utf8-padded"
+CONTENT_CBOR = "application/x.bitwarden.cbor-padded"
+CONTENT_LEGACY_KEY = "application/x.bitwarden.legacy-key"
+CONTENT_COSE_KEY = 101
+CONTENT_PKCS8 = 284
+CONTENT_FORMAT_CBOR = 60
+
+
+def xaes_gcm(key, nonce):
+    """XAES-256-GCM (c2sp.org/XAES-256-GCM): the AES-256-GCM key and the
+    12-byte nonce that a key and a 24-byte nonce derive."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    aes = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    l = int.from_bytes(aes.update(bytes(16)), "big")
+    k1 = ((l << 1) ^ (0x87 if l >> 127 else 0)) & ((1 << 128) - 1)
+    k1 = k1.to_bytes(16, "big")
+    xor = lambda a, b: bytes(x ^ y for x, y in zip(a, b))
+    derived = b"".join(aes.update(xor(bytes([0, i]) + b"X\x00" + nonce[:12], k1))
+                       for i in (1, 2))
+    return AESGCM(derived), nonce[12:]
+
+
+def pad(data, minimum):
+    """Bitwarden's padding: n bytes of value n, at least one."""
+    n = max(minimum - len(data), 1)
+    return data + bytes([n]) * n
+
+
+def unpad(data):
+    n = data[-1]
+    if n == 0 or n > len(data) or data[-n:] != bytes([n]) * n:
+        raise ValueError("bad padding")
+    return data[:-n]
+
+
+class Key:
+    """A symmetric key: a 64-byte one (AES-256-CBC-HMAC), or a COSE
+    XAES-256-GCM or AES-256-GCM key with its key id."""
+
+    def __init__(self, secret, alg=None, kid=None):
+        import hashlib
+
+        self.secret, self.alg = secret, alg
+        # a 64-byte key's id is the start of its COSE key's thumbprint
+        self.kid = kid or hashlib.sha256(
+            bytes.fromhex("a201042058") + bytes([64]) + secret).digest()[:16]
+
+    @classmethod
+    def new(cls, alg=None):
+        if alg is None:
+            return cls(secrets.token_bytes(64))
+        return cls(secrets.token_bytes(32), alg, secrets.token_bytes(16))
+
+    def cose(self):
+        ops = [3, 4, 5, 6] if self.alg == XAES_256_GCM else [4]
+        return cbor({1: 4, 2: self.kid, 3: self.alg, 4: ops, -1: self.secret})
+
+    def encoded(self):
+        """As a wrapped key holds it: 64 bytes, or a padded COSE key."""
+        return self.secret if self.alg is None else pad(self.cose(), 65)
+
+    @classmethod
+    def decoded(cls, data):
+        if len(data) == 64:
+            return cls(data)
+        key = uncbor(unpad(data) if len(data) > 64 else data)
+        assert key[1] == 4, key
+        return cls(key[-1], key[3], key[2])
+
+
+def encrypt0(key, content_type, plaintext, extra=None):
+    """A COSE_Encrypt0 message with an XAES-256-GCM or AES-256-GCM key."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    protected = cbor({1: key.alg, 3: content_type, 4: key.kid, **(extra or {})})
+    aad = cbor(["Encrypt0", protected, b""])
+    if key.alg == XAES_256_GCM:
+        iv = secrets.token_bytes(24)
+        aead, nonce = xaes_gcm(key.secret, iv)
+    else:
+        iv = nonce = secrets.token_bytes(12)
+        aead = AESGCM(key.secret)
+    return cbor([protected, {5: iv}, aead.encrypt(nonce, plaintext, aad)])
+
+
+def decrypt0(key, message):
+    """The protected header and the plaintext of a COSE_Encrypt0 message."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    protected_bytes, unprotected, ciphertext = uncbor(message)
+    protected = uncbor(protected_bytes)
+    assert protected[1] == key.alg and protected[4] == key.kid, protected
+    aad = cbor(["Encrypt0", protected_bytes, b""])
+    iv = unprotected[5]
+    if key.alg == XAES_256_GCM:
+        aead, nonce = xaes_gcm(key.secret, iv)
+    else:
+        aead, nonce = AESGCM(key.secret), iv
+    return protected, aead.decrypt(nonce, ciphertext, aad)
+
+
+def seal(key, text):
+    """A value as Bitwarden's clients encrypt it with the key."""
+    if key.alg is None:
+        return encrypt(key.secret[:32], key.secret[32:], text.encode())
+    plaintext = pad(text.encode(), 32 * (1 + len(text.encode()) // 32))
+    return "7." + b64(encrypt0(key, CONTENT_UTF8, plaintext))
+
+
+def unseal(key, cipherstring):
+    if cipherstring.startswith("2."):
+        return decrypt(key.secret[:32], key.secret[32:], cipherstring).decode()
+    protected, plaintext = decrypt0(key, base64.b64decode(cipherstring[2:]))
+    assert protected[3] == CONTENT_UTF8, protected
+    return unpad(plaintext).decode()
+
+
+def wrap(wrapper, key):
+    """A key that another key encrypts, as Bitwarden's clients wrap it."""
+    if wrapper.alg is None:
+        return encrypt(wrapper.secret[:32], wrapper.secret[32:], key.encoded())
+    if key.alg is None:
+        return "7." + b64(encrypt0(wrapper, CONTENT_LEGACY_KEY, key.secret))
+    return "7." + b64(encrypt0(wrapper, CONTENT_COSE_KEY, key.cose()))
+
+
+def unwrap(wrapper, cipherstring):
+    if cipherstring.startswith("2."):
+        return Key.decoded(decrypt(wrapper.secret[:32], wrapper.secret[32:], cipherstring))
+    protected, plaintext = decrypt0(wrapper, base64.b64decode(cipherstring[2:]))
+    assert protected[3] in (CONTENT_LEGACY_KEY, CONTENT_COSE_KEY), protected
+    return Key.decoded(plaintext)
+
+
+def sign1(seed, namespace, payload):
+    """A COSE_Sign1 object that the ML-DSA-44 signing key `seed` signs."""
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+
+    protected = cbor({1: ML_DSA_44, 3: CONTENT_FORMAT_CBOR, -80000: namespace})
+    signature = mldsa.MLDSA44PrivateKey.from_seed_bytes(seed).sign(
+        cbor(["Signature1", protected, b"", payload]))
+    return b64(cbor([protected, {}, payload, signature]))
+
+
+def signed_keys(user_key, public_der, security_version, seed=None):
+    """The signature key pair of a V2 account, its public key signed with it
+    and its security state, as the accountKeys of its profile has them."""
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+
+    seed = seed or secrets.token_bytes(32)
+    verifying = mldsa.MLDSA44PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    kid = secrets.token_bytes(16)
+    signing_key = cbor({1: 7, 2: kid, 3: ML_DSA_44, 4: [1], -1: verifying, -2: seed})
+    verifying_key = cbor({1: 7, 2: kid, 3: ML_DSA_44, 4: [2], -1: verifying})
+    return {
+        "signatureKeyPair": {
+            "signatureAlgorithm": "mldsa44",
+            "wrappedSigningKey": "7." + b64(encrypt0(user_key, CONTENT_COSE_KEY, signing_key)),
+            "verifyingKey": b64(verifying_key),
+        },
+        "signedPublicKey": sign1(seed, 1, cbor(
+            {"algorithm": 0, "contentFormat": 0, "publicKey": public_der})),
+        "securityState": {
+            "securityState": sign1(seed, 2, cbor({"version": security_version})),
+            "securityVersion": security_version,
+        },
+    }
+
+
+def register_v2(server, email, password, security_version=2):
+    """Creates a V2 account the way the official clients do; returns its
+    account key."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+    iterations = 600_000
+    master_key = PBKDF2HMAC(
+        hashes.SHA256(), 32, email.lower().encode(), iterations
+    ).derive(password.encode())
+    master_hash = PBKDF2HMAC(hashes.SHA256(), 32, password.encode(), 1).derive(
+        master_key
+    )
+    user_key = Key.new(XAES_256_GCM)
+    public_der, private_der = rsa_keys()
+    wrapped_private = "7." + b64(encrypt0(user_key, CONTENT_PKCS8, private_der))
+    keys = signed_keys(user_key, public_der, security_version)
+
+    def post(path, body):
+        request = urllib.request.Request(
+            server.rstrip("/") + path,
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request) as response:
+            return response.read().decode()
+
+    kdf = {"kdfType": 0, "iterations": iterations, "memory": None, "parallelism": None}
+    token = post("/identity/accounts/register/send-verification-email",
+                 {"email": email, "name": "rbw-ng demo",
+                  "receiveMarketingEmails": False}).strip().strip('"')
+    post("/identity/accounts/register/finish", {
+        "email": email,
+        "emailVerificationToken": token,
+        "masterPasswordHint": None,
+        "masterPasswordAuthentication": {
+            "kdf": kdf, "salt": email.lower(),
+            "masterPasswordAuthenticationHash": b64(master_hash),
+        },
+        "masterPasswordUnlock": {
+            "kdf": kdf, "salt": email.lower(),
+            "masterKeyWrappedUserKey": encrypt(*stretched_key(email, password),
+                                               user_key.encoded()),
+            "containedKeyId": user_key.kid.hex(),
+        },
+        "accountKeys": {
+            "userKeyEncryptedAccountPrivateKey": wrapped_private,
+            "accountPublicKey": b64(public_der),
+            "publicKeyEncryptionKeyPair": {
+                "wrappedPrivateKey": wrapped_private,
+                "publicKey": b64(public_der),
+                "signedPublicKey": keys["signedPublicKey"],
+            },
+            "signatureKeyPair": keys["signatureKeyPair"],
+            "securityState": keys["securityState"],
+        },
+    })
+    return user_key, public_der
+
+
+def sealed_item(item_key, content):
+    """A cipher's `data` once its content is sealed, as Bitwarden's clients
+    seal items: with a new content key, which the item key wraps."""
+    cek = Key.new(A256GCM)
+    envelope = encrypt0(cek, CONTENT_CBOR,
+                        pad(cbor({"version": "1", "content": content}), 64),
+                        {-80002: 2, -80001: 1})
+    return json.dumps({"format_version": 1, "wrapped_cek": wrap(item_key, cek),
+                       "envelope": b64(envelope)})
+
+
+def opened_item(item_key, data):
+    """The content of a cipher's `data`, checked as Bitwarden's clients
+    would."""
+    data = json.loads(data)
+    assert data["format_version"] == 1, data
+    cek = unwrap(item_key, data["wrapped_cek"])
+    assert cek.alg == A256GCM, cek.alg
+    protected, plaintext = decrypt0(cek, base64.b64decode(data["envelope"]))
+    assert protected[3] == CONTENT_CBOR and protected.get(-80002, 2) == 2 \
+        and protected.get(-80001, 1) == 1, protected
+    document = uncbor(unpad(plaintext))
+    assert document["version"] == "1", document
+    return document["content"]
 
 
 def enable_webauthn(server, email, password):
@@ -1220,6 +1557,393 @@ def scenario(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def v2_vault(server, email, password, user_key):
+    """Items of a V2 account as the official clients write them: sealed,
+    with and without keys of their own; older ones that aren't sealed;
+    reprompt; an item of a type rbw-ng doesn't show; a folder. Returns a
+    function that calls the API, and the ids by name."""
+    call, _ = api(server, email, password)
+    user_id = call("/api/accounts/profile")["id"]
+    folder = call("/api/folders", {"name": seal(user_key, "Work")})["id"]
+    ids = {"folder": folder}
+
+    def sealed(name, ty, type_data, item_key=None, reprompt=0, **content):
+        body = {"type": ty, "name": None, "encryptedFor": user_id, "reprompt": reprompt,
+                "key": wrap(user_key, item_key) if item_key else None,
+                "data": sealed_item(item_key or user_key, {
+                    "name": name, "notes": content.pop("notes", None),
+                    "typeData": type_data, **content})}
+        if content.pop("folder", False):
+            body["folderId"] = folder
+        ids[name] = call("/api/ciphers", body)["id"]
+
+    login = {"type": "login", "username": "octo", "password": "sealed-password",
+             "passwordRevisionDate": "2025-01-01T00:00:00Z",
+             "uris": [{"uri": "https://github.com", "match": 1},
+                      {"uri": "https://gist.github.com", "match": None}],
+             "totp": "JBSWY3DPEHPK3PXP", "autofillOnPageLoad": True,
+             "httpAuthenticationEnabled": False,
+             "fido2Credentials": [{
+                 "credentialId": "cred", "keyType": "public-key", "keyAlgorithm": "ECDSA",
+                 "keyCurve": "P-256", "keyValue": "key-value", "rpId": "github.com",
+                 "userHandle": "handle", "userName": "octo", "counter": 3,
+                 "rpName": "GitHub", "userDisplayName": "Octo", "discoverable": True,
+                 "creationDate": "2025-01-01T00:00:00Z"}],
+             "laterSetting": "kept"}
+    sealed("Sealed login", 1, login, item_key=Key.new(), notes="sealed notes", folder=True,
+           fields=[{"name": "pin", "value": "1234", "type": 1, "linkedId": None},
+                   {"name": "user", "value": None, "type": 3, "linkedId": 100}],
+           passwordHistory=[{"password": "older-password",
+                             "lastUsedDate": "2024-06-01T00:00:00Z"}],
+           laterContent={"kept": True})
+    # with the account key in place of its own
+    sealed("Keyless note", 2, {"type": "secureNote", "secureNoteType": 0},
+           notes="keyless notes")
+    sealed("Bank", 1, {"type": "login", "username": "me", "password": "bank-password",
+                       "passwordRevisionDate": None, "totp": "JBSWY3DPEHPK3PXP",
+                       "autofillOnPageLoad": None},
+           item_key=Key.new(), reprompt=1)
+    common = {"item_key": Key.new(), "reprompt": 1,
+              "fields": [{"name": "PIN", "value": "pin", "type": 0, "linkedId": None}]}
+    sealed("Protected card", 3, {"type": "card", "cardholderName": "Alex Martin",
+                                 "expMonth": "09", "expYear": "2029", "code": "123",
+                                 "brand": "Visa", "number": "4111111111111111"},
+           notes="card notes", **common)
+    sealed("Protected identity", 4, {
+        "type": "identity", "title": "Mx", "firstName": "Alex", "middleName": None,
+        "lastName": "Martin", "address1": "1 rue de la Paix", "address2": None,
+        "address3": None, "city": "Lyon", "state": None, "postalCode": None,
+        "country": None, "company": "Acme", "email": "alex@example.com",
+        "phone": None, "ssn": "1 23 45", "username": None,
+        "passportNumber": "19AB12345", "licenseNumber": None}, notes="identity notes",
+           **common)
+    sealed("Protected note", 2, {"type": "secureNote", "secureNoteType": 0},
+           notes="note notes", **common)
+    sealed("Protected ssh key", 5, {"type": "sshKey", "privateKey": SSH_PRIVATE_KEY,
+                                    "publicKey": "ssh-ed25519 AAAA",
+                                    "fingerprint": SSH_FINGERPRINT},
+           notes="ssh key notes", **common)
+    sealed("Deploy key", 5, {
+        "type": "sshKey", "privateKey": SSH_PRIVATE_KEY,
+        "publicKey": SSH_PUBLIC_KEY, "fingerprint": SSH_FINGERPRINT}, item_key=Key.new())
+    sealed("Passport", 8, {"type": "passport", "surname": "Martin"}, item_key=Key.new())
+
+    # not sealed: with a key of its own and a passkey, or with the account's
+    old_key = Key.new()
+    old = lambda text: seal(old_key, text)
+    ids["Old login"] = call("/api/ciphers", {
+        "type": 1, "key": wrap(user_key, old_key), "encryptedFor": user_id,
+        "name": old("Old login"), "notes": old("old notes"),
+        "fields": [{"type": 0, "name": old("f"), "value": old("v")}],
+        "login": {"username": old("old-user"), "password": old("old-password"),
+                  "autofillOnPageLoad": True,
+                  "passwordRevisionDate": "2024-01-01T00:00:00.000Z",
+                  "uris": [{"uri": old("https://old.example"), "match": 2}],
+                  "fido2Credentials": [{
+                      "credentialId": old("old-cred"), "keyType": old("public-key"),
+                      "keyAlgorithm": old("ECDSA"), "keyCurve": old("P-256"),
+                      "keyValue": old("old-key-value"), "rpId": old("old.example"),
+                      "userHandle": old("old-handle"), "userName": old("old-user"),
+                      "counter": old("7"), "rpName": old("Old"),
+                      "userDisplayName": old("Old User"), "discoverable": old("true"),
+                      "creationDate": "2024-01-01T00:00:00.000Z"}]},
+    })["id"]
+    ids["Account key login"] = call("/api/ciphers", {
+        "type": 1, "encryptedFor": user_id, "name": seal(user_key, "Account key login"),
+        "login": {"username": seal(user_key, "acct-user"),
+                  "password": seal(user_key, "acct-password")},
+    })["id"]
+    return call, ids
+
+
+def server_item(call, user_key, cipher_id):
+    """A cipher as the server has it and its content, opened apart from
+    rbw-ng."""
+    cipher = call(f"/api/ciphers/{cipher_id}")
+    item_key = unwrap(user_key, cipher["key"]) if cipher.get("key") else user_key
+    if not cipher.get("data") or "format_version" not in cipher["data"]:
+        return cipher, None
+    return cipher, opened_item(item_key, cipher["data"])
+
+
+def v2_reprompt_attacks(rbw, quiet, password, user_key, bank_id, note_id):
+    """What another program of the same user can try with the agent's
+    socket and the local copy of the vault, against a sealed entry that
+    asks for the master password again."""
+    path, db = local_vault(rbw)
+    bank = next(entry for entry in db["entries"] if entry["id"] == bank_id)
+    note = next(entry for entry in db["entries"] if entry["id"] == note_id)
+    check("the local copy keeps a sealed item sealed",
+          bank["blob"] and bank["data"]["Login"]["password"] is None
+          and bank["name"] == "", str(bank)[:200])
+    answer = agent(rbw, {"type": "OpenEntries", "entries": [bank]})
+    view = answer["entries"][0]["Ok"]
+    value = {"cipherstring": view["data"]["Login"]["password"],
+             "entry_key": view["key"], "org_id": None}
+    answer = agent(rbw, {"type": "Decrypt", **value})
+    check("the agent refuses a protected value of a view",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
+    # the sealed item, said to be another entry without reprompt
+    disguised = {**bank, "id": note_id, "master_password_reprompt": 0}
+    answer = agent(rbw, {"type": "OpenEntries", "entries": [disguised]})
+    view = answer["entries"][0]["Ok"]
+    answer = agent(rbw, {"type": "Decrypt", "cipherstring": view["data"]["Login"]["password"],
+                         "entry_key": view["key"], "org_id": None})
+    check("and of a view of it under another entry's name",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
+    # sealed again as the agent writes an edit: carries what isn't shown
+    answer = agent(rbw, {"type": "SealEntry", "entry": {**bank, "blob": bank["blob"]}})
+    check("sealing a protected item again needs it open",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
+    # an item that has no reprompt, carrying the protected one's blob: the
+    # agent seals what its own copy has for that item
+    answer = agent(rbw, {"type": "SealEntry",
+                         "entry": {**note, "data": bank["data"], "blob": bank["blob"]}})
+    sealed = answer["sealed"]
+    content = opened_item(unwrap(user_key, sealed["key"]), sealed["data"])
+    check("and sealing another entry with its blob seals none of it",
+          "bank-password" not in json.dumps(content)
+          and content["name"] == "Account key login", str(content))
+
+    bank["master_password_reprompt"] = 0
+    save_local_vault(path, db)
+    rbw.stop()
+    rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+    check("an agent started on an edited local copy keeps the sealed entry closed",
+          rbw.error("item", "get", bank_id)["code"] == "reprompt_required")
+    rbw.run("sync", env=quiet)
+
+
+def v2_signed_keys(rbw, quiet, password, user_key):
+    """The local copy's signed keys of the account, changed or removed: the
+    vault doesn't unlock."""
+    path, db = local_vault(rbw)
+    original = json.loads(json.dumps(db))
+    rbw.stop()
+    other_seed = secrets.token_bytes(32)
+    db["account_keys"]["security_state"] = sign1(other_seed, 2, cbor({"version": 1}))
+    save_local_vault(path, db)
+    error = rbw.error("unlock", "--password-stdin", stdin=password)
+    check("a security state signed by another key is refused",
+          "signature" in error["message"], str(error))
+    db["account_keys"]["security_state"] = original["account_keys"]["signed_public_key"]
+    save_local_vault(path, db)
+    error = rbw.error("unlock", "--password-stdin", stdin=password)
+    check("and one signed for another purpose", "signature" in error["message"], str(error))
+    del db["account_keys"]
+    save_local_vault(path, db)
+    error = rbw.error("unlock", "--password-stdin", stdin=password)
+    check("a V2 account without its signed keys doesn't unlock",
+          "signing key is missing" in error["message"], str(error))
+    save_local_vault(path, original)
+    rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+    check("the account's own keys unlock it again",
+          rbw.json("status", "--json")["status"] == "unlocked")
+
+
+def v2_ssh_agent(rbw, deploy_id):
+    """The SSH agent offers and signs with a key of a sealed item."""
+    if not shutil.which("ssh-add"):
+        return
+    env = {**rbw.env, "SSH_AUTH_SOCK": os.path.join(
+        rbw.env["XDG_RUNTIME_DIR"], "rbw-scripting-check", "ssh-agent-socket")}
+    listed = subprocess.run(["ssh-add", "-L"], capture_output=True, text=True, env=env,
+                            timeout=60)
+    check("the SSH agent lists the sealed key",
+          SSH_PUBLIC_KEY.split()[1] in listed.stdout, listed.stdout + listed.stderr)
+    if not shutil.which("ssh-keygen"):
+        return
+    folder = tempfile.mkdtemp(dir=rbw.env["TMPDIR"])
+    public = os.path.join(folder, "key.pub")
+    with open(public, "w") as file:
+        file.write(SSH_PUBLIC_KEY + "\n")
+    signed = subprocess.run(["ssh-keygen", "-Y", "sign", "-n", "file", "-f", public],
+                            input="signed by a sealed key", capture_output=True,
+                            text=True, env=env, timeout=60)
+    check("and signs with it", "BEGIN SSH SIGNATURE" in signed.stdout,
+          signed.stdout + signed.stderr)
+
+
+def scenario_v2(server, password):
+    """A V2 account: Bitwarden's newer account encryption."""
+    email = f"scripting-v2-{secrets.token_hex(4)}@example.com"
+    user_key, public_der = register_v2(server, email, password)
+    shared_id, _ = share_login(server, email, password, public_der)
+    call, ids = v2_vault(server, email, password, user_key)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, email)
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    try:
+        session = rbw.run("login", "--password-stdin", "--session",
+                          stdin=password + "\n", env=quiet).stdout.strip()
+        check("a V2 account logs in", rbw.json("status", "--json")["status"] == "unlocked")
+        listed = {item["name"]: item for item in rbw.json("item", "list", env=quiet)}
+        check("list has sealed items, older ones and shared ones",
+              {"Sealed login", "Keyless note", "Bank", "Deploy key", "Old login",
+               "Account key login", "Family router"} <= set(listed), str(sorted(listed)))
+        check("an item of a type rbw-ng doesn't show is left out", "Passport" not in listed)
+        got = rbw.json("item", "get", ids["Sealed login"], env=quiet)
+        check("get opens a sealed item",
+              got["login"]["password"] == "sealed-password" and got["notes"] == "sealed notes"
+              and got["login"]["uris"] == [
+                  {"uri": "https://github.com", "match": 1},
+                  {"uri": "https://gist.github.com", "match": None}]
+              and got["folderId"] == ids["folder"], str(got))
+        check("with its fields and history",
+              [(f["name"], f["value"], f["type"]) for f in got["fields"]]
+              == [("pin", "1234", 1), ("user", None, 3)]
+              and got["fields"][1]["linkedId"] == 100
+              and [h["password"] for h in got["passwordHistory"]] == ["older-password"],
+              str(got))
+        code = rbw.json("item", "code", ids["Sealed login"], env=quiet)
+        check("item code of a sealed item",
+              code["code"] == totp("JBSWY3DPEHPK3PXP", code["expiresAt"] - 1))
+        check("get --field of a sealed item",
+              rbw.run("get", "Sealed login", "--field", "pin", env=quiet).stdout == "1234\n")
+        check("search looks into sealed items",
+              "Sealed login" in rbw.run("search", "sealed notes", env=quiet).stdout)
+        check("an item sealed with the account key",
+              rbw.json("item", "get", ids["Keyless note"], env=quiet)["notes"]
+              == "keyless notes")
+        check("items not sealed, of the account key's kind",
+              rbw.json("item", "get", ids["Account key login"], env=quiet)["login"]["password"]
+              == "acct-password"
+              and rbw.json("item", "get", ids["Old login"], env=quiet)["login"]["password"]
+              == "old-password")
+        check("shared items", rbw.json("item", "get", shared_id, env=quiet)["login"]["password"]
+              == "router-password")
+        check("folders named with the account key",
+              {"id": ids["folder"], "name": "Work", "object": "folder"}
+              in rbw.json("folder", "list", env=quiet))
+        v2_ssh_agent(rbw, ids["Deploy key"])
+        rbw.stop()
+        listed = rbw.json("item", "list", env={**quiet, "RBW_SESSION": session})
+        check("a session unlocks a restarted agent of a V2 account",
+              any(i["name"] == "Sealed login" for i in listed))
+
+        kinds(rbw, quiet)
+        folders(rbw, quiet)
+        favorites(rbw, quiet)
+        created = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 1, "name": "New login", "notes": "new notes",
+            "login": {"username": "new-user", "password": "new-password",
+                      "totp": "JBSWY3DPEHPK3PXP",
+                      "uris": [{"uri": "https://new.example", "match": 3}]},
+            "fields": [{"name": "pin", "value": "4321", "type": 1}],
+        }))
+        cipher, content = server_item(call, user_key, created["id"])
+        check("create seals the item, with a key of its own",
+              content is not None and cipher["key"]
+              and len(unwrap(user_key, cipher["key"]).secret) == 64
+              and cipher["login"] is None and cipher["name"] in (None, ""),
+              str(cipher)[:300])
+        check("as Bitwarden's clients seal it",
+              content["name"] == "New login" and content["notes"] == "new notes"
+              and content["typeData"]["type"] == "login"
+              and content["typeData"]["password"] == "new-password"
+              and content["typeData"]["uris"] == [{"uri": "https://new.example", "match": 3}]
+              and content["fields"] == [{"name": "pin", "value": "4321", "type": 1,
+                                         "linkedId": None}], str(content))
+        rbw.run("generate", "20", "Generated", env=quiet)
+        generated = next(i for i in rbw.json("item", "list", env=quiet)
+                         if i["name"] == "Generated")
+        _, content = server_item(call, user_key, generated["id"])
+        check("generate seals it too",
+              content and len(content["typeData"]["password"]) == 20, str(content))
+
+        # Vaultwarden takes a copy up to a second older as current
+        time.sleep(2)
+        cipher_key = call(f"/api/ciphers/{ids['Sealed login']}")["key"]
+        got["login"]["password"] = "sealed-password-2"
+        got["notes"] = "edited notes"
+        rbw.run("item", "edit", ids["Sealed login"], env=quiet, stdin=json.dumps(got))
+        cipher, content = server_item(call, user_key, ids["Sealed login"])
+        login = content["typeData"]
+        check("an edit seals the item again with the same key",
+              cipher["key"] == cipher_key and login["password"] == "sealed-password-2"
+              and content["notes"] == "edited notes"
+              and [h["password"] for h in content["passwordHistory"]]
+              == ["sealed-password", "older-password"], str(content))
+        check("and keeps what rbw-ng doesn't show",
+              login["fido2Credentials"][0]["counter"] == 3
+              and login["fido2Credentials"][0]["discoverable"] is True
+              and login["autofillOnPageLoad"] is True and login["laterSetting"] == "kept"
+              and content["laterContent"] == {"kept": True}
+              and login["uris"][0]["match"] == 1, str(content))
+        check("and notes when the password changed",
+              login["passwordRevisionDate"] > "2026", login["passwordRevisionDate"])
+
+        time.sleep(2)
+        old = rbw.json("item", "get", ids["Old login"], env=quiet)
+        old["notes"] = "old notes, edited"
+        rbw.run("item", "edit", ids["Old login"], env=quiet, stdin=json.dumps(old))
+        cipher, content = server_item(call, user_key, ids["Old login"])
+        credential = content and content["typeData"]["fido2Credentials"][0]
+        check("an edit seals an item that wasn't, as the official clients do",
+              content is not None and content["notes"] == "old notes, edited"
+              and content["typeData"]["password"] == "old-password"
+              and content["typeData"]["passwordRevisionDate"].startswith("2024-01-01T00:00:00")
+              and content["typeData"]["autofillOnPageLoad"] is True, str(content))
+        check("with its passkey",
+              credential["credentialId"] == "old-cred" and credential["counter"] == 7
+              and credential["discoverable"] is True
+              and credential["userDisplayName"] == "Old User", str(credential))
+        check("and reads back the same",
+              rbw.json("item", "get", ids["Old login"], env=quiet)["notes"]
+              == "old notes, edited")
+
+        time.sleep(2)
+        shared = rbw.json("item", "get", shared_id, env=quiet)
+        shared["notes"] = "shared notes"
+        rbw.run("item", "edit", shared_id, env=quiet, stdin=json.dumps(shared))
+        cipher = call(f"/api/ciphers/{shared_id}")
+        check("an organization's item isn't sealed, as the official clients do",
+              cipher["notes"].startswith("2.") and not cipher.get("data", "").startswith("{"),
+              str(cipher)[:200])
+
+        rbw.run("item", "delete", ids["Keyless note"], env=quiet)
+        check("delete removes a sealed item",
+              all(i["id"] != ids["Keyless note"] for i in rbw.json("item", "list", env=quiet)))
+
+        reprompt(rbw, quiet, password, ids["Bank"])
+        reprompt_kinds(rbw, quiet, {"card": ids["Protected card"],
+                                    "identity": ids["Protected identity"],
+                                    "note": ids["Protected note"],
+                                    "ssh key": ids["Protected ssh key"]})
+        v2_reprompt_attacks(rbw, quiet, password, user_key, ids["Bank"],
+                            ids["Account key login"])
+
+        v2_signed_keys(rbw, quiet, password, user_key)
+    finally:
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def v2_unsealed(server, password):
+    """A V2 account whose security state doesn't ask for sealed items yet:
+    rbw-ng writes items as before, with the account's key."""
+    email = f"scripting-v2s1-{secrets.token_hex(4)}@example.com"
+    user_key, _ = register_v2(server, email, password, security_version=1)
+    call, _ = api(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, email)
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    try:
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        created = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 1, "name": "Unsealed", "login": {"username": "u", "password": "p"}}))
+        cipher, content = server_item(call, user_key, created["id"])
+        check("security version 1 writes items unsealed, with the account key",
+              content is None and unseal(user_key, cipher["name"]) == "Unsealed"
+              and unseal(user_key, cipher["login"]["password"]) == "p", str(cipher)[:300])
+        folder = rbw.json("folder", "create", "Unsealed folder", env=quiet)
+        names = {f["id"]: f["name"] for f in call("/api/folders")["data"]}
+        check("folders too", unseal(user_key, names[folder["id"]]) == "Unsealed folder")
+    finally:
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def two_step(server, password):
     email = f"scripting-2fa-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -1315,8 +2039,10 @@ def approving_device(server, email, password):
                        call("/api/accounts/profile")["key"])
 
     def pending():
+        # an answer sets the response date; until then, Vaultwarden 1.37
+        # says requestApproved null and later versions false
         return [request for request in call("/api/auth-requests")["data"]
-                if request["requestApproved"] is None and not request["responseDate"]]
+                if not request["responseDate"]]
 
     def answer(request, approve):
         key = ""
@@ -1858,6 +2584,9 @@ def main():
     parser.add_argument("--bin", default=BIN,
                         help="directory of the rbw and rbw-agent to run "
                              "(default: target/debug)")
+    parser.add_argument("--v2", action="store_true",
+                        help="also check V2 accounts, which need a server that "
+                             "has them and cryptography with ML-DSA (46 or later)")
     args = parser.parse_args()
     BIN = os.path.abspath(args.bin)
     for name in ("rbw", "rbw-agent"):
@@ -1873,6 +2602,9 @@ def main():
         device_unlock(args.server, args.password)
         ssh_device_unlock(args.server, args.password)
         wrong_server(args.server, args.password)
+        if args.v2:
+            scenario_v2(args.server, args.password)
+            v2_unsealed(args.server, args.password)
     except AssertionError as e:
         print(f"FAIL {e}")
         sys.exit(1)

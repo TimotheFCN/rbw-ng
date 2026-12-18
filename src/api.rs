@@ -448,6 +448,7 @@ struct SyncRes {
 // What a sync brings: the account's keys and id, and its vault.
 #[derive(Debug)]
 pub struct SyncData {
+    pub account_keys: Option<crate::db::AccountKeys>,
     pub protected_key: String,
     pub protected_private_key: String,
     pub protected_org_keys: std::collections::HashMap<String, String>,
@@ -501,6 +502,26 @@ struct SyncResCipher {
     archived_date: Option<String>,
     #[serde(rename = "Edit", alias = "edit", default)]
     edit: Option<bool>,
+    // what kind of item it is, which a sealed item only says here
+    #[serde(rename = "Type", alias = "type", default)]
+    ty: Option<u8>,
+    // the sealed values of a V2 account's item (see blob.rs)
+    #[serde(rename = "Data", alias = "data", default)]
+    data: Option<serde_json::Value>,
+}
+
+// A cipher's values sealed as one blob (see blob.rs), as a write sends them:
+// the blob, the item key that wraps its content key, encrypted with the
+// account's or organization's key (none if the account's or organization's
+// key wraps it), and for the account's own items, the id of the account
+// key, which the server checks.
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq,
+)]
+pub struct SealedCipher {
+    pub data: String,
+    pub key: Option<String>,
+    pub key_id: Option<String>,
 }
 
 // The id and revision date of a cipher the server just created or changed.
@@ -540,6 +561,9 @@ impl SyncResCipher {
     ) -> Option<crate::db::Entry> {
         if self.deleted_date.is_some() {
             return None;
+        }
+        if let Some(blob) = self.sealed_data() {
+            return self.to_sealed_entry(folders, blob);
         }
         let history =
             self.password_history
@@ -661,6 +685,95 @@ impl SyncResCipher {
             favorite: self.favorite.unwrap_or(false),
             archived: self.archived_date.is_some(),
             read_only: self.edit == Some(false),
+            blob: None,
+        })
+    }
+
+    // The blob of a sealed item, which Bitwarden's clients and servers tell
+    // by its format version: `data` holds something else in other ciphers.
+    fn sealed_data(&self) -> Option<&str> {
+        self.data
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .filter(|data| crate::blob::is_blob(data))
+    }
+
+    // An entry for a sealed item: its values stay sealed, and its data only
+    // says its type. Types rbw doesn't show (bank accounts, passports and
+    // driver's licenses) are left out, as they are when not sealed.
+    fn to_sealed_entry(
+        &self,
+        folders: &std::collections::HashMap<&str, &str>,
+        blob: &str,
+    ) -> Option<crate::db::Entry> {
+        let data = match self.ty? {
+            1 => crate::db::EntryData::Login {
+                username: None,
+                password: None,
+                totp: None,
+                uris: vec![],
+            },
+            2 => crate::db::EntryData::SecureNote,
+            3 => crate::db::EntryData::Card {
+                cardholder_name: None,
+                number: None,
+                brand: None,
+                exp_month: None,
+                exp_year: None,
+                code: None,
+            },
+            4 => crate::db::EntryData::Identity {
+                title: None,
+                first_name: None,
+                middle_name: None,
+                last_name: None,
+                address1: None,
+                address2: None,
+                address3: None,
+                city: None,
+                state: None,
+                postal_code: None,
+                country: None,
+                phone: None,
+                email: None,
+                ssn: None,
+                license_number: None,
+                passport_number: None,
+                username: None,
+            },
+            5 => crate::db::EntryData::SshKey {
+                private_key: None,
+                public_key: None,
+                fingerprint: None,
+            },
+            _ => return None,
+        };
+        let folder_id = self.folder_id.clone();
+        Some(crate::db::Entry {
+            id: self.id.clone(),
+            org_id: self.organization_id.clone(),
+            collection_ids: self
+                .organization_id
+                .as_ref()
+                .and_then(|_| self.collection_ids.clone())
+                .unwrap_or_default(),
+            folder: folder_id
+                .as_deref()
+                .and_then(|id| folders.get(id))
+                .map(|name| (*name).to_string()),
+            folder_id,
+            name: String::new(),
+            data,
+            fields: vec![],
+            notes: None,
+            history: vec![],
+            key: self.key.clone(),
+            master_password_reprompt: self.reprompt,
+            revision_date: self.revision_date.clone(),
+            favorite: self.favorite.unwrap_or(false),
+            archived: self.archived_date.is_some(),
+            read_only: self.edit == Some(false),
+            blob: Some(blob.to_string()),
         })
     }
 }
@@ -675,6 +788,35 @@ struct SyncResProfile {
     private_key: String,
     #[serde(rename = "Organizations", alias = "organizations")]
     organizations: Vec<SyncResProfileOrganization>,
+    // the keys of a V2 account, beside its private key
+    #[serde(rename = "AccountKeys", alias = "accountKeys", default)]
+    account_keys: Option<serde_json::Value>,
+}
+
+impl SyncResProfile {
+    // The signed keys of a V2 account, when the server sent all of them.
+    fn account_keys(&self) -> Option<crate::db::AccountKeys> {
+        let keys = self.account_keys.as_ref()?.as_object()?;
+        let text = |object: &str, key: &str| {
+            keys.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(object))
+                .and_then(|(_, value)| value.as_object())
+                .and_then(|object| get_ignore_case(object, key))
+                .and_then(serde_json::Value::as_str)
+                .map(std::string::ToString::to_string)
+        };
+        Some(crate::db::AccountKeys {
+            wrapped_signing_key: text(
+                "signatureKeyPair",
+                "wrappedSigningKey",
+            )?,
+            signed_public_key: text(
+                "publicKeyEncryptionKeyPair",
+                "signedPublicKey",
+            )?,
+            security_state: text("securityState", "securityState")?,
+        })
+    }
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -704,14 +846,6 @@ struct SyncResCollection {
 }
 
 impl SyncRes {
-    // Whether the account uses Bitwarden's newer encryption: its private
-    // key is a COSE_Encrypt0 (type 7), or its items keep their name in an
-    // encrypted blob.
-    fn is_v2_account(&self) -> bool {
-        self.profile.private_key.starts_with("7.")
-            || self.ciphers.iter().any(|cipher| cipher.name.is_none())
-    }
-
     // The organizations, named by their id when the server sends no name.
     fn organizations(&self) -> Vec<crate::db::Organization> {
         self.profile
@@ -1142,6 +1276,33 @@ fn ciphers_post_req(
     }
 }
 
+// Turns the request of a cipher into the request of its sealed form: the
+// blob and its key instead of the values, which go null as Bitwarden's
+// clients send them.
+fn seal_request(req: &mut serde_json::Value, sealed: &SealedCipher) {
+    let Some(req) = req.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "name",
+        "notes",
+        "login",
+        "card",
+        "identity",
+        "secureNote",
+        "sshKey",
+        "fields",
+        "passwordHistory",
+    ] {
+        req.insert(key.to_string(), serde_json::Value::Null);
+    }
+    req.insert("key".to_string(), sealed.key.clone().into());
+    req.insert("data".to_string(), sealed.data.clone().into());
+    if let Some(key_id) = &sealed.key_id {
+        req.insert("encryptedByKeyId".to_string(), key_id.clone().into());
+    }
+}
+
 // looks a key up the way the server does, ignoring case: the official
 // server has sent both PascalCase and camelCase keys
 fn get_ignore_case<'a>(
@@ -1302,8 +1463,8 @@ struct CiphersPostReq {
 
 // A cipher created in an organization, with the collections it goes in.
 #[derive(serde::Serialize, Debug)]
-struct CiphersCreateReq {
-    cipher: CiphersPostReq,
+struct CiphersCreateReq<T> {
+    cipher: T,
     #[serde(rename = "collectionIds")]
     collection_ids: Vec<String>,
 }
@@ -2021,9 +2182,6 @@ impl Client {
         match res.status() {
             reqwest::StatusCode::OK => {
                 let sync_res: SyncRes = res.json_with_path().await?;
-                if sync_res.is_v2_account() {
-                    return Err(Error::UnsupportedAccountEncryption);
-                }
                 let entries = {
                     // the last folder with an id wins, as it always did
                     let folders: std::collections::HashMap<_, _> = sync_res
@@ -2047,7 +2205,9 @@ impl Client {
                     .iter()
                     .map(|org| (org.id.clone(), org.key.clone()))
                     .collect();
+                let account_keys = sync_res.profile.account_keys();
                 Ok(SyncData {
+                    account_keys,
                     protected_key: sync_res.profile.key,
                     protected_private_key: sync_res.profile.private_key,
                     protected_org_keys,
@@ -2085,6 +2245,7 @@ impl Client {
         folder_id: Option<&str>,
         favorite: bool,
         org: Option<&InOrganization>,
+        sealed: Option<&SealedCipher>,
     ) -> Result<SavedCipher> {
         let req = ciphers_post_req(
             user_id,
@@ -2097,15 +2258,33 @@ impl Client {
             favorite,
         );
         let client = self.blocking_reqwest_client()?;
-        let req = if let Some(org) = org {
-            client.post(self.api_url("/ciphers/create")).json(
-                &CiphersCreateReq {
-                    cipher: req,
-                    collection_ids: org.collection_ids.clone(),
-                },
-            )
+        let post = client.post(self.api_url(if org.is_some() {
+            "/ciphers/create"
         } else {
-            client.post(self.api_url("/ciphers")).json(&req)
+            "/ciphers"
+        }));
+        let collection_ids = org
+            .map(|org| org.collection_ids.clone())
+            .unwrap_or_default();
+        let req = match sealed {
+            None if org.is_some() => post.json(&CiphersCreateReq {
+                cipher: req,
+                collection_ids,
+            }),
+            None => post.json(&req),
+            Some(sealed) => {
+                // serializing these structs can't fail
+                let mut req = serde_json::to_value(&req).unwrap_or_default();
+                seal_request(&mut req, sealed);
+                if org.is_some() {
+                    post.json(&CiphersCreateReq {
+                        cipher: req,
+                        collection_ids,
+                    })
+                } else {
+                    post.json(&req)
+                }
+            }
         };
         let res = req
             .header("Authorization", format!("Bearer {access_token}"))
@@ -2136,6 +2315,31 @@ impl Client {
         id: &str,
     ) -> Result<serde_json::Value> {
         self.get_json(access_token, &format!("/ciphers/{id}"))
+    }
+
+    // the cipher as the server has it, for the agent to seal a cipher that
+    // wasn't sealed (see blob::Content::adopt_legacy)
+    pub async fn cipher_async(
+        &self,
+        access_token: &str,
+        id: &str,
+    ) -> Result<serde_json::Value> {
+        let client = self.reqwest_client().await?;
+        let res = client
+            .get(self.api_url(&format!("/ciphers/{id}")))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .send()
+            .await
+            .map_err(|source| Error::Reqwest { source })?;
+        match res.status() {
+            reqwest::StatusCode::OK => res.json_with_path().await,
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(Error::RequestUnauthorized)
+            }
+            _ => Err(Error::RequestFailed {
+                status: res.status().as_u16(),
+            }),
+        }
     }
 
     fn get_json(
@@ -2175,6 +2379,7 @@ impl Client {
         key: Option<&str>,
         last_known_revision_date: Option<&str>,
         favorite: Option<bool>,
+        sealed: Option<&SealedCipher>,
     ) -> Result<SavedCipher> {
         let data_req = cipher_req_data(data);
         let req = CiphersPutReq {
@@ -2201,6 +2406,9 @@ impl Client {
         };
         // serializing these structs can't fail
         let mut req = serde_json::to_value(&req).unwrap_or_default();
+        if let Some(sealed) = sealed {
+            seal_request(&mut req, sealed);
+        }
         let server = self.cipher(access_token, id)?;
         keep_server_data(
             &mut req,
@@ -2867,6 +3075,9 @@ fn icon_redirect_allowed(url: &url::Url) -> bool {
 }
 
 #[cfg(test)]
+mod v2_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -2979,20 +3190,69 @@ mod tests {
     }
 
     #[test]
-    fn a_v2_account_is_told_apart() {
-        let sync_res = |private_key: &str, name: &str| -> SyncRes {
-            serde_json::from_str(&format!(
-                r#"{{"folders": [], "profile": {{"id": "u", "key": "2.k",
-                    "privateKey": "{private_key}", "organizations": []}},
-                    "ciphers": [{{"id": "e1", "name": {name}, "reprompt": 0,
-                        "secureNote": {{"type": 0}}}}]}}"#
-            ))
-            .unwrap()
-        };
-        assert!(!sync_res("2.p", r#""2.n""#).is_v2_account());
-        assert!(sync_res("7.p", r#""2.n""#).is_v2_account());
-        // an item whose name is in its encrypted blob
-        assert!(sync_res("2.p", "null").is_v2_account());
+    fn sealed_items_keep_their_blob() {
+        let blob = r#"{\"format_version\":1,\"wrapped_cek\":\"7.x\",\"envelope\":\"x\"}"#;
+        let sync_res: SyncRes = serde_json::from_str(&format!(
+            r#"{{"folders": [{{"id": "f1", "name": "2.folder"}}],
+                "profile": {{"id": "u", "key": "2.k", "privateKey": "7.p",
+                    "organizations": [],
+                    "accountKeys": {{
+                        "publicKeyEncryptionKeyPair": {{
+                            "wrappedPrivateKey": "7.p", "publicKey": "pk",
+                            "signedPublicKey": "spk"}},
+                        "signatureKeyPair": {{"wrappedSigningKey": "7.s",
+                            "verifyingKey": "vk"}},
+                        "securityState": {{"securityState": "ss",
+                            "securityVersion": 2}}}}}},
+                "ciphers": [
+                    {{"id": "e1", "type": 1, "name": null, "reprompt": 1,
+                      "folderId": "f1", "key": "7.k", "data": "{blob}"}},
+                    {{"id": "e2", "type": 6, "name": null, "reprompt": 0,
+                      "data": "{blob}"}},
+                    {{"id": "e3", "type": 2, "name": "2.n", "reprompt": 0,
+                      "data": "{{\"type\": 0}}",
+                      "secureNote": {{"type": 0}}}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            sync_res.profile.account_keys(),
+            Some(crate::db::AccountKeys {
+                wrapped_signing_key: "7.s".to_string(),
+                signed_public_key: "spk".to_string(),
+                security_state: "ss".to_string(),
+            })
+        );
+        let folders = std::collections::HashMap::from([("f1", "2.folder")]);
+        let entries: Vec<_> = sync_res
+            .ciphers
+            .iter()
+            .filter_map(|cipher| cipher.to_entry(&folders))
+            .collect();
+        // a bank account is left out, sealed or not
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].blob.as_deref().is_some_and(crate::blob::is_blob));
+        assert_eq!(entries[0].key.as_deref(), Some("7.k"));
+        assert_eq!(entries[0].folder.as_deref(), Some("2.folder"));
+        assert!(entries[0].master_password_reprompt());
+        assert!(matches!(
+            entries[0].data,
+            crate::db::EntryData::Login { .. }
+        ));
+        // data that isn't a blob is the old form's
+        assert_eq!(entries[1].blob, None);
+        assert_eq!(entries[1].name, "2.n");
+
+        // a V1 account has no signed keys
+        let sync_res: SyncRes = serde_json::from_str(
+            r#"{"folders": [], "ciphers": [], "profile": {"id": "u",
+                "key": "2.k", "privateKey": "2.p", "organizations": [],
+                "accountKeys": {"publicKeyEncryptionKeyPair": {
+                    "wrappedPrivateKey": "2.p", "publicKey": "pk",
+                    "signedPublicKey": null}, "signatureKeyPair": null,
+                    "securityState": null}}}"#,
+        )
+        .unwrap();
+        assert_eq!(sync_res.profile.account_keys(), None);
     }
 
     #[test]

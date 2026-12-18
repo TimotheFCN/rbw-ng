@@ -72,7 +72,7 @@ The message is for people and can change. Some codes carry more:
 | `missing_revision` | `rbw` has no revision date for the entry, so it can't tell whether the entry changed; run `rbw sync` and try again |
 | `local_state` | the server accepted the change, but the local follow-up failed (refresh, read-back, or output); run `rbw sync` and do not retry the write |
 | `forbidden` | the server refused, for example an entry in a read-only collection |
-| `unsupported` | `rbw` can't do this yet, for example read an account with Bitwarden's newer account encryption |
+| `unsupported` | `rbw` can't do this yet, for example decrypt a value encrypted with an algorithm it doesn't support |
 | `invalid_input` | the input or the arguments are wrong |
 | `network` | the server can't be reached |
 | `wrong_server` | the server's address leads to something that isn't a Bitwarden server, such as a web site or a wrong path |
@@ -575,6 +575,42 @@ can still:
   server and in the other clients;
 * trick the person into typing the master password, for example with
   `rbw config set pinentry` or a prompt of its own.
+
+### Accounts with Bitwarden's newer encryption
+
+Accounts created since November 2026, and older ones that an official
+client has moved over, use Bitwarden's newer ("V2") account encryption.
+`rbw` reads and writes them as it does the others: the commands, the JSON
+and the error codes are the same, and so is every way of unlocking.
+
+* Unlocking checks the signatures over the account's keys, as the official
+  clients do, and fails if they don't hold, with the code `other` and a
+  message that says the keys may have been tampered with on the server.
+* The same goes for keys that are older than those the account unlocked
+  with before on this computer, such as the keys it had before it moved
+  over: signatures don't expire, so a server could otherwise serve them
+  again. A sync that brings such keys fails the same way and keeps the
+  local copy as it was. Logging in to another account at the same address
+  starts again.
+* The personal entries of such an account are sealed whole, rather than
+  value by value. The agent opens them, and keeps the values of an entry
+  that asks for the master password again closed as it does for the others.
+* `create` and `edit` seal the personal entries of such an account, as the
+  official clients do. An edit keeps what `rbw` doesn't save of a sealed
+  entry, values of a newer format included. Editing an entry saved before
+  the account moved over seals it too, unless it has a value `rbw` doesn't
+  know, which it then keeps in the older format, as before. Entries of an
+  organization keep the older format, as in the official clients.
+* rbw-ng 1.20 and earlier can't read sealed entries: update every copy of
+  `rbw` that reads such an account.
+* An entry that can't be opened, for example one sealed in a format newer
+  than `rbw` knows, is left out, with a warning on stderr, and the rest of
+  the vault reads.
+* Bank accounts, passports and driver's licences, which Bitwarden added
+  at the same time, are left out, as every type `rbw` doesn't know is.
+
+A value encrypted with an algorithm `rbw` doesn't support fails with
+`unsupported`.
 
 ## Folders
 
