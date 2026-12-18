@@ -281,8 +281,13 @@ status 1 and `ssh_approval_not_pending`, and with `agent` when no agent
 runs: it starts neither the agent nor a request.
 
 No local GUI or terminal prompt is needed to unlock. A denial, disconnect or
-timeout fails the waiting request. The existing cached-session requirements
-still apply, and approval leaves `ssh_confirm` and item reprompts in effect.
+timeout fails the waiting request. After a denial or a timeout, an SSH
+request starts no new device approval for a minute, and fails at once
+instead, so that a program that retries on its own doesn't send the
+approving device one request after another; it still waits for one that
+`rbw unlock --device` started, which the minute doesn't hold back. The
+existing cached-session requirements still apply, and approval leaves
+`ssh_confirm` and item reprompts in effect.
 A connection that OpenSSH forwarded (`ssh -A`, which binds it as
 forwarded with `session-bind@openssh.com`) never starts a device approval:
 a host you log in to could otherwise send approval requests to your phone.

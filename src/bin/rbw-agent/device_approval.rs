@@ -25,6 +25,12 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 // approval: long enough for the git a program just started to get there.
 const SSH_APPROVAL_WAIT: Duration = Duration::from_secs(60);
 
+// After an approval was denied or expired, an SSH agent request starts no
+// new one for this long: a program that retries on its own would otherwise
+// send the approving device one request after another. rbw unlock --device
+// still can, and an SSH request still waits for an approval in flight.
+const SSH_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 // rbw unlock --device: waits for the device approval in flight, or starts
 // one, and tells the client its fingerprint.
 pub async fn unlock(
@@ -67,7 +73,8 @@ pub async fn unlock_ssh(
         state.lock().await.ssh_unlock_with_device,
         "SSH agent device unlock is disabled"
     );
-    let Some(mut approval) = approval(state).await? else {
+    let Some(mut approval) = approval_for(state, Asking::SshAgent).await?
+    else {
         return Ok(());
     };
     let phrase = tokio::select! {
@@ -256,6 +263,23 @@ fn ssh_socket_closed(socket: &OwnedFd) -> bool {
 pub async fn approval(
     state: &Arc<Mutex<State>>,
 ) -> anyhow::Result<Option<Approval>> {
+    approval_for(state, Asking::Person).await
+}
+
+// Who wants the vault unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asking {
+    // a person, who ran rbw unlock --device or a command with
+    // RBW_UNLOCK=device
+    Person,
+    // a program, through the SSH agent, which may ask again on its own
+    SshAgent,
+}
+
+async fn approval_for(
+    state: &Arc<Mutex<State>>,
+    asking: Asking,
+) -> anyhow::Result<Option<Approval>> {
     if !state.lock().await.needs_unlock() {
         return Ok(None);
     }
@@ -270,6 +294,13 @@ pub async fn approval(
     slot.config_changed(&config);
     if let Some(approval) = slot.join() {
         return Ok(Some(approval));
+    }
+    if asking == Asking::SshAgent {
+        if let Some(error) =
+            slot.refused_recently(SSH_RETRY_AFTER, std::time::Instant::now())
+        {
+            return Err(error);
+        }
     }
     let state = state.clone();
     Ok(Some(slot.start(account, APPROVAL_TIMEOUT, move |flight| {
@@ -341,6 +372,8 @@ struct Flight {
     status: watch::Sender<Status>,
     // set by the agent, with the state locked
     stop: watch::Sender<Option<Stop>>,
+    // when the approval ended, once it did
+    ended: std::sync::OnceLock<std::time::Instant>,
 }
 
 impl Flight {
@@ -371,13 +404,51 @@ impl Drop for Ticket {
     }
 }
 
-// The approval in flight, kept in the agent's state.
+// The approval in flight, kept in the agent's state, and the one that
+// started last, for how it ended.
 #[derive(Default)]
-pub struct Slot(Option<Weak<Ticket>>);
+pub struct Slot {
+    flight: Option<Weak<Ticket>>,
+    last: Option<Arc<Flight>>,
+}
 
 impl Slot {
     fn flight(&self) -> Option<Arc<Ticket>> {
-        self.0.as_ref().and_then(Weak::upgrade)
+        self.flight.as_ref().and_then(Weak::upgrade)
+    }
+
+    // The error for a new request, when the last one was denied or expired
+    // less than `cooldown` before `now`.
+    fn refused_recently(
+        &self,
+        cooldown: Duration,
+        now: std::time::Instant,
+    ) -> Option<anyhow::Error> {
+        let flight = self.last.as_ref()?;
+        let since = now.saturating_duration_since(*flight.ended.get()?);
+        let left =
+            cooldown.checked_sub(since).filter(|left| !left.is_zero())?;
+        let Status::Done(Err(failure)) = &*flight.status.borrow() else {
+            return None;
+        };
+        matches!(
+            failure.code,
+            ErrorCode::DeviceApprovalDenied
+                | ErrorCode::DeviceApprovalExpired
+        )
+        .then(|| {
+            coded(
+                failure.code.clone(),
+                format!(
+                    "{} {} seconds ago, and an SSH agent request asks again \
+                     only after another {} seconds (rbw unlock --device can \
+                     ask at once)",
+                    failure.message,
+                    since.as_secs(),
+                    left.as_secs_f64().ceil(),
+                ),
+            )
+        })
     }
 
     fn join(&self) -> Option<Approval> {
@@ -403,7 +474,9 @@ impl Slot {
             account,
             status: watch::Sender::new(Status::Starting),
             stop: watch::Sender::new(None),
+            ended: std::sync::OnceLock::new(),
         });
+        self.last = Some(flight.clone());
         let status = flight.status.subscribe();
         let task =
             tokio::spawn(run(flight.clone(), timeout, work(flight.clone())));
@@ -411,7 +484,7 @@ impl Slot {
             flight,
             task: task.abort_handle(),
         });
-        self.0 = Some(Arc::downgrade(&ticket));
+        self.flight = Some(Arc::downgrade(&ticket));
         Approval {
             _ticket: ticket,
             status,
@@ -494,6 +567,7 @@ struct Finish(Arc<Flight>);
 
 impl Finish {
     fn done(self, result: anyhow::Result<()>) {
+        let _ = self.0.ended.set(std::time::Instant::now());
         self.0.status.send_replace(Status::Done(
             result.map_err(|error| Failure::new(&error)),
         ));
@@ -864,6 +938,64 @@ mod tests {
         let error = approval.fingerprint().await.unwrap_err();
         assert_eq!(code(&error), ErrorCode::DeviceApprovalExpired);
         assert_eq!(error.to_string(), "device approval expired");
+    }
+
+    #[tokio::test]
+    async fn a_denial_or_an_expiry_holds_off_new_requests_for_a_while() {
+        let cooldown = Duration::from_secs(60);
+        let now = std::time::Instant::now;
+        let mut slot = Slot::default();
+        assert!(slot.refused_recently(cooldown, now()).is_none());
+
+        let (end, ended) = tokio::sync::oneshot::channel();
+        let (alive, _gone) = tokio::sync::oneshot::channel();
+        let mut approval = slot.start(
+            account(),
+            APPROVAL_TIMEOUT,
+            work(&Arc::default(), ended, alive),
+        );
+        // not while it waits
+        approval.fingerprint().await.unwrap();
+        assert!(slot.refused_recently(cooldown, now()).is_none());
+        end.send(Err(coded(
+            ErrorCode::DeviceApprovalDenied,
+            "device approval was denied",
+        )))
+        .unwrap();
+        approval.finished().await.unwrap_err();
+        let error = slot.refused_recently(cooldown, now()).unwrap();
+        assert_eq!(code(&error), ErrorCode::DeviceApprovalDenied);
+        assert_eq!(
+            error.to_string(),
+            "device approval was denied 0 seconds ago, and an SSH agent \
+             request asks again only after another 60 seconds (rbw unlock \
+             --device can ask at once)"
+        );
+        let ended = *slot.last.as_ref().unwrap().ended.get().unwrap();
+        assert!(slot
+            .refused_recently(cooldown, ended + Duration::from_secs(59))
+            .is_some());
+        assert!(slot
+            .refused_recently(cooldown, ended + Duration::from_secs(60))
+            .is_none());
+
+        let mut expiring =
+            slot.start(account(), Duration::ZERO, |_| std::future::pending());
+        expiring.finished().await.unwrap_err();
+        let error = slot.refused_recently(cooldown, now()).unwrap();
+        assert_eq!(code(&error), ErrorCode::DeviceApprovalExpired);
+
+        // an approval that was canceled, or that unlocked, holds off nothing
+        let mut canceled = slot
+            .start(account(), APPROVAL_TIMEOUT, |_| std::future::pending());
+        slot.cancel();
+        canceled.finished().await.unwrap_err();
+        assert!(slot.refused_recently(cooldown, now()).is_none());
+        let mut unlocked = slot
+            .start(account(), APPROVAL_TIMEOUT, |_| std::future::pending());
+        slot.unlocked();
+        unlocked.finished().await.unwrap();
+        assert!(slot.refused_recently(cooldown, now()).is_none());
     }
 
     #[test]
