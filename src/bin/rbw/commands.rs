@@ -450,7 +450,7 @@ impl DecryptedCipher {
                                 out.line(&code);
                             }
                             Err(e) => {
-                                eprintln!("{e}");
+                                crate::text::warn(e);
                             }
                         }
                     }
@@ -1038,7 +1038,7 @@ impl<'a> Output<'a> {
             match clipboard_store(value) {
                 Ok(()) => true,
                 Err(e) => {
-                    eprintln!("{e}");
+                    crate::text::warn(e);
                     false
                 }
             }
@@ -3416,10 +3416,10 @@ fn editable_field_names(
                     == Some(rbw::protocol::ErrorCode::RepromptRequired) => {}
             // any other failure only removes that suggestion too
             Err(err) => {
-                eprintln!(
+                crate::text::warn(format_args!(
                     "failed to decrypt a field name: {}",
                     err.into_error()
-                );
+                ));
             }
         }
     }

@@ -894,13 +894,14 @@ fn main() {
         env_logger::Env::default().default_filter_or("info"),
     )
     .format(|buf, record| {
+        let out = format!("{}: {}", record.level(), record.args());
+        let out = text::diagnostic(&out, text::stderr_is_terminal());
         if let Some((terminal_size::Width(w), _)) =
             terminal_size::terminal_size()
         {
-            let out = format!("{}: {}", record.level(), record.args());
             writeln!(buf, "{}", textwrap::fill(&out, usize::from(w) - 1))
         } else {
-            writeln!(buf, "{}: {}", record.level(), record.args())
+            writeln!(buf, "{out}")
         }
     })
     .init();

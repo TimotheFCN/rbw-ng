@@ -43,7 +43,7 @@ impl Sock {
             let response = serde_json::from_str(&line)
                 .context("failed to parse message from agent")?;
             if let rbw::protocol::Response::Progress { message } = response {
-                eprintln!("{message}");
+                crate::text::warn(&message);
             } else {
                 return Ok(response);
             }

@@ -92,6 +92,20 @@ pub fn error_message(error: &anyhow::Error, to_terminal: bool) -> String {
     printable_value(&format!("{error:#}"), to_terminal).into_owned()
 }
 
+// A line of diagnostics on stderr, beside a command's own error: a warning
+// from the logger, or a failure that doesn't end the command. Such a line
+// quotes what the agent and the server said, which another writer of the
+// vault can choose (a cipherstring's type, say), so on a terminal it gets
+// what an error message gets.
+pub fn diagnostic(line: &str, to_terminal: bool) -> Cow<'_, str> {
+    printable_value(line, to_terminal)
+}
+
+// Prints such a line.
+pub fn warn(line: impl std::fmt::Display) {
+    eprintln!("{}", diagnostic(&line.to_string(), stderr_is_terminal()));
+}
+
 // After a value printed to a terminal had characters replaced: copying it
 // from the screen would give something else, so this says how to get the
 // exact value. `how` names the way, such as "use --clipboard or --raw".
@@ -152,6 +166,21 @@ mod test {
         // the bytes are still readable as text
         assert!(printed.starts_with("AUDIT"));
         assert!(printed.ends_with("END"));
+    }
+
+    #[test]
+    fn a_warning_that_quotes_the_vault_cannot_tell_a_terminal_what_to_do() {
+        // the type of a cipherstring is whatever precedes its first dot
+        let Err(error) =
+            rbw::cipherstring::CipherString::new(&format!("{PAYLOAD}.AAAA"))
+        else {
+            panic!("a cipherstring of no known type was read")
+        };
+        let line = format!("WARN: failed to decrypt notes: {error}");
+        assert!(!controllable(&line).is_empty(), "{line}");
+        let printed = diagnostic(&line, true);
+        assert!(controllable(&printed).is_empty(), "{printed}");
+        assert_eq!(diagnostic(&line, false), line);
     }
 
     #[test]
