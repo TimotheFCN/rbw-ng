@@ -72,7 +72,7 @@ The message is for people and can change. Some codes carry more:
 | `missing_revision` | `rbw` has no revision date for the entry, so it can't tell whether the entry changed; run `rbw sync` and try again |
 | `local_state` | the server accepted the change, but the local follow-up failed (refresh, read-back, or output); run `rbw sync` and do not retry the write |
 | `forbidden` | the server refused, for example an entry in a read-only collection |
-| `unsupported` | `rbw` can't do this yet |
+| `unsupported` | `rbw` can't do this yet, for example read an account with Bitwarden's newer account encryption |
 | `invalid_input` | the input or the arguments are wrong |
 | `network` | the server can't be reached |
 | `wrong_server` | the server's address leads to something that isn't a Bitwarden server, such as a web site or a wrong path |

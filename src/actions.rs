@@ -125,6 +125,15 @@ pub fn vault_key(
     let protected_key =
         crate::cipherstring::CipherString::new(protected_key)?;
     match protected_key.decrypt_locked_symmetric(&identity.keys) {
+        // a V2 account's key is a padded COSE key instead of the 64 bytes
+        // of an AES-256 key and an HMAC key (the decrypted value keeps its
+        // PKCS#7 padding)
+        Ok(master_keys)
+            if crate::cipherstring::pkcs7_unpad(master_keys.data())
+                .is_none_or(|key| key.len() != 64) =>
+        {
+            Err(Error::UnsupportedAccountEncryption)
+        }
         Ok(master_keys) => Ok(crate::locked::Keys::new(master_keys)),
         Err(Error::InvalidMac) => Err(Error::IncorrectPassword {
             message: "Password is incorrect. Try again.".to_string(),
@@ -658,6 +667,52 @@ mod tests {
         db.access_token = Some("access".to_string());
         db.refresh_token = Some(refresh_token.to_string());
         db
+    }
+
+    #[test]
+    fn a_v2_user_key_is_unsupported() {
+        let password = || {
+            let mut password = crate::locked::Vec::new();
+            password.extend(b"hunter2".iter().copied());
+            crate::locked::Password::new(password)
+        };
+        let kdf = crate::api::KdfType::Pbkdf2;
+        let identity = crate::identity::Identity::new(
+            "a@example.com",
+            &password(),
+            kdf,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        let protect = |key: &[u8]| {
+            crate::cipherstring::CipherString::encrypt_symmetric(
+                &identity.keys,
+                key,
+            )
+            .unwrap()
+            .to_string()
+        };
+        let vault_key = |protected_key: &str| {
+            super::vault_key(
+                "a@example.com",
+                &password(),
+                kdf,
+                1,
+                None,
+                None,
+                protected_key,
+            )
+        };
+
+        let key = vault_key(&protect(&[7; 64])).unwrap();
+        assert_eq!(key.as_bytes(), [7; 64]);
+        // a padded COSE key is longer
+        assert!(matches!(
+            vault_key(&protect(&[7; 112])),
+            Err(crate::error::Error::UnsupportedAccountEncryption)
+        ));
     }
 
     #[test]

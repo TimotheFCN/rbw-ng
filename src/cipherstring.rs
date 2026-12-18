@@ -85,6 +85,8 @@ impl CipherString {
                     .map_err(|source| Error::InvalidBase64 { source })?;
                 Ok(Self::Asymmetric { ciphertext })
             }
+            // COSE_Encrypt0, which only V2 accounts use
+            7 => Err(Error::UnsupportedAccountEncryption),
             _ => {
                 if ty < 6 {
                     Err(Error::TooOldCipherStringType { ty: ty.to_string() })
@@ -363,6 +365,22 @@ mod test {
         for broken in ["2.", "2.a|b", "!.x", "2.AAAA|AAAA|AAAA"] {
             assert!(CipherString::new(broken).is_err(), "{broken}");
         }
+    }
+
+    #[test]
+    fn a_v2_cipherstring_is_unsupported() {
+        assert!(matches!(
+            CipherString::new("7.AAAA"),
+            Err(Error::UnsupportedAccountEncryption)
+        ));
+        assert!(matches!(
+            CipherString::new("0.AAAA"),
+            Err(Error::TooOldCipherStringType { .. })
+        ));
+        assert!(matches!(
+            CipherString::new("8.AAAA"),
+            Err(Error::UnimplementedCipherStringType { .. })
+        ));
     }
 
     #[test]

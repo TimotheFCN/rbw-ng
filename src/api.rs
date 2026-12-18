@@ -468,8 +468,9 @@ struct SyncResCipher {
     organization_id: Option<String>,
     #[serde(rename = "CollectionIds", alias = "collectionIds", default)]
     collection_ids: Option<Vec<String>>,
+    // null in the items of V2 accounts, which keep it in an encrypted blob
     #[serde(rename = "Name", alias = "name")]
-    name: String,
+    name: Option<String>,
     #[serde(rename = "Login", alias = "login")]
     login: Option<CipherLogin>,
     #[serde(rename = "Card", alias = "card")]
@@ -649,7 +650,7 @@ impl SyncResCipher {
                 .unwrap_or_default(),
             folder,
             folder_id: folder_id.map(std::string::ToString::to_string),
-            name: self.name.clone(),
+            name: self.name.clone()?,
             data,
             fields,
             notes: self.notes.clone(),
@@ -703,6 +704,14 @@ struct SyncResCollection {
 }
 
 impl SyncRes {
+    // Whether the account uses Bitwarden's newer encryption: its private
+    // key is a COSE_Encrypt0 (type 7), or its items keep their name in an
+    // encrypted blob.
+    fn is_v2_account(&self) -> bool {
+        self.profile.private_key.starts_with("7.")
+            || self.ciphers.iter().any(|cipher| cipher.name.is_none())
+    }
+
     // The organizations, named by their id when the server sends no name.
     fn organizations(&self) -> Vec<crate::db::Organization> {
         self.profile
@@ -1457,7 +1466,10 @@ struct FoldersPostReq {
 // Used for the Bitwarden-Client-Name header. Accepted values:
 // https://github.com/bitwarden/server/blob/main/src/Core/Enums/BitwardenClient.cs
 const BITWARDEN_CLIENT: &str = "cli";
-const BITWARDEN_CLIENT_VERSION: &str = "2024.12.0";
+// Bitwarden refuses to log a V2 account in from a desktop client older
+// than 2026.10.2, and Vaultwarden sends SSH keys only to 2024.12.0 and
+// later. This is the version of Bitwarden's own CLI at the time.
+const BITWARDEN_CLIENT_VERSION: &str = "2026.11.1";
 
 // Icons are a few kilobytes; Bitwarden's icon service caches only those up
 // to 50 kB.
@@ -2009,6 +2021,9 @@ impl Client {
         match res.status() {
             reqwest::StatusCode::OK => {
                 let sync_res: SyncRes = res.json_with_path().await?;
+                if sync_res.is_v2_account() {
+                    return Err(Error::UnsupportedAccountEncryption);
+                }
                 let entries = {
                     // the last folder with an id wins, as it always did
                     let folders: std::collections::HashMap<_, _> = sync_res
@@ -2961,6 +2976,23 @@ mod tests {
             .unwrap();
             assert_eq!(sync_res.collections(), []);
         }
+    }
+
+    #[test]
+    fn a_v2_account_is_told_apart() {
+        let sync_res = |private_key: &str, name: &str| -> SyncRes {
+            serde_json::from_str(&format!(
+                r#"{{"folders": [], "profile": {{"id": "u", "key": "2.k",
+                    "privateKey": "{private_key}", "organizations": []}},
+                    "ciphers": [{{"id": "e1", "name": {name}, "reprompt": 0,
+                        "secureNote": {{"type": 0}}}}]}}"#
+            ))
+            .unwrap()
+        };
+        assert!(!sync_res("2.p", r#""2.n""#).is_v2_account());
+        assert!(sync_res("7.p", r#""2.n""#).is_v2_account());
+        // an item whose name is in its encrypted blob
+        assert!(sync_res("2.p", "null").is_v2_account());
     }
 
     #[test]

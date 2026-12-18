@@ -273,6 +273,12 @@ impl Request {
         } else {
             key.extend(bytes.iter().copied());
         }
+        // a V2 account's user key is a padded COSE key
+        if key.data().len() > 64 {
+            return Err(
+                crate::error::Error::UnsupportedAccountEncryption.into()
+            );
+        }
         anyhow::ensure!(
             key.data().len() == 64,
             "unsupported device approval user key"
