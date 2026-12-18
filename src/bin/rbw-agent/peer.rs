@@ -309,17 +309,31 @@ impl Step {
     }
 }
 
-// The programs behind a sign request: the ones an approval covers, and
-// where the request came from when the kernel lets the agent name a program
-// above them, such as the terminal that started the session.
+// The programs behind a sign request: the ones a prompt lists, from the one
+// that asked up, how many of them an approval covers, and where the request
+// came from when the kernel lets the agent name a program above them, such
+// as the terminal that started the session.
+//
+// A prompt lists the programs an approval covers. When it covers none, as
+// for a program of another user (sudo ssh) or one that goes by a shell's
+// name, the prompt still names the program that asked, and never only the
+// one at the top, which is a terminal or the init system whatever asked.
 pub struct Chain {
-    covered: Vec<Step>,
+    shown: Vec<Step>,
+    // how many of `shown` an approval covers, from the first
+    covered: usize,
     started_from: Option<String>,
 }
 
 impl Chain {
+    // The programs a prompt lists.
+    pub fn shown(&self) -> &[Step] {
+        &self.shown
+    }
+
+    // Those of them that an approval covers.
     pub fn covered(&self) -> &[Step] {
-        &self.covered
+        &self.shown[..self.covered]
     }
 
     pub fn started_from(&self) -> Option<&str> {
@@ -329,18 +343,18 @@ impl Chain {
     // The kernel's name for the program that connected, when an approval
     // can cover it.
     pub fn asking_kernel_name(&self) -> Option<&str> {
-        self.covered.first().map(|step| step.kernel_name.as_str())
+        self.covered().first().map(|step| step.kernel_name.as_str())
     }
 
     // What an approval for this request covers.
     pub fn ids(&self) -> Vec<Id> {
-        self.covered.iter().filter_map(|step| step.id).collect()
+        self.covered().iter().filter_map(|step| step.id).collect()
     }
 
     // For the log: the same chain on one line.
     pub fn one_line(&self) -> String {
         let mut out = self
-            .covered
+            .shown
             .iter()
             .map(Step::log_label)
             .collect::<Vec<_>>()
@@ -360,6 +374,14 @@ impl Chain {
 
 #[cfg(test)]
 impl Chain {
+    // A program that asked and that no approval covers, inside another.
+    pub fn uncovered(name: &str, inside: &str) -> Self {
+        let mut chain = Self::of(&[name]);
+        chain.covered = 0;
+        chain.started_from = Some(inside.to_string());
+        chain
+    }
+
     // Programs of the agent's own user, from the one that asked up, each
     // covered by an approval.
     pub fn of(names: &[&str]) -> Self {
@@ -374,9 +396,10 @@ impl Chain {
                 interactive_shell: false,
                 id: Some(Id::new(pid, 1)),
             })
-            .collect();
+            .collect::<Vec<_>>();
         Self {
-            covered,
+            covered: covered.len(),
+            shown: covered,
             started_from: None,
         }
     }
@@ -401,12 +424,8 @@ impl Id {
 // and so names "an unknown program" and covers nothing, when the process
 // behind the peer's pid is no longer the one that connected.
 pub fn describe_chain(peer: Option<Peer>) -> Chain {
-    let unknown = Chain {
-        covered: Vec::new(),
-        started_from: None,
-    };
     let Some(peer) = peer else {
-        return unknown;
+        return chain_from(Vec::new());
     };
     let Some(started) = peer.started else {
         log::warn!(
@@ -414,34 +433,40 @@ pub fn describe_chain(peer: Option<Peer>) -> Chain {
              connection was accepted",
             peer.pid
         );
-        return unknown;
+        return chain_from(Vec::new());
     };
-    let mut steps = walk(peer.pid, started);
+    let steps = walk(peer.pid, started);
     if steps.is_empty() {
         log::warn!(
             "the program that connected (pid {}) has exited, or its pid now \
              belongs to another program",
             peer.pid
         );
-        return unknown;
     }
+    chain_from(steps)
+}
+
+// The chain of the programs behind a request, from the one that asked up.
+fn chain_from(mut steps: Vec<Step>) -> Chain {
     // what the agent can identify (owned by the same user, with a start
     // time) is what an approval can cover
     let identifiable =
         steps.iter().take_while(|step| step.id.is_some()).count();
-    let mut covered_len = covered_len(&steps, identifiable);
     // the prompt can only show so much, and what it can't show is not
     // covered either: what the person approves is what they see
-    covered_len = covered_len.min(MAX_COVERED_STEPS);
+    let covered = covered_len(&steps, identifiable).min(MAX_COVERED_STEPS);
+    // the program that asked is shown even when no approval covers it
+    let shown = covered.max(1).min(steps.len());
     // the programs above them started the line: name the one at the top,
     // which is the program the person started
     let started_from = steps
-        .get(covered_len..)
+        .get(shown..)
         .and_then(<[Step]>::last)
         .map(|step| step.name.clone());
-    steps.truncate(covered_len);
+    steps.truncate(shown);
     Chain {
-        covered: steps,
+        shown: steps,
+        covered,
         started_from,
     }
 }
@@ -1698,6 +1723,47 @@ mod tests {
         let steps = chain_of(cmdlines);
         let len = super::covered_len(&steps, steps.len());
         steps[..len].iter().map(|step| step.name.clone()).collect()
+    }
+
+    // Before, a prompt for a request that no approval covers named the
+    // program at the top alone: "Allow systemd to log in...".
+    #[test]
+    fn a_prompt_names_the_program_that_asked_when_nothing_is_covered() {
+        let with_ids = |mut steps: Vec<super::Step>, identifiable: usize| {
+            for step in steps.iter_mut().take(identifiable) {
+                step.id = Some(super::Id::new(step.pid, 1));
+            }
+            steps
+        };
+        // a program that goes by a shell's name, and one of another user
+        // (sudo ssh), which the agent can't identify
+        for (steps, asked) in [
+            (with_ids(chain_of(&["bash", "xterm", "systemd"]), 3), "bash"),
+            (with_ids(chain_of(&["ssh", "sudo", "fish"]), 0), "ssh"),
+        ] {
+            let top = steps.last().unwrap().name.clone();
+            let chain = super::chain_from(steps);
+            assert!(chain.covered().is_empty());
+            assert_eq!(chain.ids(), Vec::new());
+            assert_eq!(chain.asking_kernel_name(), None);
+            let shown: Vec<_> =
+                chain.shown().iter().map(|step| &step.name).collect();
+            assert_eq!(shown, [asked]);
+            assert_eq!(chain.started_from(), Some(top.as_str()));
+            assert!(chain.one_line().starts_with(asked));
+        }
+        // what an approval covers is what the prompt lists
+        let chain = super::chain_from(with_ids(
+            chain_of(&["ssh", "git", "fish", "xterm"]),
+            4,
+        ));
+        assert_eq!(chain.covered().len(), 2);
+        assert_eq!(chain.shown().len(), 2);
+        assert_eq!(chain.started_from(), Some("xterm"));
+        // and a program that is gone has no chain
+        let chain = super::chain_from(vec![]);
+        assert!(chain.shown().is_empty());
+        assert_eq!(chain.one_line(), "an unknown program");
     }
 
     #[test]

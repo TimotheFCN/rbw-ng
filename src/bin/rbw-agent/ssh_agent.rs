@@ -630,39 +630,27 @@ fn prompt_text(
     forwarded: bool,
     budget: PromptBudget,
 ) -> (String, usize) {
-    let steps = chain.covered();
+    let steps = chain.shown();
     if steps.is_empty() {
-        let who = chain
-            .started_from()
-            .map(|name| crate::peer::printable(name, MAX_PROMPT_NAME_CHARS));
-        let text = match (style, forwarded, who) {
-            (PromptStyle::Macos, true, Some(who)) => {
-                format!("{action} for a forwarded SSH connection from {who}")
-            }
-            (PromptStyle::Macos, true, None) => {
+        let text = match (style, forwarded) {
+            (PromptStyle::Macos, true) => {
                 format!("{action} for a forwarded SSH connection")
             }
-            (PromptStyle::Macos, false, Some(who)) => {
-                format!("{action} for {who}")
-            }
-            (PromptStyle::Macos, false, None) => {
+            (PromptStyle::Macos, false) => {
                 format!("{action} for an unknown program")
             }
-            (PromptStyle::Pinentry, true, Some(who)) => format!(
-                "Allow a forwarded SSH connection from {who} to {action}?"
-            ),
-            (PromptStyle::Pinentry, true, None) => {
+            (PromptStyle::Pinentry, true) => {
                 format!("Allow a forwarded SSH connection to {action}?")
             }
-            (PromptStyle::Pinentry, false, Some(who)) => {
-                format!("Allow {who} to {action}?")
-            }
-            (PromptStyle::Pinentry, false, None) => {
+            (PromptStyle::Pinentry, false) => {
                 format!("Allow an unknown program to {action}?")
             }
         };
         return (not_rich_text(style, text), 0);
     }
+    // nothing to keep an approval for: the program that asked is listed,
+    // and asked about every time
+    let cache_ttl = cache_ttl.filter(|_| !chain.covered().is_empty());
 
     let mut lines = match (style, cache_ttl, forwarded) {
         (PromptStyle::Macos, Some(ttl), _) => vec![
@@ -1505,6 +1493,42 @@ mod tests {
 
     // The prompt is one line of text in the system dialog, so the chain has
     // to be one program per line.
+    #[test]
+    fn the_prompt_names_a_program_that_no_approval_covers() {
+        let chain = crate::peer::Chain::uncovered("bash", "xterm");
+        let ttl = std::time::Duration::from_secs(600);
+        for cache_ttl in [Some(ttl), None] {
+            let (text, kept) = prompt_text(
+                &chain,
+                &action_text("work", None),
+                PromptStyle::Pinentry,
+                cache_ttl,
+                false,
+                PINENTRY_BUDGET,
+            );
+            assert_eq!(
+                text,
+                "Allow this program to sign with the SSH key \"work\"?\n  \
+                 bash (pid 10)\n(inside xterm)"
+            );
+            assert_eq!(kept, 0);
+            let (text, kept) = prompt_text(
+                &chain,
+                &action_text("work", None),
+                PromptStyle::Macos,
+                cache_ttl,
+                false,
+                MACOS_BUDGET,
+            );
+            assert_eq!(
+                text,
+                "sign with the SSH key \"work\" for:\n  bash (pid 10)\n\
+                 (inside xterm)"
+            );
+            assert_eq!(kept, 0);
+        }
+    }
+
     #[tokio::test]
     async fn the_prompt_lists_the_programs_one_under_another() {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();
