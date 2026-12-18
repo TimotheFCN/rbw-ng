@@ -78,6 +78,15 @@ It needs Python 3.10+ with `cryptography`. `--bin DIR` runs another build,
 such as `target/release`. Without the raised rate limits, it fails late with
 HTTP 429.
 
+`--mail HOST:PORT` checks two-step codes sent by email, and nothing else.
+The check listens there for the server's mail, so it has to be an address
+the container reaches, and the server one of its own, as a Vaultwarden
+that sends mail wants invitations accepted by mail. Start a second one as
+above, on another port, with `-e SMTP_HOST=172.17.0.1 -e SMTP_PORT=8025
+-e SMTP_SECURITY=off -e SMTP_FROM=vaultwarden@example.com` (Docker's
+gateway, from `docker network inspect bridge`), and pass its `--server`
+with `--mail 172.17.0.1:8025`.
+
 `--v2` also checks accounts with Bitwarden's newer ("V2") account
 encryption. It needs `vaultwarden/server:testing` (CI pins the digest in
 tests.yaml), started as above, and a `cryptography` with ML-DSA, which

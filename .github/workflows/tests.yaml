@@ -106,10 +106,25 @@ jobs:
         env:
           SERVER: ${{ steps.vaultwarden-v2.outputs.url }}
           PYTHONDONTWRITEBYTECODE: 1
+      # Two-step codes sent by email, from a server of its own: one that
+      # sends mail has invitations accepted by mail, which the checks above
+      # don't do
+      - id: vaultwarden-mail
+        uses: ./.github/actions/vaultwarden
+        with:
+          name: vaultwarden-mail
+          port: "8082"
+          mail-port: "8025"
+      - run: tools/scripting-check --server "$SERVER" --mail "$MAIL"
+        env:
+          SERVER: ${{ steps.vaultwarden-mail.outputs.url }}
+          MAIL: ${{ steps.vaultwarden-mail.outputs.mail }}
+          PYTHONDONTWRITEBYTECODE: 1
       - if: failure()
         run: |
           docker logs vaultwarden 2>&1 | tail -100
           docker logs vaultwarden-v2 2>&1 | tail -100 || true
+          docker logs vaultwarden-mail 2>&1 | tail -100 || true
 
   linux-musl:
     runs-on: ubuntu-24.04

@@ -13,11 +13,21 @@ inputs:
   port:
     description: The port on 127.0.0.1 it listens on
     default: "8080"
+  mail-port:
+    description: >
+      A port for the server to send its mail to, on the address the
+      container reaches this computer at; without one it sends none
+    default: ""
 
 outputs:
   url:
     description: The server's URL
     value: ${{ steps.start.outputs.url }}
+  mail:
+    description: >
+      Where the server sends its mail, for tools/scripting-check --mail;
+      empty without a mail-port
+    value: ${{ steps.start.outputs.mail }}
 
 runs:
   using: composite
@@ -28,16 +38,27 @@ runs:
         IMAGE: ${{ inputs.image }}
         NAME: ${{ inputs.name }}
         PORT: ${{ inputs.port }}
+        MAIL_PORT: ${{ inputs.mail-port }}
       run: |
         sudo apt-get update -q
         sudo apt-get install -y -q --no-install-recommends python3-cryptography
+        # Mail goes to the check itself, which listens where containers
+        # reach this computer: the gateway of Docker's network.
+        mail=()
+        if [ -n "$MAIL_PORT" ]; then
+          gateway=$(docker network inspect bridge \
+            --format '{{(index .IPAM.Config 0).Gateway}}')
+          mail=(-e "SMTP_HOST=$gateway" -e "SMTP_PORT=$MAIL_PORT"
+            -e SMTP_SECURITY=off -e SMTP_FROM=vaultwarden@example.com)
+          echo "mail=$gateway:$MAIL_PORT" >>"$GITHUB_OUTPUT"
+        fi
         # Volatile storage: the container keeps nothing. The check logs in
         # many times, so the rate limits are lifted.
         docker run -d --name "$NAME" -p "127.0.0.1:$PORT:80" \
           -e SIGNUPS_ALLOWED=true -e I_REALLY_WANT_VOLATILE_STORAGE=true \
           -e LOGIN_RATELIMIT_MAX_BURST=1000 -e LOGIN_RATELIMIT_SECONDS=1 \
           -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
-          "$IMAGE" >/dev/null
+          "${mail[@]}" "$IMAGE" >/dev/null
         url=http://127.0.0.1:$PORT
         for try in $(seq 60); do
           if curl -sf "$url/alive" >/dev/null; then break; fi
