@@ -275,14 +275,13 @@ impl CipherString {
         keys: &crate::locked::Keys,
         content: crate::cose::Content,
     ) -> Result<crate::locked::Vec> {
-        let mut res = crate::locked::Vec::new();
-        match self {
+        let res = match self {
             Self::Symmetric {
                 iv,
                 ciphertext,
                 mac,
             } => {
-                res.extend(ciphertext.iter().copied());
+                let mut res = in_locked_memory(ciphertext)?;
                 let cipher =
                     decrypt_common_symmetric(keys, iv, ciphertext, mac)?;
                 let len = cipher
@@ -292,6 +291,7 @@ impl CipherString {
                     .map_err(|source| Error::Decrypt { source })?
                     .len();
                 res.truncate(len);
+                res
             }
             Self::Cose(message) => {
                 if message.content() != Some(content) {
@@ -299,7 +299,7 @@ impl CipherString {
                         reason: "a value of another content type".to_string(),
                     });
                 }
-                res.extend(message.decrypt_value(keys)?.iter().copied());
+                in_locked_memory(&message.decrypt_value(keys)?)?
             }
             Self::Asymmetric { .. } => {
                 return Err(Error::InvalidCipherString {
@@ -308,7 +308,7 @@ impl CipherString {
                             .to_string(),
                 });
             }
-        }
+        };
         Ok(res)
     }
 
@@ -367,11 +367,9 @@ impl CipherString {
             // XXX it'd be great if the rsa crate would let us decrypt
             // into a preallocated buffer directly to avoid the
             // intermediate vec that needs to be manually zeroized, etc
-            let mut res = crate::locked::Vec::new();
-            res.extend(bytes.iter().copied());
+            let res = in_locked_memory(&bytes);
             bytes.zeroize();
-
-            Ok(res)
+            res
         } else {
             Err(Error::InvalidCipherString {
                 reason:
@@ -380,6 +378,24 @@ impl CipherString {
             })
         }
     }
+}
+
+// Locked memory has a fixed size, enough for any key, and a cipherstring
+// comes from the server or the local copy of the vault: one that is longer
+// is refused rather than left to overflow it.
+fn in_locked_memory(bytes: &[u8]) -> Result<crate::locked::Vec> {
+    if bytes.len() > crate::locked::CAPACITY {
+        return Err(Error::InvalidCipherString {
+            reason: format!(
+                "{} bytes where a key is expected, which has at most {}",
+                bytes.len(),
+                crate::locked::CAPACITY
+            ),
+        });
+    }
+    let mut locked = crate::locked::Vec::new();
+    locked.extend(bytes.iter().copied());
+    Ok(locked)
 }
 
 fn decrypt_common_symmetric(
@@ -489,6 +505,22 @@ mod test {
         let mut keys = crate::locked::Vec::new();
         keys.extend((0..64).map(|i: u8| i.wrapping_mul(37)));
         crate::locked::Keys::new(keys)
+    }
+
+    // a key is decrypted into locked memory of a fixed size
+    #[test]
+    fn a_key_too_long_for_locked_memory_is_refused() {
+        let keys = keys();
+        let long = vec![7; crate::locked::CAPACITY + 1];
+        let encrypted = CipherString::encrypt_symmetric(&keys, &long)
+            .unwrap()
+            .to_string();
+        let parsed = CipherString::new(&encrypted).unwrap();
+        assert!(matches!(
+            parsed
+                .decrypt_locked_symmetric(&keys, crate::cose::Content::Pkcs8),
+            Err(Error::InvalidCipherString { .. })
+        ));
     }
 
     #[test]
