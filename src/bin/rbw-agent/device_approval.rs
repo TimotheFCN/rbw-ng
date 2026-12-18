@@ -1,6 +1,5 @@
 use std::{
     future::Future,
-    io::Write as _,
     os::fd::OwnedFd,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -73,10 +72,11 @@ pub async fn unlock(
 
 // An SSH agent request that needs the vault unlocked: waits for the device
 // approval in flight, or starts one, while the client stays connected.
-// `program` names who asks, for the person approving.
+// `peer` is the program that connected, whose terminal shows the
+// fingerprint, and `program` names who asks, for the person approving.
 pub async fn unlock_ssh(
     socket: &OwnedFd,
-    mut terminal: Option<std::fs::File>,
+    peer: Option<crate::peer::Peer>,
     program: &str,
     state: &Arc<Mutex<State>>,
 ) -> anyhow::Result<()> {
@@ -101,24 +101,46 @@ pub async fn unlock_ssh(
         "an SSH agent request waits for device approval to unlock the \
          vault, with the fingerprint {phrase}, for {program}"
     );
-    if let Some(terminal) = &mut terminal {
-        // the terminal may be in raw mode, as ssh puts it in for a session,
-        // where a line feed alone doesn't go back to the start of the line
-        let _ = write!(
-            terminal,
+    // the terminal may be in raw mode, as ssh puts it in for a session,
+    // where a line feed alone doesn't go back to the start of the line
+    tell_terminal(
+        peer,
+        format!(
             "\r\nrbw-agent: an SSH agent request needs the vault unlocked.\r\n\
              Asked by: {program}\r\n\
              Device approval fingerprint: {phrase}\r\n\
              Approve only if this phrase matches the one on your other Bitwarden device.\r\n\
              Waiting for approval (Ctrl-C to cancel)…\r\n"
-        );
-    }
+        ),
+    );
     tokio::select! {
         biased;
         () = ssh_stops(socket, state) => Err(canceled()),
         result = approval.finished() => result,
     }
 }
+
+// Writes `message` to the terminal of the program that connected, if it
+// has one, on Linux. Finding the terminal reads /proc and opens a path
+// under the program's own root, which can be a FUSE mount that never
+// answers: that blocks a thread of its own rather than one of the async
+// workers, and the request doesn't wait for it.
+#[cfg(target_os = "linux")]
+fn tell_terminal(peer: Option<crate::peer::Peer>, message: String) {
+    let Some(peer) = peer else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+
+        if let Some(mut terminal) = crate::peer::terminal(peer) {
+            let _ = terminal.write_all(message.as_bytes());
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tell_terminal(_peer: Option<crate::peer::Peer>, _message: String) {}
 
 // rbw ssh-agent approval: the oldest SSH request that waits for a device
 // approval, once there is one.

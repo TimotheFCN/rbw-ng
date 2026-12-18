@@ -162,13 +162,9 @@ impl SshSession {
                         "could not monitor the SSH agent connection: {error}"
                     )
                 })?;
-                #[cfg(target_os = "linux")]
-                let terminal = self.peer.and_then(crate::peer::terminal);
-                #[cfg(not(target_os = "linux"))]
-                let terminal = None;
                 crate::device_approval::unlock_ssh(
                     socket,
-                    terminal,
+                    self.peer,
                     &program,
                     &self.state,
                 )
