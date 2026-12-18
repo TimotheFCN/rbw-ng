@@ -2,7 +2,10 @@ use std::{
     future::Future,
     io::Write as _,
     os::fd::OwnedFd,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+    },
     time::{Duration, SystemTime},
 };
 
@@ -308,7 +311,7 @@ async fn approval_for(
     let slot = &mut locked.device_approval;
     // a request for another account would fail once approved
     slot.config_changed(&config);
-    if let Some(approval) = slot.join() {
+    if let Some(approval) = slot.join(asking) {
         return Ok(Some(approval));
     }
     if asking == Asking::SshAgent {
@@ -319,9 +322,12 @@ async fn approval_for(
         }
     }
     let state = state.clone();
-    Ok(Some(slot.start(account, APPROVAL_TIMEOUT, move |flight| {
-        approve(flight, state)
-    })))
+    Ok(Some(slot.start(
+        asking,
+        account,
+        APPROVAL_TIMEOUT,
+        move |flight| approve(flight, state),
+    )))
 }
 
 // What the server and the approving device know the request by. A change
@@ -390,6 +396,9 @@ struct Flight {
     stop: watch::Sender<Option<Stop>>,
     // when the approval ended, once it did
     ended: std::sync::OnceLock<std::time::Instant>,
+    // how many wait for it: people, and SSH requests
+    people: AtomicUsize,
+    programs: AtomicUsize,
 }
 
 impl Flight {
@@ -405,6 +414,21 @@ impl Flight {
     fn open(&self) -> bool {
         self.stopped().is_none()
             && !matches!(*self.status.borrow(), Status::Done(_))
+    }
+
+    fn waiters(&self, asking: Asking) -> &AtomicUsize {
+        match asking {
+            Asking::Person => &self.people,
+            Asking::SshAgent => &self.programs,
+        }
+    }
+
+    // Whether someone still waits for the vault to be unlocked: a person,
+    // or an SSH request while ssh_unlock_with_device is on.
+    fn wanted(&self, ssh_unlock_with_device: bool) -> bool {
+        self.people.load(Ordering::SeqCst) > 0
+            || (ssh_unlock_with_device
+                && self.programs.load(Ordering::SeqCst) > 0)
     }
 }
 
@@ -467,17 +491,14 @@ impl Slot {
         })
     }
 
-    fn join(&self) -> Option<Approval> {
+    fn join(&self, asking: Asking) -> Option<Approval> {
         let ticket = self.flight().filter(|ticket| ticket.flight.open())?;
-        let status = ticket.flight.status.subscribe();
-        Some(Approval {
-            _ticket: ticket,
-            status,
-        })
+        Some(Approval::new(ticket, asking))
     }
 
     fn start<W, F>(
         &mut self,
+        asking: Asking,
         account: Account,
         timeout: Duration,
         work: W,
@@ -491,9 +512,10 @@ impl Slot {
             status: watch::Sender::new(Status::Starting),
             stop: watch::Sender::new(None),
             ended: std::sync::OnceLock::new(),
+            people: AtomicUsize::new(0),
+            programs: AtomicUsize::new(0),
         });
         self.last = Some(flight.clone());
-        let status = flight.status.subscribe();
         let task =
             tokio::spawn(run(flight.clone(), timeout, work(flight.clone())));
         let ticket = Arc::new(Ticket {
@@ -501,10 +523,7 @@ impl Slot {
             task: task.abort_handle(),
         });
         self.flight = Some(Arc::downgrade(&ticket));
-        Approval {
-            _ticket: ticket,
-            status,
-        }
+        Approval::new(ticket, asking)
     }
 
     // The first reason to stop is the one that counts.
@@ -528,6 +547,18 @@ impl Slot {
         self.stop(Stop::Canceled);
     }
 
+    // ssh_unlock_with_device was turned off: an approval that only SSH
+    // requests wait for is canceled, as rbw lock would. One that a person
+    // waits for too goes on for them.
+    pub fn ssh_unlock_turned_off(&self) {
+        if self
+            .flight()
+            .is_some_and(|ticket| !ticket.flight.wanted(false))
+        {
+            self.cancel();
+        }
+    }
+
     // Cancels the approval if the server or the account it is for changed.
     pub fn config_changed(&self, config: &rbw::config::Config) {
         if self.flight().is_some_and(|ticket| {
@@ -539,11 +570,31 @@ impl Slot {
 }
 
 pub struct Approval {
-    _ticket: Arc<Ticket>,
+    ticket: Arc<Ticket>,
+    asking: Asking,
     status: watch::Receiver<Status>,
 }
 
+impl Drop for Approval {
+    fn drop(&mut self) {
+        self.ticket
+            .flight
+            .waiters(self.asking)
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Approval {
+    fn new(ticket: Arc<Ticket>, asking: Asking) -> Self {
+        ticket.flight.waiters(asking).fetch_add(1, Ordering::SeqCst);
+        let status = ticket.flight.status.subscribe();
+        Self {
+            ticket,
+            asking,
+            status,
+        }
+    }
+
     // The fingerprint phrase, once the server has the request; None when
     // the vault was unlocked before that.
     pub async fn fingerprint(&mut self) -> anyhow::Result<Option<String>> {
@@ -741,6 +792,15 @@ async fn approve(
     if !state.needs_unlock() {
         return Ok(());
     }
+    // Whoever asked may have left, an SSH client by hanging up, since the
+    // last time the agent looked: nobody would be waiting for the unlock.
+    if !flight.wanted(state.ssh_unlock_with_device) {
+        log::info!(
+            "a device approval arrived after every request for it stopped \
+             waiting: the vault stays locked"
+        );
+        return Err(canceled());
+    }
     // The monotonic timer may pause while the host is suspended.
     if started
         .elapsed()
@@ -814,11 +874,14 @@ mod tests {
         let (end, ended) = tokio::sync::oneshot::channel();
         let (alive, _gone) = tokio::sync::oneshot::channel();
         let mut first = slot.start(
+            Asking::Person,
             account(),
             APPROVAL_TIMEOUT,
             work(&runs, ended, alive),
         );
-        let mut second = slot.join().expect("joins the approval in flight");
+        let mut second = slot
+            .join(Asking::Person)
+            .expect("joins the approval in flight");
         assert_eq!(
             first.fingerprint().await.unwrap().as_deref(),
             Some("alpha bravo")
@@ -833,7 +896,7 @@ mod tests {
         second.finished().await.unwrap();
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         // a finished approval takes no one else
-        assert!(slot.join().is_none());
+        assert!(slot.join(Asking::Person).is_none());
     }
 
     #[tokio::test]
@@ -842,11 +905,12 @@ mod tests {
         let (end, ended) = tokio::sync::oneshot::channel();
         let (alive, _gone) = tokio::sync::oneshot::channel();
         let mut first = slot.start(
+            Asking::Person,
             account(),
             APPROVAL_TIMEOUT,
             work(&Arc::default(), ended, alive),
         );
-        let mut second = slot.join().unwrap();
+        let mut second = slot.join(Asking::Person).unwrap();
         end.send(Err(coded(
             ErrorCode::DeviceApprovalDenied,
             "device approval was denied",
@@ -865,11 +929,12 @@ mod tests {
         let (_end, ended) = tokio::sync::oneshot::channel();
         let (alive, mut gone) = tokio::sync::oneshot::channel();
         let mut first = slot.start(
+            Asking::Person,
             account(),
             APPROVAL_TIMEOUT,
             work(&Arc::default(), ended, alive),
         );
-        let second = slot.join().unwrap();
+        let second = slot.join(Asking::Person).unwrap();
         first.fingerprint().await.unwrap();
         drop(first);
         tokio::task::yield_now().await;
@@ -877,7 +942,9 @@ mod tests {
             gone.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
-        let mut third = slot.join().expect("still open to new requests");
+        let mut third = slot
+            .join(Asking::Person)
+            .expect("still open to new requests");
         drop(second);
         tokio::task::yield_now().await;
         assert!(matches!(
@@ -891,15 +958,17 @@ mod tests {
         drop(third);
         // the request is dropped, and the next one starts afresh
         assert!(gone.await.is_err());
-        assert!(slot.join().is_none());
+        assert!(slot.join(Asking::Person).is_none());
     }
 
     #[tokio::test]
     async fn unlocking_another_way_ends_the_wait_successfully() {
         let mut slot = Slot::default();
         // still preparing the request
-        let mut before = slot
-            .start(account(), APPROVAL_TIMEOUT, |_| std::future::pending());
+        let mut before =
+            slot.start(Asking::Person, account(), APPROVAL_TIMEOUT, |_| {
+                std::future::pending()
+            });
         slot.unlocked();
         assert!(before.fingerprint().await.unwrap().is_none());
         before.finished().await.unwrap();
@@ -908,6 +977,7 @@ mod tests {
         let (_end, ended) = tokio::sync::oneshot::channel();
         let (alive, _gone) = tokio::sync::oneshot::channel();
         let mut waiting = slot.start(
+            Asking::Person,
             account(),
             APPROVAL_TIMEOUT,
             work(&Arc::default(), ended, alive),
@@ -922,10 +992,12 @@ mod tests {
     #[tokio::test]
     async fn a_lock_cancels_the_approval() {
         let mut slot = Slot::default();
-        let mut approval = slot
-            .start(account(), APPROVAL_TIMEOUT, |_| std::future::pending());
+        let mut approval =
+            slot.start(Asking::Person, account(), APPROVAL_TIMEOUT, |_| {
+                std::future::pending()
+            });
         slot.cancel();
-        assert!(slot.join().is_none());
+        assert!(slot.join(Asking::Person).is_none());
         let error = approval.finished().await.unwrap_err();
         assert_eq!(code(&error), ErrorCode::DeviceApprovalCanceled);
         assert_eq!(error.to_string(), "device approval was canceled");
@@ -935,11 +1007,15 @@ mod tests {
     async fn a_stop_beats_an_approval_that_is_ready() {
         let mut slot = Slot::default();
         let (ready, go) = tokio::sync::oneshot::channel::<()>();
-        let mut approval =
-            slot.start(account(), APPROVAL_TIMEOUT, |_| async {
+        let mut approval = slot.start(
+            Asking::Person,
+            account(),
+            APPROVAL_TIMEOUT,
+            |_| async {
                 go.await.unwrap();
                 Ok(())
-            });
+            },
+        );
         ready.send(()).unwrap();
         slot.cancel();
         let error = approval.finished().await.unwrap_err();
@@ -950,7 +1026,9 @@ mod tests {
     async fn an_approval_expires() {
         let mut slot = Slot::default();
         let mut approval =
-            slot.start(account(), Duration::ZERO, |_| std::future::pending());
+            slot.start(Asking::Person, account(), Duration::ZERO, |_| {
+                std::future::pending()
+            });
         let error = approval.fingerprint().await.unwrap_err();
         assert_eq!(code(&error), ErrorCode::DeviceApprovalExpired);
         assert_eq!(error.to_string(), "device approval expired");
@@ -966,6 +1044,7 @@ mod tests {
         let (end, ended) = tokio::sync::oneshot::channel();
         let (alive, _gone) = tokio::sync::oneshot::channel();
         let mut approval = slot.start(
+            Asking::Person,
             account(),
             APPROVAL_TIMEOUT,
             work(&Arc::default(), ended, alive),
@@ -996,22 +1075,67 @@ mod tests {
             .is_none());
 
         let mut expiring =
-            slot.start(account(), Duration::ZERO, |_| std::future::pending());
+            slot.start(Asking::Person, account(), Duration::ZERO, |_| {
+                std::future::pending()
+            });
         expiring.finished().await.unwrap_err();
         let error = slot.refused_recently(cooldown, now()).unwrap();
         assert_eq!(code(&error), ErrorCode::DeviceApprovalExpired);
 
         // an approval that was canceled, or that unlocked, holds off nothing
-        let mut canceled = slot
-            .start(account(), APPROVAL_TIMEOUT, |_| std::future::pending());
+        let mut canceled =
+            slot.start(Asking::Person, account(), APPROVAL_TIMEOUT, |_| {
+                std::future::pending()
+            });
         slot.cancel();
         canceled.finished().await.unwrap_err();
         assert!(slot.refused_recently(cooldown, now()).is_none());
-        let mut unlocked = slot
-            .start(account(), APPROVAL_TIMEOUT, |_| std::future::pending());
+        let mut unlocked =
+            slot.start(Asking::Person, account(), APPROVAL_TIMEOUT, |_| {
+                std::future::pending()
+            });
         slot.unlocked();
         unlocked.finished().await.unwrap();
         assert!(slot.refused_recently(cooldown, now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_approval_knows_who_still_wants_the_unlock() {
+        let mut slot = Slot::default();
+        let person =
+            slot.start(Asking::Person, account(), APPROVAL_TIMEOUT, |_| {
+                std::future::pending()
+            });
+        let program = slot.join(Asking::SshAgent).unwrap();
+        let flight = slot.last.clone().unwrap();
+        assert!(flight.wanted(true) && flight.wanted(false));
+        drop(person);
+        // an SSH request wants it only while ssh_unlock_with_device is on
+        assert!(flight.wanted(true) && !flight.wanted(false));
+        drop(program);
+        assert!(!flight.wanted(true));
+    }
+
+    #[tokio::test]
+    async fn turning_ssh_unlock_off_cancels_what_only_ssh_requests_wait_for()
+    {
+        let mut slot = Slot::default();
+        let mut program =
+            slot.start(Asking::SshAgent, account(), APPROVAL_TIMEOUT, |_| {
+                std::future::pending()
+            });
+        slot.ssh_unlock_turned_off();
+        let error = program.finished().await.unwrap_err();
+        assert_eq!(code(&error), ErrorCode::DeviceApprovalCanceled);
+
+        // a person who waits too keeps it going
+        let _program =
+            slot.start(Asking::SshAgent, account(), APPROVAL_TIMEOUT, |_| {
+                std::future::pending()
+            });
+        let _person = slot.join(Asking::Person).unwrap();
+        slot.ssh_unlock_turned_off();
+        assert!(slot.join(Asking::Person).is_some());
     }
 
     #[test]
@@ -1061,10 +1185,12 @@ mod tests {
         config.email = Some("Someone@Example.com".to_string());
         config.base_url = Some("https://vault.example.com".to_string());
         let mut slot = Slot::default();
-        let _approval =
-            slot.start(Account::of(&config), APPROVAL_TIMEOUT, |_| {
-                std::future::pending()
-            });
+        let _approval = slot.start(
+            Asking::Person,
+            Account::of(&config),
+            APPROVAL_TIMEOUT,
+            |_| std::future::pending(),
+        );
 
         config.lock_timeout = 60;
         config.sync_interval = 0;
@@ -1073,11 +1199,11 @@ mod tests {
             std::num::NonZeroU64::new(5).unwrap();
         config.email = Some(" someone@example.com".to_string());
         slot.config_changed(&config);
-        assert!(slot.join().is_some());
+        assert!(slot.join(Asking::Person).is_some());
 
         config.email = Some("someone.else@example.com".to_string());
         slot.config_changed(&config);
-        assert!(slot.join().is_none());
+        assert!(slot.join(Asking::Person).is_none());
 
         for change in [
             |config: &mut rbw::config::Config| {
@@ -1093,13 +1219,15 @@ mod tests {
             config.email = Some("someone@example.com".to_string());
             config.base_url = Some("https://vault.example.com".to_string());
             let mut slot = Slot::default();
-            let _approval =
-                slot.start(Account::of(&config), APPROVAL_TIMEOUT, |_| {
-                    std::future::pending()
-                });
+            let _approval = slot.start(
+                Asking::Person,
+                Account::of(&config),
+                APPROVAL_TIMEOUT,
+                |_| std::future::pending(),
+            );
             change(&mut config);
             slot.config_changed(&config);
-            assert!(slot.join().is_none());
+            assert!(slot.join(Asking::Person).is_none());
         }
     }
 }

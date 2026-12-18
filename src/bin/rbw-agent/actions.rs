@@ -756,6 +756,10 @@ pub async fn reload_config(
     }
     state.ssh_confirm = new_ssh_confirm;
     state.ssh_confirm_ttl = new_ssh_confirm_ttl;
+    // SSH requests stop waiting for a device approval once it is off
+    if state.ssh_unlock_with_device && !config.ssh_unlock_with_device {
+        state.device_approval.ssh_unlock_turned_off();
+    }
     state.ssh_unlock_with_device = config.ssh_unlock_with_device;
     #[cfg(target_os = "macos")]
     {
