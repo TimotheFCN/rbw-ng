@@ -1891,7 +1891,7 @@ async fn seal(
     // key of its own tells whether it has attachments
     let server = match &base {
         Some(base) if base.blob.is_none() || base.key.is_none() => {
-            Some(server_cipher(&db, &base.id).await?)
+            Some(server_cipher(&state, &db, &base.id).await?)
         }
         _ => None,
     };
@@ -2071,6 +2071,7 @@ async fn seal_plaintexts(
 }
 
 async fn server_cipher(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     db: &rbw::db::Db,
     id: &str,
 ) -> anyhow::Result<serde_json::Value> {
@@ -2084,7 +2085,10 @@ async fn server_cipher(
             .await
             .context("failed to fetch the entry from the server")?;
     if let Some(tokens) = tokens {
-        // the rbw command line may have written the db meanwhile
+        // the state locked, so that no sync writes the local copy between
+        // this read of it and this write, which would put the older vault
+        // back; the rbw command line may have written it meanwhile
+        let _state = state.lock().await;
         let mut db = load_db().await?;
         tokens.store_in(&mut db);
         save_db(&db).await?;
