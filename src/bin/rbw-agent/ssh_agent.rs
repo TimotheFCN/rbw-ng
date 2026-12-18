@@ -147,10 +147,7 @@ impl SshSession {
                     )
                 })?;
                 #[cfg(target_os = "linux")]
-                let terminal = self
-                    .peer
-                    .map(|peer| peer.pid())
-                    .and_then(crate::peer::terminal);
+                let terminal = self.peer.and_then(crate::peer::terminal);
                 #[cfg(not(target_os = "linux"))]
                 let terminal = None;
                 crate::device_approval::unlock_ssh(

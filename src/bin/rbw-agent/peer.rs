@@ -179,36 +179,69 @@ fn is_running(pidfd: &std::os::fd::OwnedFd) -> bool {
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+// The terminal of the program that connected, to show it a device
+// approval's fingerprint. Everything is read through one open /proc/<pid>
+// directory, which stays with the process it was opened for: a pid that
+// went to another program before the open shows another start time, and
+// one that goes after it fails every read. So the terminal is never another
+// program's.
 #[cfg(target_os = "linux")]
-pub fn terminal(pid: libc::pid_t) -> Option<std::fs::File> {
+pub fn terminal(peer: Peer) -> Option<std::fs::File> {
+    use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let device = tty_device(&stat)?;
+    let started = peer.started?;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(format!("/proc/{}", peer.pid))
+        .ok()?;
+    let mut stat = String::new();
+    open_at(&dir, c"stat", libc::O_RDONLY)?
+        .read_to_string(&mut stat)
+        .ok()?;
+    let stat = parse_proc_stat(&stat)?;
+    if stat.started != started {
+        return None;
+    }
+    let device = libc::dev_t::from(stat.tty?);
     let major = libc::major(device);
     let minor = libc::minor(device);
+    // through the process's own root, which a container changes
     let path = match (major, minor) {
-        (136..=143, _) => format!("pts/{}", (major - 136) * 256 + minor),
-        (4, 1..=63) => format!("tty{minor}"),
+        (136..=143, _) => {
+            format!("root/dev/pts/{}", (major - 136) * 256 + minor)
+        }
+        (4, 1..=63) => format!("root/dev/tty{minor}"),
         _ => return None,
     };
-    let tty = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
-        .open(format!("/proc/{pid}/root/dev/{path}"))
-        .ok()?;
+    let tty = open_at(
+        &dir,
+        &std::ffi::CString::new(path).ok()?,
+        libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW,
+    )?;
     let metadata = tty.metadata().ok()?;
     (metadata.rdev() == device
-        && metadata.uid() == rustix::process::getuid().as_raw()
+        && metadata.uid() == current_uid()
         && rustix::termios::isatty(&tty))
     .then_some(tty)
 }
 
 #[cfg(target_os = "linux")]
-fn tty_device(stat: &str) -> Option<libc::dev_t> {
-    let (_, fields) = stat.rsplit_once(')')?;
-    let tty: i32 = fields.split_ascii_whitespace().nth(4)?.parse().ok()?;
-    (tty != 0).then(|| u32::from_ne_bytes(tty.to_ne_bytes()).into())
+fn open_at(
+    dir: &std::fs::File,
+    path: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> Option<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    // SAFETY: path is NUL terminated, and dir is open for the call.
+    let fd = unsafe {
+        libc::openat(dir.as_raw_fd(), path.as_ptr(), flags | libc::O_CLOEXEC)
+    };
+    // SAFETY: the kernel gave this descriptor to the agent, which owns it
+    // from now on.
+    (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 // Lightweight description of the connecting process alone, without walking
@@ -1154,11 +1187,14 @@ struct ProcStat {
     name: String,
     parent: Option<libc::pid_t>,
     sid: Option<libc::pid_t>,
+    // the controlling terminal, as the kernel encodes its device number
+    tty: Option<u32>,
     started: u64,
 }
 
 // Parses /proc/<pid>/stat:
-// "<pid> (<comm>) <state> <ppid> <pgrp> <session> ... <starttime> ...".
+// "<pid> (<comm>) <state> <ppid> <pgrp> <session> <tty_nr> ... <starttime>
+// ...".
 // The name can itself hold spaces and parentheses, so it ends at the last ')'.
 #[cfg(any(target_os = "linux", test))]
 fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
@@ -1180,13 +1216,20 @@ fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
         .parse::<libc::pid_t>()
         .ok()
         .filter(|&sid| sid > 0);
+    let tty = fields
+        .next()?
+        .parse::<i32>()
+        .ok()
+        .filter(|&tty| tty != 0)
+        .map(|tty| u32::from_ne_bytes(tty.to_ne_bytes()));
     // starttime is the 22nd field of the file, counting from 1; fields
-    // 3..=6 were consumed above, so skip fields 7..=21 (15 fields).
-    let started = fields.nth(15)?.parse().ok()?;
+    // 3..=7 were consumed above, so skip fields 8..=21 (14 fields).
+    let started = fields.nth(14)?.parse().ok()?;
     Some(ProcStat {
         name,
         parent,
         sid,
+        tty,
         started,
     })
 }
@@ -1329,14 +1372,18 @@ mod tests {
         assert!(ids.contains(&own_id.unwrap()), "{ids:?}");
     }
 
+    // The terminal is that of the process that connected, or none: never
+    // that of another process that has its pid now.
     #[cfg(target_os = "linux")]
     #[test]
-    fn controlling_tty_is_read_from_the_process_stat() {
-        assert_eq!(
-            super::tty_device("7 (a) b (c) R 2 7 2 34819"),
-            Some(34819)
+    fn a_terminal_is_only_looked_up_for_the_process_that_connected() {
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        assert!(
+            super::terminal(super::Peer::new(pid, Some(u64::MAX))).is_none()
         );
-        assert_eq!(super::tty_device("7 (a) b (c) R 2 7 2 0"), None);
+        assert!(super::terminal(super::Peer::new(pid, None)).is_none());
+        assert!(super::terminal(super::Peer::new(libc::pid_t::MAX, Some(1)))
+            .is_none());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2113,6 +2160,7 @@ mod tests {
                 name: "ssh".to_string(),
                 parent: Some(4200),
                 sid: Some(4100),
+                tty: None,
                 started: 77,
             })
         );
@@ -2123,6 +2171,7 @@ mod tests {
                 name: "a) b (c".to_string(),
                 parent: Some(1234),
                 sid: Some(7),
+                tty: None,
                 started: 78,
             })
         );
@@ -2132,6 +2181,7 @@ mod tests {
                 name: String::new(),
                 parent: Some(1234),
                 sid: Some(7),
+                tty: None,
                 started: 79,
             })
         );
@@ -2145,6 +2195,7 @@ mod tests {
                 name: "x) S 1 ) Z 666".to_string(),
                 parent: Some(99),
                 sid: Some(99),
+                tty: None,
                 started: 80,
             })
         );
@@ -2155,6 +2206,7 @@ mod tests {
                 name: "sshd".to_string(),
                 parent: None,
                 sid: Some(7),
+                tty: None,
                 started: 81,
             })
         );
@@ -2164,7 +2216,22 @@ mod tests {
                 name: "kthreadd".to_string(),
                 parent: None,
                 sid: None,
+                tty: None,
                 started: 82,
+            })
+        );
+        // the controlling terminal: /dev/pts/3 is 136:3
+        let filler = ["0"; 14].join(" ");
+        assert_eq!(
+            super::parse_proc_stat(&format!(
+                "4242 (ssh) S 4200 4242 4100 34819 {filler} 83 0"
+            )),
+            Some(super::ProcStat {
+                name: "ssh".to_string(),
+                parent: Some(4200),
+                sid: Some(4100),
+                tty: Some(34819),
+                started: 83,
             })
         );
         // malformed
