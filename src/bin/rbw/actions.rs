@@ -113,10 +113,23 @@ fn decrypt_many_with(
 
     let res = sock.recv()?;
     match res {
-        rbw::protocol::Response::DecryptMany { plaintexts } => Ok(plaintexts
-            .into_iter()
-            .map(|plaintext| plaintext.map(into_string))
-            .collect()),
+        rbw::protocol::Response::DecryptMany { plaintexts } => {
+            // a stale value fails the request, so that a command that
+            // leaves out what it can't decrypt doesn't show the rest as if
+            // it were the vault, and runs again instead (see
+            // once_more_if_stale)
+            if let Some(Err(stale)) = plaintexts.iter().find(|plaintext| {
+                plaintext.as_ref().is_err_and(|error| {
+                    error.code == Some(rbw::protocol::ErrorCode::StaleValue)
+                })
+            }) {
+                return Err(stale.clone().into_error());
+            }
+            Ok(plaintexts
+                .into_iter()
+                .map(|plaintext| plaintext.map(into_string))
+                .collect())
+        }
         rbw::protocol::Response::Error { error, .. }
             if error.contains("unknown variant `DecryptMany`") =>
         {

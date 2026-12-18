@@ -1568,17 +1568,9 @@ struct CiphersPutReqHistory {
 }
 
 #[derive(serde::Deserialize, Debug)]
-struct FoldersRes {
-    #[serde(rename = "Data", alias = "data")]
-    data: Vec<FoldersResData>,
-}
-
-#[derive(serde::Deserialize, Debug)]
 struct FoldersResData {
     #[serde(rename = "Id", alias = "id")]
     id: String,
-    #[serde(rename = "Name", alias = "name")]
-    name: String,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -2655,34 +2647,6 @@ impl Client {
             }
         }
         Ok(None)
-    }
-
-    pub fn folders(
-        &self,
-        access_token: &str,
-    ) -> Result<Vec<(String, String)>> {
-        let client = self.blocking_reqwest_client()?;
-        let res = client
-            .get(self.api_url("/folders"))
-            .header("Authorization", format!("Bearer {access_token}"))
-            .send()
-            .map_err(|source| Error::Reqwest { source })?;
-        match res.status() {
-            reqwest::StatusCode::OK => {
-                let folders_res: FoldersRes = res.json_with_path()?;
-                Ok(folders_res
-                    .data
-                    .iter()
-                    .map(|folder| (folder.id.clone(), folder.name.clone()))
-                    .collect())
-            }
-            reqwest::StatusCode::UNAUTHORIZED => {
-                Err(Error::RequestUnauthorized)
-            }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
-        }
     }
 
     pub fn create_folder(

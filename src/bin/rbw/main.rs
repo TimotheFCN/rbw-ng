@@ -12,7 +12,7 @@ mod service;
 mod sock;
 mod text;
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 struct FindArgs {
     #[arg(help = "Name, URI or UUID of the entry to display", value_parser = commands::parse_needle)]
     needle: commands::Needle,
@@ -28,7 +28,7 @@ struct FindArgs {
     ignorecase: bool,
 }
 
-#[derive(Debug, clap::Parser)]
+#[derive(Debug, Clone, clap::Parser)]
 #[command(version, about = "Unofficial Bitwarden CLI")]
 enum Opt {
     #[command(about = "Get or set configuration options")]
@@ -569,7 +569,7 @@ enum Opt {
     GenCompletions { shell: CompletionShell },
 }
 
-#[derive(Debug, clap::Subcommand)]
+#[derive(Debug, Clone, clap::Subcommand)]
 enum Item {
     #[command(about = "List every entry, without secrets unless asked")]
     List {
@@ -642,7 +642,7 @@ enum Item {
     },
 }
 
-#[derive(Debug, clap::Subcommand)]
+#[derive(Debug, Clone, clap::Subcommand)]
 enum Folder {
     #[command(about = "List every folder")]
     List,
@@ -659,13 +659,13 @@ impl Folder {
     }
 }
 
-#[derive(Debug, clap::Subcommand)]
+#[derive(Debug, Clone, clap::Subcommand)]
 enum Organization {
     #[command(about = "List the organizations the account is in")]
     List,
 }
 
-#[derive(Debug, clap::Subcommand)]
+#[derive(Debug, Clone, clap::Subcommand)]
 enum Collection {
     #[command(about = "List the collections the account can see")]
     List,
@@ -730,9 +730,30 @@ impl Opt {
             Self::GenCompletions { .. } => "gen-completions".to_string(),
         }
     }
+
+    // Whether the command only reads the vault, and prints nothing until it
+    // has decrypted what it shows, so that it can run again.
+    const fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::Item {
+                item: Item::List { .. }
+                    | Item::Get { .. }
+                    | Item::Code { .. },
+            } | Self::Folder {
+                folder: Folder::List,
+            } | Self::Organization { .. }
+                | Self::Collection { .. }
+                | Self::List { .. }
+                | Self::Get { .. }
+                | Self::Search { .. }
+                | Self::Code { .. }
+                | Self::History { .. }
+        )
+    }
 }
 
-#[derive(Debug, clap::Parser)]
+#[derive(Debug, Clone, clap::Parser)]
 enum SshAgent {
     #[command(
         about = "Start the agent with the system's service manager (launchd \
@@ -792,7 +813,7 @@ enum CompletionShell {
     Fig,
 }
 
-#[derive(Debug, clap::Parser)]
+#[derive(Debug, Clone, clap::Parser)]
 enum Config {
     #[command(about = "Show the values of all configuration settings")]
     Show,
@@ -887,7 +908,7 @@ fn main() {
     let subcommand_name = opt.subcommand_name();
     let res = rbw::dirs::check_profile()
         .map_err(anyhow::Error::from)
-        .and_then(|()| run(opt))
+        .and_then(|()| run_reading_again(opt))
         .with_context(|| format!("rbw {subcommand_name}"));
 
     if let Err(e) = res {
@@ -904,6 +925,43 @@ fn main() {
             );
         }
         std::process::exit(status);
+    }
+}
+
+// A command that read the local copy of the vault just before a sync
+// changed an entry sends the agent values it no longer has, which it
+// refuses with stale_value. One that only reads then runs once more, after
+// a sync, on the local copy as it is then.
+fn run_reading_again(opt: Opt) -> anyhow::Result<()> {
+    if !opt.only_reads() {
+        return run(opt);
+    }
+    once_more_if_stale(|| run(opt.clone()), sync_quietly)
+}
+
+fn once_more_if_stale<T>(
+    mut run: impl FnMut() -> anyhow::Result<T>,
+    before_again: impl FnOnce(),
+) -> anyhow::Result<T> {
+    match run() {
+        Err(e)
+            if rbw::error::code(&e)
+                == rbw::protocol::ErrorCode::StaleValue =>
+        {
+            log::debug!("{e:#}; reading the local copy of the vault again");
+            before_again();
+            run()
+        }
+        result => result,
+    }
+}
+
+// The agent wrote the local copy before it refused the values, unless the
+// local copy is older still, such as one that another program put back.
+// A sync writes it again; reading it again is worth it even without.
+fn sync_quietly() {
+    if let Err(e) = actions::sync() {
+        log::debug!("failed to sync: {e:#}");
     }
 }
 
@@ -1246,6 +1304,99 @@ mod test {
     #[test]
     fn test_cli_definition() {
         Opt::command().debug_assert();
+    }
+
+    #[test]
+    fn a_stale_value_runs_a_reading_command_once_more() {
+        let stale = || {
+            Err::<(), _>(rbw::error::coded(
+                rbw::protocol::ErrorCode::StaleValue,
+                "stale",
+            ))
+        };
+        // once more, after a sync, and it works on the local copy as it is
+        // then
+        let mut runs = 0;
+        let mut synced = false;
+        let result = once_more_if_stale(
+            || {
+                runs += 1;
+                if runs == 1 {
+                    stale()
+                } else {
+                    Ok(())
+                }
+            },
+            || synced = true,
+        );
+        assert!(result.is_ok());
+        assert_eq!(runs, 2);
+        assert!(synced);
+        // only once
+        let mut runs = 0;
+        let result = once_more_if_stale(
+            || {
+                runs += 1;
+                stale()
+            },
+            || {},
+        );
+        assert_eq!(
+            rbw::error::code(&result.unwrap_err()),
+            rbw::protocol::ErrorCode::StaleValue
+        );
+        assert_eq!(runs, 2);
+        // not for other failures
+        let mut runs = 0;
+        let result = once_more_if_stale(
+            || {
+                runs += 1;
+                Err::<(), _>(rbw::error::coded(
+                    rbw::protocol::ErrorCode::RepromptRequired,
+                    "closed",
+                ))
+            },
+            || unreachable!(),
+        );
+        assert!(result.is_err());
+        assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn only_commands_that_only_read_run_again() {
+        for args in [
+            &["rbw", "get", "x"][..],
+            &["rbw", "list"],
+            &["rbw", "search", "x"],
+            &["rbw", "code", "x"],
+            &["rbw", "history", "x"],
+            &["rbw", "item", "list"],
+            &["rbw", "item", "get", "x"],
+            &["rbw", "item", "code", "x"],
+            &["rbw", "folder", "list"],
+            &["rbw", "collection", "list"],
+            &["rbw", "organization", "list"],
+        ] {
+            assert!(
+                Opt::try_parse_from(args).unwrap().only_reads(),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["rbw", "edit", "x"][..],
+            &["rbw", "remove", "x"],
+            &["rbw", "add", "x"],
+            &["rbw", "item", "edit", "x"],
+            &["rbw", "item", "create"],
+            &["rbw", "item", "delete", "x"],
+            &["rbw", "folder", "create", "x"],
+            &["rbw", "sync"],
+        ] {
+            assert!(
+                !Opt::try_parse_from(args).unwrap().only_reads(),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

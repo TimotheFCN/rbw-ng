@@ -124,6 +124,18 @@
   `rbw` doesn't know (RoryCL, #35; see
   [docs/scripting.md](docs/scripting.md)).
 
+* A new error code, `stale_value`: the agent doesn't decrypt the value,
+  because it isn't one of the vault as the agent last synced it. Most often
+  a program read the local copy of the vault just before a sync changed the
+  entry, and reading the local copy again gives the current value. `rbw`
+  does that by itself, once and after a sync, for the commands that only
+  read (`get`, `list`, `search`, `code`, `history`, `item get`,
+  `item list`, `item code` and the `list` commands of folders,
+  organizations and collections). An edit whose entry a sync changed while
+  it ran fails with `conflict`, as when the server refuses it, and
+  `rbw edit` offers the edit again (see
+  [docs/scripting.md](docs/scripting.md)).
+
 ### Changed
 
 * `rbw generate` with a name prints the password once the server has saved
@@ -155,6 +167,24 @@
   there, which asked for the master password again and kept running after
   the shell closed. The socket is now under the per-user temporary folder
   that launchd gives the login.
+* An older copy of an entry, such as one in a backup of the local copy of
+  the vault, no longer opens through the agent. The agent recognized only
+  the values of entries with master password re-prompt, as they were at the
+  last sync, so a program could send it a copy of such an entry from before
+  the entry was last saved, which holds the entry's current secrets when
+  they didn't change, and read it. The agent now decrypts only what it can
+  place in the vault as it last synced it, in every account, and fails with
+  the new `stale_value` for anything else, master password or not. A
+  program that writes to the server with the access token of the local copy
+  can still bring an older copy back into the vault, as it could already
+  turn the re-prompt off there (see [docs/scripting.md](docs/scripting.md)).
+  The local copy of the vault carries the agent's MAC of all of it, in a
+  new `known_mac`, so that an agent started later trusts it without syncing
+  first. A local copy written by an earlier version has none: the first
+  agent after the upgrade syncs before it decrypts anything, so offline,
+  every command that reads the vault fails until a sync succeeds. `rbw add`
+  and `rbw generate` with `--folder` sync first and find the folder among
+  those the agent synced, rather than fetching the folders themselves.
 * Text that rbw prints to a terminal can no longer be turned into terminal
   commands by the vault's contents. A name, username, folder, URI, note or
   field name that holds control characters (an escape sequence written by

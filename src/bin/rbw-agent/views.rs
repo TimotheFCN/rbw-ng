@@ -12,9 +12,11 @@
 // The agent notes the sealed item of each value of a view, and whether the
 // item's reprompt would keep the value closed, so that decrypting the value
 // asks for the master password when the item has reprompt by what the
-// agent last synced, never by the entry the caller sends. A view encrypts
-// the same value of the same sealed item the same way each time, so that
-// these notes stay as many as the values of the vault.
+// agent last synced, never by the entry the caller sends, and fails
+// whatever the value when the item isn't one of the vault the agent last
+// synced, such as an older copy (see reprompt.rs). A view encrypts the
+// same value of the same sealed item the same way each time, so that these
+// notes stay as many as the values of the vault.
 
 use anyhow::Context as _;
 

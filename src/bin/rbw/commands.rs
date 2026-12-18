@@ -1848,9 +1848,11 @@ pub fn add(
     unlock()?;
 
     let mut db = load_db()?;
-    if db.user_id.is_none() {
+    // the folder is found among those the agent synced, whose names it
+    // decrypts without asking for the master password again
+    if db.user_id.is_none() || folder.is_some() {
         crate::actions::sync()
-            .context("failed to sync user id before adding entry")?;
+            .context("failed to sync before adding entry")?;
         db = load_db()?;
     }
     let user_id = user_id(&db)?.to_string();
@@ -1867,12 +1869,6 @@ pub fn add(
     // organization's key
     let org_id = target.as_ref().map(|target| target.org_id.as_str());
 
-    let name = crate::actions::encrypt(name, None, org_id)?;
-
-    let username = username
-        .map(|username| crate::actions::encrypt(username, None, org_id))
-        .transpose()?;
-
     let (password, notes) = if secure_note {
         let contents = rbw::edit::edit("", HELP_NOTES)?;
         // prepend blank line to be parsed as pw by `parse_editor`
@@ -1881,6 +1877,13 @@ pub fn add(
     } else {
         parse_editor(&rbw::edit::edit("", HELP_PW)?)
     };
+
+    // encrypted once the editor is closed, right before the agent seals
+    // them, which it does without asking only for a while
+    let name = crate::actions::encrypt(name, None, org_id)?;
+    let username = username
+        .map(|username| crate::actions::encrypt(username, None, org_id))
+        .transpose()?;
     let password = password
         .map(|password| crate::actions::encrypt(&password, None, org_id))
         .transpose()?;
@@ -1913,11 +1916,7 @@ pub fn add(
 
     let mut folder_id = None;
     if let Some(folder_name) = folder {
-        let (tokens, folders) =
-            rbw::actions::list_folders(&access_token, &refresh_token)?;
-        update_tokens(tokens, &mut access_token, &mut refresh_token);
-
-        let folders = decrypt_folder_names(folders)?;
+        let folders = decrypt_folder_names(&db.folders)?;
 
         for (id, name) in folders {
             if name == folder_name {
@@ -2044,10 +2043,11 @@ pub fn generate(
         unlock()?;
 
         let mut db = load_db()?;
-        if db.user_id.is_none() {
-            crate::actions::sync().context(
-                "failed to sync user id before generating a passphrase",
-            )?;
+        // the folder is found among those the agent synced, whose names it
+        // decrypts without asking for the master password again
+        if db.user_id.is_none() || folder.is_some() {
+            crate::actions::sync()
+                .context("failed to sync before generating a passphrase")?;
             db = load_db()?;
         }
         let user_id = user_id(&db)?.to_string();
@@ -2074,11 +2074,7 @@ pub fn generate(
 
         let mut folder_id = None;
         if let Some(folder_name) = folder {
-            let (tokens, folders) =
-                rbw::actions::list_folders(&access_token, &refresh_token)?;
-            update_tokens(tokens, &mut access_token, &mut refresh_token);
-
-            let folders = decrypt_folder_names(folders)?;
+            let folders = decrypt_folder_names(&db.folders)?;
 
             for (id, name) in folders {
                 if name == folder_name {
@@ -3773,15 +3769,16 @@ fn batch_decrypt_with<T>(
     replay_batch(entries, &each, items, results)
 }
 
-// decrypts folder names from the server with one agent request. any failure
-// is fatal, as it was when each name took its own request.
+// decrypts the names of the folders the agent synced with one agent
+// request, as (id, name). any failure is fatal, as it was when each name
+// took its own request.
 fn decrypt_folder_names(
-    folders: Vec<(String, String)>,
+    folders: &[rbw::db::Folder],
 ) -> anyhow::Result<Vec<(String, String)>> {
     let items = folders
         .iter()
-        .map(|(_, name)| rbw::protocol::DecryptItem {
-            cipherstring: name.clone(),
+        .map(|folder| rbw::protocol::DecryptItem {
+            cipherstring: folder.name.clone(),
             entry_key: None,
             org_id: None,
         })
@@ -3795,10 +3792,10 @@ fn decrypt_folder_names(
         ));
     }
     folders
-        .into_iter()
+        .iter()
         .zip(names)
-        .map(|((id, _), name)| {
-            name.map(|name| (id, name))
+        .map(|(folder, name)| {
+            name.map(|name| (folder.id.clone(), name))
                 .map_err(|e| e.into_error().context("failed to decrypt"))
         })
         .collect()
@@ -4544,7 +4541,21 @@ pub fn seal_entry(
     if db.account_keys.is_none() && !was_sealed {
         return Ok(None);
     }
-    let sealed = crate::actions::seal_entry(entry)?;
+    let editing = !entry.id.is_empty();
+    let sealed = crate::actions::seal_entry(entry).map_err(|e| {
+        // the agent's copy of the entry, or the values rbw read of it, are
+        // older than the vault the agent synced since: the entry changed
+        // on the server, as the server would have said on writing it
+        if editing
+            && rbw::error::code(&e) == rbw::protocol::ErrorCode::StaleValue
+        {
+            log::debug!("{e:#}");
+            anyhow::Error::new(rbw::error::Error::CipherOutOfDate)
+                .context("the agent synced a newer version of the entry")
+        } else {
+            e
+        }
+    })?;
     // its values are those of a view, which only the agent can read
     if was_sealed && sealed.is_none() {
         return Err(anyhow::anyhow!("the agent didn't encrypt the entry"));

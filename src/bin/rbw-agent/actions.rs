@@ -902,17 +902,14 @@ pub async fn unlock_success(
     };
 
     let security_version = signed_security_version(&unlocked);
-    let mut state = state.lock().await;
-    state.set_unlocked(unlocked);
+    let mut locked = state.lock().await;
+    locked.set_unlocked(unlocked);
     #[cfg(target_os = "macos")]
     {
-        state.biometric_unlock = biometric_unlock;
+        locked.biometric_unlock = biometric_unlock;
     }
-    let reprompt_mac = state.master_password_reprompt_mac();
-    drop(state);
-    if let Some(reprompt_mac) = reprompt_mac {
-        store_reprompt_mac(reprompt_mac).await;
-    }
+    drop(locked);
+    store_known_macs(&state).await;
     if let Some(security_version) = security_version {
         store_security_version(security_version).await;
     }
@@ -949,21 +946,31 @@ pub async fn store_security_version(security_version: u64) {
     }
 }
 
-// After a sync while the vault was locked, which couldn't vouch for the
-// entries' reprompt flags. The MAC only spares a later agent a sync, so
-// failing to store it fails nothing.
-async fn store_reprompt_mac(reprompt_mac: String) {
+// After a sync while the vault was locked, which couldn't vouch for what
+// it learned of the vault. The MACs only spare a later agent a sync, so
+// failing to store them fails nothing. The state stays locked, so that no
+// sync writes the local copy meanwhile.
+async fn store_known_macs(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) {
+    let state = state.lock().await;
+    let Some(macs) = state.known_macs() else {
+        return;
+    };
     let stored = async {
         let mut db = load_db().await?;
-        if db.reprompt_mac.as_deref() != Some(reprompt_mac.as_str()) {
-            db.reprompt_mac = Some(reprompt_mac);
+        if db.known_mac.as_deref() != Some(macs.known.as_str())
+            || db.reprompt_mac.as_deref() != Some(macs.reprompt.as_str())
+        {
+            db.known_mac = Some(macs.known);
+            db.reprompt_mac = Some(macs.reprompt);
             save_db(&db).await?;
         }
         anyhow::Ok(())
     }
     .await;
     if let Err(e) = stored {
-        log::warn!("failed to store the reprompt flags' MAC: {e:#}");
+        log::warn!("failed to store the MAC of the vault: {e:#}");
     }
 }
 
@@ -1047,6 +1054,18 @@ async fn sync_once(
     let (tokens, synced) = rbw::actions::sync(&access_token, &refresh_token)
         .await
         .context("failed to sync database from server")?;
+    let known = crate::reprompt::Known::new(
+        &synced.entries,
+        &synced.folders,
+        &synced.collections,
+    );
+    // The state stays locked until the local copy is written, with no
+    // request to the server meanwhile, and the agent learns the new vault
+    // only once it is: a program that the agent tells a value is stale
+    // finds the values the agent knows when it reads the local copy again,
+    // and a local copy that fails to be written leaves the agent with the
+    // vault it knew.
+    let mut locked = state.lock().await;
     // the rbw command line can write the db while the sync is in flight, for
     // example to store tokens it refreshed, so apply the results to what is
     // on disk now rather than to the copy read before the request
@@ -1066,11 +1085,7 @@ async fn sync_once(
         return Err(rbw::error::Error::AccountKeysRolledBack)
             .context("failed to sync database from server");
     }
-    let reprompt_mac = {
-        let mut state = state.lock().await;
-        state.set_master_password_reprompt(&synced.entries);
-        state.master_password_reprompt_mac()
-    };
+    let macs = locked.macs_of(&known);
     if let Some(tokens) = tokens {
         tokens.store_in(&mut db);
     }
@@ -1083,22 +1098,25 @@ async fn sync_once(
     db.folders = synced.folders;
     db.organizations = synced.organizations;
     db.collections = synced.collections;
-    // a locked vault can't vouch for the new flags; the old MAC still does
-    // if they didn't change, as it is checked against the entries
-    if let Some(reprompt_mac) = reprompt_mac {
-        db.reprompt_mac = Some(reprompt_mac);
+    // a locked vault can't vouch for the new vault; the old MACs still do
+    // if it didn't change, as they are checked against it
+    if let Some(macs) = macs {
+        db.known_mac = Some(macs.known);
+        db.reprompt_mac = Some(macs.reprompt);
     }
     db.last_sync =
         Some(rbw::api::format_rfc3339(std::time::SystemTime::now()));
     save_db(&db).await?;
+    locked.set_known(known);
     #[cfg(target_os = "macos")]
     if protected_key_changed {
         // Changing the password wrapper does not necessarily rotate the live
         // vault key. Revoke only the cached alternative unlock route; changing
         // the cross-platform lock state here would be an unrelated behavior
         // change. A later unlock also checks the digest before using a session.
-        state.lock().await.biometric_unlock = None;
+        locked.biometric_unlock = None;
     }
+    drop(locked);
 
     if let Some(access_token) = db.access_token {
         if let Err(e) =
@@ -1118,7 +1136,7 @@ async fn decrypt_cipher(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<rbw::protocol::Secret> {
-    learn_master_password_reprompt(&state).await?;
+    learn_known(&state).await?;
     let mut state = state.lock().await;
     decrypt_in_request(
         &mut state,
@@ -1138,6 +1156,9 @@ struct DecryptRequest<'a> {
     // reprompt-protected values in the same request fail without asking
     // again.
     reprompt_declined: bool,
+    // Some for a request that decrypts values the agent encrypted lately
+    // (see state::Minted), with those it decrypted
+    minted: Option<Vec<[u8; 32]>>,
     // whether pinentry asked for the master password, which can take
     // minutes, since the request last checked the lock timeout
     prompted: bool,
@@ -1168,33 +1189,30 @@ async fn decrypt_in_request<'a>(
             "failed to find decryption keys in in-memory state"
         ));
     }
-    let Some(protected) = &state.master_password_reprompt else {
+    let Some(known) = &state.known else {
         return Err(anyhow::anyhow!(
             "the agent doesn't know yet which entries ask for the master \
              password again; try again"
         ));
     };
-    // most vaults have no entry with reprompt, which spares the hash
-    let entry_id = if protected.is_empty() {
-        None
-    } else {
-        let fingerprint = cipherstring.fingerprint();
-        protected
-            .get(&fingerprint)
-            .or_else(|| {
-                // a value of a view, which the sealed item's reprompt keeps
-                // closed if the item has reprompt now
-                let origin = state.views.as_ref()?.origin(&fingerprint)?;
-                if origin.protected {
-                    protected.get(&origin.item)
-                } else {
-                    None
-                }
-            })
-            .cloned()
+    let fingerprint = cipherstring.fingerprint();
+    let closed = match known.closing(&fingerprint, state.views.as_ref()) {
+        // a value of an entry that rbw is writing
+        Some(crate::reprompt::Closed::Unknown)
+            if request.minted.is_some()
+                && state.minted.contains(&fingerprint) =>
+        {
+            request
+                .minted
+                .as_mut()
+                .expect("checked above")
+                .push(fingerprint);
+            None
+        }
+        closed => closed,
     };
-    if let Some(entry_id) = entry_id {
-        check_reprompt(state, environment, &entry_id, request).await?;
+    if let Some(closed) = closed {
+        check_reprompt(state, environment, &closed, request).await?;
     }
 
     let Some(keys) = state.key(org_id) else {
@@ -1233,55 +1251,77 @@ async fn decrypt_in_request<'a>(
     Ok(rbw::protocol::Secret::new(plaintext))
 }
 
-// Asks for the master password again before a request reads what the
-// entry `entry_id` keeps closed, unless the entry is open.
+// Asks for the master password again before a request reads what
+// `closed` keeps closed, unless the entry is open. A value that the agent
+// can't place in the vault fails instead, master password or not (see
+// stale_value).
 async fn check_reprompt(
     state: &mut crate::state::State,
     environment: &rbw::protocol::Environment,
-    entry_id: &str,
+    closed: &crate::reprompt::Closed,
     request: &mut DecryptRequest<'_>,
 ) -> anyhow::Result<()> {
-    if !state.use_unlocked_entry(entry_id) {
-        if environment.is_noninteractive() {
-            return Err(rbw::error::coded(
-                rbw::protocol::ErrorCode::RepromptRequired,
-                format!(
-                    "the entry {entry_id} asks for the master password \
-                     again; open it with rbw item unlock"
-                ),
-            ));
-        }
-        if request.reprompt_declined {
-            return Err(anyhow::anyhow!(
-                "master password reprompt was declined earlier in this \
-                 request"
-            ));
-        }
-        // other requests wait for the state until pinentry is answered
-        request.prompted = true;
-        let account = PasswordCheck::load(state).await?;
-        if let Err(e) = confirm_master_password(environment, &account).await {
-            request.reprompt_declined = true;
-            return Err(e);
-        }
-        state.unlock_entry(entry_id);
+    let entry_id = match closed {
+        crate::reprompt::Closed::Entry(entry_id) => entry_id,
+        crate::reprompt::Closed::Unknown => return Err(stale_value()),
+    };
+    if state.use_unlocked_entry(entry_id) {
+        return Ok(());
     }
+    if environment.is_noninteractive() {
+        return Err(rbw::error::coded(
+            rbw::protocol::ErrorCode::RepromptRequired,
+            format!(
+                "the entry {entry_id} asks for the master password again; \
+                 open it with rbw item unlock"
+            ),
+        ));
+    }
+    if request.reprompt_declined {
+        return Err(anyhow::anyhow!(
+            "master password reprompt was declined earlier in this request"
+        ));
+    }
+    // other requests wait for the state until pinentry is answered
+    request.prompted = true;
+    let account = PasswordCheck::load(state).await?;
+    if let Err(e) = confirm_master_password(environment, &account).await {
+        request.reprompt_declined = true;
+        return Err(e);
+    }
+    state.unlock_entry(entry_id);
     Ok(())
 }
 
-// Before the agent decrypts anything, it learns which values need the
-// master password again (see reprompt.rs): from the local copy of the vault
-// if it carries the agent's MAC, or else from a sync.
-async fn learn_master_password_reprompt(
+// A value, or sealed item, that isn't one of the vault as the agent last
+// synced it. Most often a program read the local copy of the vault just
+// before a sync changed the entry, and reading it again gives the values
+// the agent knows. It can also be an older copy of an entry, which can hold
+// what the entry holds now, behind its reprompt or not: the master
+// password doesn't make it any less old, so the agent doesn't ask for it.
+fn stale_value() -> anyhow::Error {
+    rbw::error::coded(
+        rbw::protocol::ErrorCode::StaleValue,
+        "the value isn't one of the vault as the agent last synced it, \
+         such as one read from the local copy of the vault just before a \
+         sync changed its entry; read the local copy of the vault again",
+    )
+}
+
+// Before the agent decrypts anything, it learns the vault, which tells the
+// values that need the master password again (see reprompt.rs): from the
+// local copy of the vault if it carries the agent's MAC, or else from a
+// sync.
+async fn learn_known(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 ) -> anyhow::Result<()> {
     {
         let mut state = state.lock().await;
-        if state.master_password_reprompt.is_some() || state.needs_unlock() {
+        if state.known.is_some() || state.needs_unlock() {
             return Ok(());
         }
-        state.trust_master_password_reprompt(&load_db().await?);
-        if state.master_password_reprompt.is_some() {
+        state.trust_known(&load_db().await?);
+        if state.known.is_some() {
             return Ok(());
         }
     }
@@ -1479,9 +1519,7 @@ pub async fn decrypt_many(
         code: Some(rbw::error::code(e)),
     };
     // once for the whole request; a failure fails each value
-    let learned = learn_master_password_reprompt(&state)
-        .await
-        .map_err(|e| to_error(&e));
+    let learned = learn_known(&state).await.map_err(|e| to_error(&e));
     // the state stays locked for the whole request, as it does while
     // pinentry asks for the master password
     let mut state = state.lock().await;
@@ -1528,7 +1566,7 @@ pub async fn encrypt(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let state = state.lock().await;
+    let mut state = state.lock().await;
     let Some(keys) = state.key(org_id) else {
         return Err(anyhow::anyhow!(
             "failed to find encryption keys in in-memory state"
@@ -1551,6 +1589,9 @@ pub async fn encrypt(
         plaintext.as_bytes(),
     )
     .context("failed to encrypt plaintext secret")?;
+    // for SealEntry to seal it (see state::Minted)
+    state.minted.add(cipherstring.fingerprint());
+    drop(state);
 
     respond_encrypt(sock, cipherstring.to_string()).await?;
 
@@ -1612,7 +1653,7 @@ pub async fn open_entries(
     };
     // a view notes the values that reprompt keeps closed, so the agent has
     // to know which items have it first
-    learn_master_password_reprompt(&state).await?;
+    learn_known(&state).await?;
     let mut state = state.lock().await;
     if state.needs_unlock() {
         return Err(anyhow::anyhow!(
@@ -1690,7 +1731,7 @@ async fn seal(
     environment: &rbw::protocol::Environment,
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<Option<rbw::api::SealedCipher>> {
-    learn_master_password_reprompt(&state).await?;
+    learn_known(&state).await?;
     // what the item is now, by the agent's own copy rather than by what
     // the caller says: whether it is sealed, its key and its organization
     let db = load_db().await?;
@@ -1758,52 +1799,9 @@ async fn seal(
             "failed to find encryption keys in in-memory state"
         ));
     };
-    let mut request = DecryptRequest::default();
-    // a sealed item carries over what the entry doesn't show, so writing
-    // one that reprompt keeps closed opens it
-    if let Some(entry_id) = base
-        .as_ref()
-        .and_then(|base| protecting_entry(&state, base))
-    {
-        check_reprompt(&mut state, environment, &entry_id, &mut request)
+    let plaintexts =
+        seal_plaintexts(&mut state, environment, base.as_ref(), entry)
             .await?;
-    }
-    // so does a value of the local copy that reprompt keeps closed, which
-    // is decrypted below to be sealed again when the copy isn't sealed: the
-    // copy is a file another program could have put another entry's
-    // values in, so each is checked as Decrypt checks it
-    let protecting_values = match (
-        base.as_ref().filter(|base| base.blob.is_none()),
-        &state.master_password_reprompt,
-    ) {
-        (Some(base), Some(protected)) => {
-            crate::reprompt::protecting(protected, base)?
-        }
-        _ => vec![],
-    };
-    for entry_id in protecting_values {
-        check_reprompt(&mut state, environment, &entry_id, &mut request)
-            .await?;
-    }
-    // the caller's values, decrypted as Decrypt would
-    let mut values = vec![];
-    entry.map_values(|path, value| {
-        values.push((path.to_string(), value.to_string()));
-        Ok::<_, std::convert::Infallible>(String::new())
-    })?;
-    let mut plaintexts = std::collections::HashMap::new();
-    for (path, value) in &values {
-        let plaintext = decrypt_in_request(
-            &mut state,
-            environment,
-            value,
-            entry.key.as_deref(),
-            entry.org_id.as_deref(),
-            &mut request,
-        )
-        .await?;
-        plaintexts.insert(path.as_str(), plaintext);
-    }
     let plain = rbw::db::PlainEntry(entry.map_values(|path, _| {
         plaintexts
             .get(path)
@@ -1904,21 +1902,69 @@ async fn seal(
     }))
 }
 
-// The entry whose reprompt keeps an entry of the local copy closed, by what
-// the agent synced.
-fn protecting_entry(
-    state: &crate::state::State,
+// The plaintexts of the values of an entry that SealEntry seals, by path,
+// once what it writes over checks out, with the state locked.
+async fn seal_plaintexts(
+    state: &mut crate::state::State,
+    environment: &rbw::protocol::Environment,
+    base: Option<&rbw::db::Entry>,
     entry: &rbw::db::Entry,
-) -> Option<String> {
-    let protected = state.master_password_reprompt.as_ref()?;
-    let sealed = entry
-        .blob
-        .as_deref()
-        .and_then(|blob| rbw::blob::Sealed::parse(blob).ok())
-        .and_then(|sealed| protected.get(&sealed.fingerprint()));
-    sealed
-        .or_else(|| protected.values().find(|id| **id == entry.id))
-        .cloned()
+) -> anyhow::Result<std::collections::HashMap<String, rbw::protocol::Secret>>
+{
+    // the values of the entry being written were encrypted just before
+    let mut request = DecryptRequest {
+        minted: Some(vec![]),
+        ..DecryptRequest::default()
+    };
+    // a sealed item carries over what the entry doesn't show, so writing
+    // one that reprompt keeps closed opens it, and writing one the agent
+    // can't place, such as an older copy, fails. The same goes for a value
+    // of the local copy, which is decrypted to be sealed again when the
+    // copy isn't sealed: the copy is a file another program could have put
+    // another entry's values in, or older ones, so each is checked as
+    // Decrypt checks it. A sync since seal read the local copy makes the
+    // copy older too, when it changed the entry; rbw takes that for a
+    // conflict.
+    let closed = match (base, &state.known) {
+        (None, _) => vec![],
+        (Some(base), Some(known)) => known.closing_entry(base)?,
+        (Some(_), None) => {
+            return Err(anyhow::anyhow!(
+                "the agent doesn't know yet which entries ask for the \
+                 master password again; try again"
+            ));
+        }
+    };
+    for closed in closed {
+        check_reprompt(state, environment, &closed, &mut request).await?;
+    }
+    // the caller's values, decrypted as Decrypt would, and those the agent
+    // encrypted lately
+    let mut values = vec![];
+    entry.map_values(|path, value| {
+        values.push((path.to_string(), value.to_string()));
+        Ok::<_, std::convert::Infallible>(String::new())
+    })?;
+    let mut plaintexts = std::collections::HashMap::new();
+    for (path, value) in values {
+        let plaintext = decrypt_in_request(
+            state,
+            environment,
+            &value,
+            entry.key.as_deref(),
+            entry.org_id.as_deref(),
+            &mut request,
+        )
+        .await?;
+        plaintexts.insert(path, plaintext);
+    }
+    // sealed once. This only bounds what a caller that wrote an entry
+    // leaves behind: a program that wants a value sealed again can have
+    // the agent encrypt it again.
+    for fingerprint in request.minted.take().unwrap_or_default() {
+        state.minted.remove(&fingerprint);
+    }
+    Ok(plaintexts)
 }
 
 async fn server_cipher(
@@ -2097,7 +2143,7 @@ async fn load_ssh_key_entries(
     if ssh_keys.iter().all(|entry| entry.blob.is_none()) {
         return Ok(ssh_keys);
     }
-    learn_master_password_reprompt(state).await?;
+    learn_known(state).await?;
     let mut state = state.lock().await;
     let mut entries = Vec::with_capacity(ssh_keys.len());
     for entry in ssh_keys {
@@ -2280,4 +2326,305 @@ pub async fn find_ssh_private_key(
     }
 
     Err(anyhow::anyhow!("No matching private key found"))
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn keys() -> rbw::locked::Keys {
+        let mut keys = rbw::locked::Vec::new();
+        keys.extend((0..64).map(|i: u8| i.wrapping_mul(37)));
+        rbw::locked::Keys::new(keys)
+    }
+
+    fn encrypt(keys: &rbw::locked::Keys, text: &str) -> String {
+        rbw::cipherstring::CipherString::encrypt_symmetric(
+            keys,
+            text.as_bytes(),
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    fn fingerprint(value: &str) -> [u8; 32] {
+        rbw::cipherstring::CipherString::new(value)
+            .unwrap()
+            .fingerprint()
+    }
+
+    fn login(
+        keys: &rbw::locked::Keys,
+        id: &str,
+        password: &str,
+        reprompt: bool,
+    ) -> rbw::db::Entry {
+        rbw::db::Entry {
+            id: id.to_string(),
+            org_id: None,
+            collection_ids: vec![],
+            folder: None,
+            folder_id: None,
+            name: encrypt(keys, id),
+            data: rbw::db::EntryData::Login {
+                username: Some(encrypt(keys, "me")),
+                password: Some(encrypt(keys, password)),
+                totp: None,
+                uris: vec![],
+            },
+            fields: vec![],
+            notes: Some(encrypt(keys, &format!("{id} notes"))),
+            history: vec![],
+            key: None,
+            master_password_reprompt: if reprompt {
+                rbw::api::CipherRepromptType::Password
+            } else {
+                rbw::api::CipherRepromptType::None
+            },
+            revision_date: None,
+            favorite: false,
+            archived: false,
+            read_only: false,
+            blob: None,
+        }
+    }
+
+    // The entry sealed, as V2 accounts keep it.
+    fn sealed(keys: &rbw::locked::Keys, entry: &rbw::db::Entry) -> String {
+        let plain = rbw::db::PlainEntry(
+            entry
+                .map_values(|_, value| {
+                    let plaintext =
+                        rbw::cipherstring::CipherString::new(value)?
+                            .decrypt_symmetric(keys, None)?;
+                    Ok::<_, rbw::error::Error>(
+                        String::from_utf8(plaintext).unwrap(),
+                    )
+                })
+                .unwrap(),
+        );
+        rbw::blob::Sealed::seal(&rbw::blob::Content::new(&plain), keys)
+            .unwrap()
+    }
+
+    fn as_sealed(entry: &rbw::db::Entry, blob: String) -> rbw::db::Entry {
+        rbw::db::Entry {
+            name: String::new(),
+            data: rbw::db::EntryData::Login {
+                username: None,
+                password: None,
+                totp: None,
+                uris: vec![],
+            },
+            notes: None,
+            blob: Some(blob),
+            ..entry.clone()
+        }
+    }
+
+    fn interactive() -> rbw::protocol::Environment {
+        rbw::protocol::Environment::new(
+            Some("/dev/pts/3".into()),
+            vec![("DISPLAY".into(), ":0".into())],
+        )
+    }
+
+    fn noninteractive() -> rbw::protocol::Environment {
+        rbw::protocol::Environment::new(
+            None,
+            vec![("RBW_NONINTERACTIVE".into(), "1".into())],
+        )
+    }
+
+    fn state(entries: &[rbw::db::Entry]) -> crate::state::State {
+        let mut state = crate::state::State::unlocked_for_test(keys());
+        state.set_known(crate::reprompt::Known::new(entries, &[], &[]));
+        state
+    }
+
+    // As Decrypt and DecryptMany decrypt a value.
+    async fn decrypt(
+        state: &mut crate::state::State,
+        environment: &rbw::protocol::Environment,
+        value: &str,
+    ) -> anyhow::Result<String> {
+        decrypt_in_request(
+            state,
+            environment,
+            value,
+            None,
+            None,
+            &mut DecryptRequest::default(),
+        )
+        .await
+        .map(|plaintext| plaintext.to_string())
+    }
+
+    fn code<T>(result: anyhow::Result<T>) -> rbw::protocol::ErrorCode {
+        rbw::error::code(&result.err().expect("an error"))
+    }
+
+    // A new entry whose values the agent just encrypted, as rbw add has
+    // them encrypted before it seals the entry.
+    fn minted(
+        state: &mut crate::state::State,
+        keys: &rbw::locked::Keys,
+        id: &str,
+    ) -> rbw::db::Entry {
+        let entry = login(keys, id, "new password", false);
+        for value in entry.values() {
+            state.minted.add(fingerprint(value));
+        }
+        entry
+    }
+
+    #[tokio::test]
+    async fn what_isnt_in_the_vault_fails_without_asking() {
+        let keys = keys();
+        let note = login(&keys, "note", "note password", false);
+        let bank = login(&keys, "bank", "bank password", true);
+        for vault in [vec![note.clone(), bank], vec![note.clone()]] {
+            let mut state = state(&vault);
+            // the vault as the agent synced it opens
+            assert_eq!(
+                decrypt(&mut state, &interactive(), &note.name)
+                    .await
+                    .unwrap(),
+                "note"
+            );
+            // an older copy of a value, and one from elsewhere, fail in a
+            // terminal too, with or without an entry that has reprompt:
+            // asking would run pinentry, which this agent has none of
+            let older = encrypt(&keys, "note password");
+            for environment in [interactive(), noninteractive()] {
+                for value in [&older, &encrypt(&keys, "elsewhere")] {
+                    assert_eq!(
+                        code(decrypt(&mut state, &environment, value).await),
+                        rbw::protocol::ErrorCode::StaleValue
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn decrypt_refuses_what_the_agent_just_encrypted() {
+        let keys = keys();
+        let mut state = state(&[login(&keys, "note", "password", false)]);
+        let entry = minted(&mut state, &keys, "new");
+        let rbw::db::EntryData::Login {
+            password: Some(password),
+            ..
+        } = &entry.data
+        else {
+            unreachable!()
+        };
+        for environment in [interactive(), noninteractive()] {
+            assert_eq!(
+                code(decrypt(&mut state, &environment, password).await),
+                rbw::protocol::ErrorCode::StaleValue
+            );
+        }
+        // and so does the request that DecryptMany makes of several
+        let mut request = DecryptRequest::default();
+        for value in entry.values() {
+            assert_eq!(
+                code(
+                    decrypt_in_request(
+                        &mut state,
+                        &noninteractive(),
+                        value,
+                        None,
+                        None,
+                        &mut request,
+                    )
+                    .await
+                ),
+                rbw::protocol::ErrorCode::StaleValue
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn seal_takes_what_the_agent_just_encrypted_once() {
+        let keys = keys();
+        let mut state = state(&[login(&keys, "note", "password", false)]);
+        let entry = minted(&mut state, &keys, "new");
+        let new = rbw::db::Entry {
+            id: String::new(),
+            ..entry
+        };
+        let plaintexts =
+            seal_plaintexts(&mut state, &noninteractive(), None, &new)
+                .await
+                .unwrap();
+        assert_eq!(*plaintexts["data.password"], "new password");
+        assert_eq!(
+            code(
+                seal_plaintexts(&mut state, &noninteractive(), None, &new)
+                    .await
+            ),
+            rbw::protocol::ErrorCode::StaleValue
+        );
+    }
+
+    #[tokio::test]
+    async fn seal_refuses_a_base_it_cant_place() {
+        let keys = keys();
+        let note = login(&keys, "note", "note password", false);
+        let bank = login(&keys, "bank", "bank password", true);
+        // the same note, before it was last saved
+        let older = login(&keys, "note", "note password", false);
+        let sealed_note = as_sealed(&note, sealed(&keys, &note));
+        let sealed_bank = as_sealed(&bank, sealed(&keys, &bank));
+        let sealed_older = as_sealed(&older, sealed(&keys, &older));
+
+        for (vault, note, older, bank) in [
+            (
+                vec![note.clone(), bank.clone()],
+                note.clone(),
+                older.clone(),
+                bank.clone(),
+            ),
+            (
+                vec![sealed_note.clone(), sealed_bank.clone()],
+                sealed_note,
+                sealed_older,
+                sealed_bank,
+            ),
+        ] {
+            let mut state = state(&vault);
+            let mut seal = async |base: &rbw::db::Entry| {
+                let edit = rbw::db::Entry {
+                    id: "note".to_string(),
+                    ..minted(&mut state, &keys, "note")
+                };
+                seal_plaintexts(
+                    &mut state,
+                    &noninteractive(),
+                    Some(base),
+                    &edit,
+                )
+                .await
+                .map(|_| ())
+            };
+            // the local copy as the agent synced it
+            seal(&note).await.unwrap();
+            // swapped for an older copy of the entry
+            assert_eq!(
+                code(seal(&older).await),
+                rbw::protocol::ErrorCode::StaleValue
+            );
+            // or for another entry's, which reprompt keeps closed
+            let other = rbw::db::Entry {
+                id: "note".to_string(),
+                master_password_reprompt: rbw::api::CipherRepromptType::None,
+                ..bank.clone()
+            };
+            assert_eq!(
+                code(seal(&other).await),
+                rbw::protocol::ErrorCode::RepromptRequired
+            );
+        }
+    }
 }
