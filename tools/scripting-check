@@ -2929,7 +2929,7 @@ def main():
                              "by mail, so the other checks need one that doesn't")
     parser.add_argument("--v2", action="store_true",
                         help="also check V2 accounts, which need a server that "
-                             "has them and cryptography with ML-DSA (46 or later)")
+                             "has them and cryptography with ML-DSA (51 or later)")
     args = parser.parse_args()
     BIN = os.path.abspath(args.bin)
     for name in ("rbw", "rbw-agent"):

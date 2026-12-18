@@ -205,7 +205,7 @@ enum Opt {
             use_value_delimiter = true
         )]
         fields: Vec<String>,
-        #[structopt(long, help = "Display output as JSON")]
+        #[arg(long, help = "Display output as JSON")]
         raw: bool,
     },
 
@@ -217,12 +217,12 @@ enum Opt {
         field: Option<String>,
         #[arg(long, help = "Display the notes in addition to the password")]
         full: bool,
-        #[structopt(long, help = "Display output as JSON")]
+        #[arg(long, help = "Display output as JSON")]
         raw: bool,
         #[cfg(feature = "clipboard")]
-        #[structopt(short, long, help = "Copy result to clipboard")]
+        #[arg(short, long, help = "Copy result to clipboard")]
         clipboard: bool,
-        #[structopt(short, long, help = "List fields in this entry")]
+        #[arg(short, long, help = "List fields in this entry")]
         list_fields: bool,
         #[arg(
             long,
@@ -254,7 +254,7 @@ enum Opt {
         org: Option<String>,
         #[arg(long, help = "Collection name or id to search in")]
         collection: Option<String>,
-        #[structopt(long, help = "Display output as JSON")]
+        #[arg(long, help = "Display output as JSON")]
         raw: bool,
     },
 
@@ -266,7 +266,7 @@ enum Opt {
         #[command(flatten)]
         find_args: FindArgs,
         #[cfg(feature = "clipboard")]
-        #[structopt(long, help = "Copy result to clipboard")]
+        #[arg(long, help = "Copy result to clipboard")]
         clipboard: bool,
     },
 
