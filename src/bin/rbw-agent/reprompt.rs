@@ -46,6 +46,25 @@ pub fn protected(entries: &[rbw::db::Entry]) -> Protected {
         .collect()
 }
 
+// The entries whose reprompt keeps a value of `entry` closed, whichever
+// entry the value is in: a local copy edited by another program could put
+// one entry's values into another.
+pub fn protecting(
+    protected: &Protected,
+    entry: &rbw::db::Entry,
+) -> rbw::error::Result<Vec<String>> {
+    let mut entry_ids = vec![];
+    entry.map_values(|_, value| {
+        let fingerprint =
+            rbw::cipherstring::CipherString::new(value)?.fingerprint();
+        entry_ids.extend(protected.get(&fingerprint).cloned());
+        Ok::<_, rbw::error::Error>(String::new())
+    })?;
+    entry_ids.sort_unstable();
+    entry_ids.dedup();
+    Ok(entry_ids)
+}
+
 pub fn mac(keys: &rbw::locked::Keys, protected: &Protected) -> String {
     rbw::base64::encode(digest(keys, protected).finalize().into_bytes())
 }
@@ -294,5 +313,26 @@ mod test {
 
         assert!(!verify(&self::keys(41), &protected, &mac));
         assert!(!verify(&keys, &protected, "not base64!"));
+    }
+
+    #[test]
+    fn values_are_protected_wherever_they_are() {
+        let keys = keys(37);
+        let mut entries = entries(&keys);
+        entries[3].master_password_reprompt =
+            rbw::api::CipherRepromptType::None;
+        let protected = protected(&entries);
+        assert_eq!(
+            protecting(&protected, &entries[0]).unwrap(),
+            [entries[0].id.clone()]
+        );
+        assert_eq!(protecting(&protected, &entries[3]).unwrap(), [""; 0]);
+        // a value of a protected entry, moved into another one
+        let mut moved = entries[3].clone();
+        moved.notes.clone_from(&entries[0].notes);
+        assert_eq!(
+            protecting(&protected, &moved).unwrap(),
+            [entries[0].id.clone()]
+        );
     }
 }

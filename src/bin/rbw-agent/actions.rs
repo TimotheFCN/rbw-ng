@@ -1740,6 +1740,23 @@ async fn seal(
         check_reprompt(&mut state, environment, &entry_id, &mut request)
             .await?;
     }
+    // so does a value of the local copy that reprompt keeps closed, which
+    // is decrypted below to be sealed again when the copy isn't sealed: the
+    // copy is a file another program could have put another entry's
+    // values in, so each is checked as Decrypt checks it
+    let protecting_values = match (
+        base.as_ref().filter(|base| base.blob.is_none()),
+        &state.master_password_reprompt,
+    ) {
+        (Some(base), Some(protected)) => {
+            crate::reprompt::protecting(protected, base)?
+        }
+        _ => vec![],
+    };
+    for entry_id in protecting_values {
+        check_reprompt(&mut state, environment, &entry_id, &mut request)
+            .await?;
+    }
     // the caller's values, decrypted as Decrypt would
     let mut values = vec![];
     entry.map_values(|path, value| {
