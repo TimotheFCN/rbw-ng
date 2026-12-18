@@ -63,15 +63,32 @@ pub async fn login(
     ))
 }
 
+// Has the server email a two-step login code, after a login that failed
+// for want of one. Clients ask for it since Bitwarden 2025.5: a server
+// doesn't send it by itself to a client that says it is that recent, as
+// rbw does. `sso_email_2fa_session_token` is what the failed login gave, if
+// anything.
 pub async fn send_two_factor_email(
     email: &str,
-    sso_email_2fa_session_token: &str,
+    password: &crate::locked::Password,
+    sso_email_2fa_session_token: Option<&str>,
 ) -> Result<()> {
     let (client, config) = api_client_async().await?;
+    let (kdf, iterations, memory, parallelism) =
+        client.prelogin(email).await?;
+    let identity = crate::identity::Identity::new(
+        email,
+        password,
+        kdf,
+        iterations,
+        memory,
+        parallelism,
+    )?;
     client
         .send_email_login(
             email,
             &crate::config::device_id(&config).await?,
+            &identity.master_password_hash,
             sso_email_2fa_session_token,
         )
         .await

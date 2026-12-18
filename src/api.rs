@@ -419,16 +419,22 @@ struct ConnectRefreshTokenRes {
     refresh_token: Option<String>,
 }
 
-#[derive(serde::Serialize, Debug)]
+// Asks the server to email a two-step login code. Servers want proof that
+// the login got as far as its password: Bitwarden's takes the token it
+// gave with the failed login or the master password hash, and Vaultwarden
+// goes by the device, which it knows from that login.
+#[derive(serde::Serialize)]
 struct SendEmailLoginReq {
     email: String,
-    #[serde(rename = "DeviceIdentifier", alias = "deviceIdentifier")]
+    #[serde(rename = "masterPasswordHash")]
+    master_password_hash: String,
+    #[serde(rename = "deviceIdentifier")]
     device_identifier: String,
     #[serde(
-        rename = "SsoEmail2faSessionToken",
-        alias = "ssoEmail2faSessionToken"
+        rename = "ssoEmail2FaSessionToken",
+        skip_serializing_if = "Option::is_none"
     )]
-    sso_email_2fa_session_token: String,
+    sso_email_2fa_session_token: Option<String>,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -2080,13 +2086,15 @@ impl Client {
         &self,
         email: &str,
         device_id: &str,
-        sso_email_2fa_session_token: &str,
+        password_hash: &crate::locked::PasswordHash,
+        sso_email_2fa_session_token: Option<&str>,
     ) -> Result<()> {
         let send_email_login_req = SendEmailLoginReq {
             email: email.to_string(),
+            master_password_hash: crate::base64::encode(password_hash.hash()),
             device_identifier: device_id.to_string(),
             sso_email_2fa_session_token: sso_email_2fa_session_token
-                .to_string(),
+                .map(ToString::to_string),
         };
 
         let client = self.reqwest_client().await?;

@@ -200,10 +200,12 @@ pub async fn login_with(
                 ));
             }
             if method == Some(rbw::api::TwoFactorProviderType::Email) {
-                if let Some(token) = sso_email_2fa_session_token {
-                    rbw::actions::send_two_factor_email(&email, &token)
-                        .await?;
-                }
+                rbw::actions::send_two_factor_email(
+                    &email,
+                    &master_password,
+                    sso_email_2fa_session_token.as_deref(),
+                )
+                .await?;
                 return Err(coded(
                     ErrorCode::TwoStepCodeSent,
                     "two-step login code required; Bitwarden emailed it",

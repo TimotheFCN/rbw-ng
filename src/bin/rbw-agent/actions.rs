@@ -191,15 +191,12 @@ pub async fn login(
                     while let Some(provider) = offered.next() {
                         if provider == rbw::api::TwoFactorProviderType::Email
                         {
-                            if let Some(sso_email_2fa_session_token) =
-                                &sso_email_2fa_session_token
-                            {
-                                rbw::actions::send_two_factor_email(
-                                    &email,
-                                    sso_email_2fa_session_token,
-                                )
-                                .await?;
-                            }
+                            rbw::actions::send_two_factor_email(
+                                &email,
+                                &password,
+                                sso_email_2fa_session_token.as_deref(),
+                            )
+                            .await?;
                         }
                         let tokens = if provider
                             == rbw::api::TwoFactorProviderType::WebAuthn
