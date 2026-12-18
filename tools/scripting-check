@@ -1565,6 +1565,8 @@ def scenario(server, password):
         rbw.fails("item", "list", env=quiet, needle="not logged in")
         check("errors have codes", rbw.error("item", "list") == {
             "code": "not_logged_in", "message": "rbw item list: not logged in"})
+        check("for sync too", rbw.error("sync") == {
+            "code": "not_logged_in", "message": "rbw sync: not logged in"})
         check("a wrong password has its code",
               rbw.error("login", "--password-stdin", stdin="wrong")["code"]
               == "incorrect_password")

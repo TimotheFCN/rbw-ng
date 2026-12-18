@@ -1481,7 +1481,10 @@ pub fn sync() -> anyhow::Result<()> {
     if crate::scripting::noninteractive()
         && load_db_meta().map_or(true, |db| db.needs_login())
     {
-        anyhow::bail!("not logged in");
+        return Err(rbw::error::coded(
+            rbw::protocol::ErrorCode::NotLoggedIn,
+            "not logged in",
+        ));
     }
     crate::actions::login()?;
     crate::actions::sync()?;
