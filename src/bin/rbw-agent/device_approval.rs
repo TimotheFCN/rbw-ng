@@ -873,9 +873,8 @@ async fn approve(
         db.security_version,
     )
     .context("device approval key could not unlock the cached vault")?;
-    let security_version = crate::actions::signed_security_version(&unlocked);
 
-    let mut state = state.lock().await;
+    let state = state.lock().await;
     // The agent may have stopped the approval since it was last polled.
     match flight.stopped() {
         Some(Stop::Unlocked) => return Ok(()),
@@ -901,12 +900,9 @@ async fn approve(
     {
         return Err(expired());
     }
-    state.set_unlocked(unlocked);
     state.set_timeout();
-    drop(state);
-    if let Some(security_version) = security_version {
-        crate::actions::store_security_version(security_version).await;
-    }
+    // nothing may wait after this: unlocking stops this work (see run)
+    crate::actions::finish_unlock(state, unlocked).await;
     Ok(())
 }
 

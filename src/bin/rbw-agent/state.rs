@@ -425,13 +425,8 @@ impl State {
         }
     }
 
-    // The MACs that let a later agent trust the local copy of the vault,
-    // when the vault is unlocked and the agent knows the vault.
-    pub fn known_macs(&self) -> Option<crate::reprompt::Macs> {
-        self.macs_of(self.known.as_ref()?)
-    }
-
-    // The same for a vault the agent is about to learn, when the vault is
+    // The MACs that let a later agent trust the local copy of the vault
+    // once it holds a vault the agent is about to learn, when the vault is
     // unlocked.
     pub fn macs_of(
         &self,

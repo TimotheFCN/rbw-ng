@@ -623,7 +623,6 @@ async fn unlock_with_touch_id(
             db.security_version,
         ) {
             Ok(unlocked) => {
-                let security_version = signed_security_version(&unlocked);
                 if set_biometric_unlocked(
                     state.clone(),
                     &biometric_unlock,
@@ -631,9 +630,6 @@ async fn unlock_with_touch_id(
                 )
                 .await
                 {
-                    if let Some(security_version) = security_version {
-                        store_security_version(security_version).await;
-                    }
                     Ok(true)
                 } else {
                     Err(rbw::error::coded(
@@ -901,77 +897,86 @@ pub async fn unlock_success(
         }
     };
 
-    let security_version = signed_security_version(&unlocked);
-    let mut locked = state.lock().await;
-    locked.set_unlocked(unlocked);
     #[cfg(target_os = "macos")]
     {
-        locked.biometric_unlock = biometric_unlock;
+        state.lock().await.biometric_unlock = biometric_unlock;
     }
-    drop(locked);
-    store_known_macs(&state).await;
-    if let Some(security_version) = security_version {
-        store_security_version(security_version).await;
-    }
+    finish_unlock(state.lock().await, unlocked).await;
     Ok(())
 }
 
-// The security version that an unlock verified the signature of: that of
-// a V2 account.
-pub fn signed_security_version(
-    unlocked: &rbw::actions::Unlocked,
-) -> Option<u64> {
-    (unlocked.keys.kind() == rbw::locked::KeyKind::XAes256Gcm)
-        .then_some(unlocked.security_version)
-}
-
-// Raises the security version under which the account's keys are refused
-// from now on (see Db::security_version). Failing to store it leaves the
-// lower one, as before this unlock.
-pub async fn store_security_version(security_version: u64) {
+// What every way of unlocking ends with, once the keys check out. It takes
+// the locked state, so that no sync writes the local copy meanwhile, and
+// keeps it, so that nothing comes after under the same lock.
+//
+// The local copy is written first, and nothing waits once the state is
+// unlocked: a device approval stops the work that unlocks for it as soon as
+// the state is (see device_approval::run), and whatever came after that
+// would never run. Neither thing written is needed to unlock, so failing
+// to write them fails nothing: the security version stays the lower one,
+// as before this unlock, and a later agent syncs before it decrypts.
+pub async fn finish_unlock(
+    mut state: tokio::sync::MutexGuard<'_, crate::state::State>,
+    unlocked: rbw::actions::Unlocked,
+) {
     let stored = async {
         let mut db = load_db().await?;
-        if db
-            .security_version
-            .is_none_or(|seen| seen < security_version)
-        {
-            db.security_version = Some(security_version);
+        if note_unlock(&mut db, state.known.as_ref(), &unlocked) {
             save_db(&db).await?;
         }
         anyhow::Ok(())
     }
     .await;
     if let Err(e) = stored {
-        log::warn!("failed to store the account's security version: {e:#}");
+        log::warn!(
+            "failed to store the account's security version and the MAC \
+             of the vault: {e:#}"
+        );
     }
+    state.set_unlocked(unlocked);
 }
 
-// After a sync while the vault was locked, which couldn't vouch for what
-// it learned of the vault. The MACs only spare a later agent a sync, so
-// failing to store them fails nothing. The state stays locked, so that no
-// sync writes the local copy meanwhile.
-async fn store_known_macs(
-    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-) {
-    let state = state.lock().await;
-    let Some(macs) = state.known_macs() else {
-        return;
-    };
-    let stored = async {
-        let mut db = load_db().await?;
+// What an unlock leaves in the local copy of the vault, and whether that
+// changed it.
+fn note_unlock(
+    db: &mut rbw::db::Db,
+    known: Option<&crate::reprompt::Known>,
+    unlocked: &rbw::actions::Unlocked,
+) -> bool {
+    // The security version of a V2 account, whose signature the unlock
+    // verified: the account's keys are refused under it from now on (see
+    // Db::security_version).
+    let mut changed = unlocked.keys.kind()
+        == rbw::locked::KeyKind::XAes256Gcm
+        && raise_security_version(db, unlocked.security_version);
+    // After a sync while the vault was locked, which couldn't vouch for
+    // what it learned of the vault. The MACs spare a later agent a sync.
+    if let Some(known) = known {
+        let macs = crate::reprompt::macs(&unlocked.keys, known);
         if db.known_mac.as_deref() != Some(macs.known.as_str())
             || db.reprompt_mac.as_deref() != Some(macs.reprompt.as_str())
         {
             db.known_mac = Some(macs.known);
             db.reprompt_mac = Some(macs.reprompt);
-            save_db(&db).await?;
+            changed = true;
         }
-        anyhow::Ok(())
     }
-    .await;
-    if let Err(e) = stored {
-        log::warn!("failed to store the MAC of the vault: {e:#}");
+    changed
+}
+
+// Whether the security version under which the account's keys are refused
+// went up.
+fn raise_security_version(
+    db: &mut rbw::db::Db,
+    security_version: u64,
+) -> bool {
+    let raised = db
+        .security_version
+        .is_none_or(|seen| seen < security_version);
+    if raised {
+        db.security_version = Some(security_version);
     }
+    raised
 }
 
 #[cfg(target_os = "macos")]
@@ -980,7 +985,7 @@ async fn set_biometric_unlocked(
     biometric_unlock: &std::sync::Arc<crate::biometric::Session>,
     unlocked: rbw::actions::Unlocked,
 ) -> bool {
-    let mut state = state.lock().await;
+    let state = state.lock().await;
     let is_current_session =
         state.biometric_unlock.as_ref().is_some_and(|session| {
             std::sync::Arc::ptr_eq(session, biometric_unlock)
@@ -988,7 +993,7 @@ async fn set_biometric_unlocked(
     if !is_current_session {
         return false;
     }
-    state.set_unlocked(unlocked);
+    finish_unlock(state, unlocked).await;
     true
 }
 
@@ -2707,5 +2712,85 @@ mod test {
                 rbw::protocol::ErrorCode::RepromptRequired
             );
         }
+    }
+
+    // The V2 account of the fixtures (see tools/v2-fixtures): what a sync
+    // of it brings, and what unlocking it gives.
+    fn v2_account() -> (rbw::api::SyncData, rbw::actions::Unlocked) {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../testdata/v2-account.json"
+        ))
+        .unwrap();
+        let profile = &fixture["sync"]["profile"];
+        let text =
+            |value: &serde_json::Value| value.as_str().unwrap().to_string();
+        let keys = &profile["accountKeys"];
+        let synced = rbw::api::SyncData {
+            account_keys: Some(rbw::db::AccountKeys {
+                wrapped_signing_key: text(
+                    &keys["signatureKeyPair"]["wrappedSigningKey"],
+                ),
+                signed_public_key: text(
+                    &keys["publicKeyEncryptionKeyPair"]["signedPublicKey"],
+                ),
+                security_state: text(&keys["securityState"]["securityState"]),
+            }),
+            protected_key: text(&profile["key"]),
+            protected_private_key: text(&profile["privateKey"]),
+            protected_org_keys: profile["organizations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|org| (text(&org["id"]), text(&org["key"])))
+                .collect(),
+            user_id: text(&profile["id"]),
+            entries: vec![],
+            folders: vec![],
+            organizations: vec![],
+            collections: vec![],
+        };
+        let mut password = rbw::locked::Vec::new();
+        password.extend(fixture["password"].as_str().unwrap().bytes());
+        let unlocked = rbw::actions::unlock(
+            fixture["email"].as_str().unwrap(),
+            &rbw::locked::Password::new(password),
+            rbw::api::KdfType::Pbkdf2,
+            u32::try_from(fixture["iterations"].as_u64().unwrap()).unwrap(),
+            None,
+            None,
+            &synced.protected_key,
+            &synced.protected_private_key,
+            &synced.protected_org_keys,
+            synced.account_keys.as_ref(),
+            None,
+        )
+        .unwrap();
+        (synced, unlocked)
+    }
+
+    #[test]
+    fn an_unlock_leaves_its_security_version_and_macs_in_the_local_copy() {
+        let (_, unlocked) = v2_account();
+        let known = crate::reprompt::Known::new(&[], &[], &[]);
+        let mut db = rbw::db::Db::new();
+        assert!(note_unlock(&mut db, None, &unlocked));
+        assert_eq!(db.security_version, Some(2));
+        assert_eq!(db.known_mac, None);
+        // after a sync while the vault was locked
+        assert!(note_unlock(&mut db, Some(&known), &unlocked));
+        assert!(crate::reprompt::trusted(&unlocked.keys, &db).is_some());
+        assert!(!note_unlock(&mut db, Some(&known), &unlocked));
+        // never down, and a V1 account has none
+        db.security_version = Some(3);
+        assert!(!note_unlock(&mut db, Some(&known), &unlocked));
+        assert_eq!(db.security_version, Some(3));
+        let v1 = rbw::actions::Unlocked {
+            keys: keys(),
+            org_keys: std::collections::HashMap::new(),
+            security_version: 1,
+        };
+        let mut db = rbw::db::Db::new();
+        assert!(!note_unlock(&mut db, None, &v1));
+        assert_eq!(db.security_version, None);
     }
 }
