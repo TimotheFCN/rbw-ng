@@ -76,18 +76,22 @@ fn connected_started(
             let started = process_started(pid)?;
             is_running(&pidfd).then_some(started)
         }
-        // the kernel doesn't have SO_PEERPIDFD
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::ENOPROTOOPT | libc::EINVAL)
-            ) =>
-        {
-            process_started(pid)
-        }
-        // ESRCH: the program that connected has exited
+        Err(e) if kernel_lacks_peer_pidfd(&e) => process_started(pid),
+        // the program that connected has exited
         Err(_) => None,
     }
+}
+
+// Whether the kernel has no SO_PEERPIDFD to ask for (before Linux 6.5),
+// which it says with ENOPROTOOPT like for any option it doesn't know. Any
+// other error comes from a kernel that has it and has no pidfd to give for
+// this connection, because the program that connected was reaped: EINVAL
+// from 6.5 on (later kernels give a pidfd of the exited process instead).
+// Taking that for a kernel without the option would read the start time of
+// whatever process has the pid now, in the very case the pidfd is for.
+#[cfg(target_os = "linux")]
+fn kernel_lacks_peer_pidfd(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ENOPROTOOPT)
 }
 
 #[cfg(target_os = "macos")]
@@ -1466,6 +1470,19 @@ mod tests {
             assert_eq!(chain.started_from(), None);
             assert_eq!(chain.asking_kernel_name(), None);
             assert_eq!(chain.one_line(), "an unknown program");
+        }
+    }
+
+    // What kernels from 6.5 on say when the program that connected was
+    // reaped isn't what a kernel without peer pidfds says: only that one
+    // leaves the start time of whatever has the pid now to go by.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_kernel_without_peer_pidfds_goes_by_the_pid_alone() {
+        let errno = std::io::Error::from_raw_os_error;
+        assert!(super::kernel_lacks_peer_pidfd(&errno(libc::ENOPROTOOPT)));
+        for reaped in [libc::EINVAL, libc::ESRCH] {
+            assert!(!super::kernel_lacks_peer_pidfd(&errno(reaped)));
         }
     }
 
