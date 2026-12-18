@@ -88,6 +88,21 @@
   there, which asked for the master password again and kept running after
   the shell closed. The socket is now under the per-user temporary folder
   that launchd gives the login.
+* An older copy of an entry with master password re-prompt, such as one in
+  a backup of the local copy of the vault, no longer opens without the
+  master password. The agent recognized such an entry's values only as
+  they were at the last sync, so a program could send it a copy from
+  before the entry was last saved, which holds the entry's current secrets
+  when they didn't change, and read it. Once any entry of the account asks
+  for the master password again, the agent now asks for it before it
+  decrypts any value it can't place in the vault as it last synced it, or
+  fails with `reprompt_required` under `RBW_NONINTERACTIVE`, as for such an
+  entry. Accounts without such entries see no change. The local copy of the
+  vault carries the agent's MAC of all of it, in a new `known_mac`, so that
+  an agent started later trusts it without syncing first. `rbw add` and
+  `rbw generate` with `--folder` sync first and find the folder among those
+  the agent synced, rather than fetching the folders themselves (see
+  [docs/scripting.md](docs/scripting.md)).
 
 ## [1.20.0] - 2026-12-01
 

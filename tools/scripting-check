@@ -662,6 +662,47 @@ def reprompt_attacks(rbw, quiet, password, protected_id, email):
           error["code"] == "incorrect_password", str(error))
 
 
+def reprompt_older_copies(rbw, quiet, password, protected_id):
+    """An older copy of an entry that asks for the master password again,
+    from before the entry was saved again with the same secrets, as a
+    backup of the local copy of the vault keeps it: the agent can't place
+    it in the vault, and asks for the master password before it decrypts
+    any of it."""
+    def opened(entry):
+        """The entry, or the view of it that the agent hands out when it is
+        sealed."""
+        if not entry.get("blob"):
+            return entry
+        return agent(rbw, {"type": "OpenEntries", "entries": [entry]})["entries"][0]["Ok"]
+
+    def decrypt(entry, cipherstring):
+        return agent(rbw, {"type": "Decrypt", "cipherstring": cipherstring,
+                           "entry_key": entry["key"], "org_id": entry["org_id"]})
+
+    _, db = local_vault(rbw)
+    older = opened(next(entry for entry in db["entries"] if entry["id"] == protected_id))
+    rbw.run("item", "unlock", protected_id, "--password-stdin", stdin=password, env=quiet)
+    item = rbw.json("item", "get", protected_id, env=quiet)
+    rbw.run("item", "edit", protected_id, env=quiet, stdin=json.dumps(item))
+    _, db = local_vault(rbw)
+    current = opened(next(entry for entry in db["entries"] if entry["id"] == protected_id))
+    check("saving it again keeps its secrets, encrypted anew",
+          rbw.json("item", "get", protected_id, env=quiet)["login"] == item["login"]
+          and older["data"]["Login"]["totp"] != current["data"]["Login"]["totp"])
+
+    answer = decrypt(older, older["data"]["Login"]["totp"])
+    check("an older copy of a protected value needs the master password, though it opens "
+          "the same and the entry is open",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
+    answer = decrypt(older, older["name"])
+    check("so does an older copy of what the entry shows",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
+    answer = decrypt(current, current["name"])
+    check("which opens as it is now", answer.get("plaintext") == item["name"], str(answer))
+    rbw.run("lock")
+    rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+
+
 def reprompt_kinds(rbw, quiet, kinds):
     """Cards, identities, notes and SSH keys that ask for the master password
     again."""
@@ -1493,6 +1534,7 @@ def scenario(server, password):
         reprompt(rbw, quiet, password, protected_id)
         reprompt_kinds(rbw, quiet, protected)
         reprompt_attacks(rbw, quiet, password, protected_id, email)
+        reprompt_older_copies(rbw, quiet, password, protected_id)
         rbw.run("purge")
         check("purge signs out", rbw.json("status", "--json")["status"] == "unauthenticated")
         check("purge removes the session",
@@ -1869,6 +1911,7 @@ def scenario_v2(server, password):
                                     "ssh key": ids["Protected ssh key"]})
         v2_reprompt_attacks(rbw, quiet, password, user_key, ids["Bank"],
                             ids["Account key login"])
+        reprompt_older_copies(rbw, quiet, password, ids["Bank"])
 
         v2_signed_keys(rbw, quiet, password, user_key)
     finally:
@@ -1976,6 +2019,12 @@ def registering(server, password):
             **quiet, "RBW_CLIENT_ID": client_id, "RBW_CLIENT_SECRET": client_secret})
         rbw.run("login", "--password-stdin", stdin=password, env=quiet)
         check("login after register", rbw.json("status", "--json")["status"] == "unlocked")
+        _, user_key, _ = vault_keys(server, email, password)
+        answer = agent(rbw, {"type": "Decrypt", "cipherstring": encrypt(
+            user_key[:32], user_key[32:], b"from elsewhere"), "entry_key": None, "org_id": None})
+        check("an account without entries that ask for the master password again decrypts "
+              "what isn't in the vault without asking",
+              answer.get("plaintext") == "from elsewhere", str(answer))
     finally:
         rbw.stop()
         shutil.rmtree(home, ignore_errors=True)

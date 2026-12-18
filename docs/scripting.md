@@ -61,7 +61,7 @@ The message is for people and can change. Some codes carry more:
 | `security_key_not_registered` | the security key that was touched isn't one of the account's |
 | `security_key_timeout` | no security key was touched in time, or none that `rbw-agent` can open is plugged in |
 | `security_key_canceled` | the person declined on the security key |
-| `reprompt_required` | the entry asks for the master password again; open it with `rbw item unlock` |
+| `reprompt_required` | the entry asks for the master password again; open it with `rbw item unlock`. Also for a value the agent can't place in the vault, such as an older copy of an entry (see [Entries that ask for the master password again](#entries-that-ask-for-the-master-password-again)) |
 | `not_found` | no entry or folder with this id, or the entry has no such field |
 | `conflict` | the entry changed on the server since the last sync |
 | `missing_revision` | `rbw` has no revision date for the entry, so it can't tell whether the entry changed; run `rbw sync` and try again |
@@ -423,10 +423,20 @@ Editing or deleting such an entry needs it open too, whatever its kind:
 otherwise `edit` and `delete` fail with `reprompt_required`.
 
 The agent, not `rbw`, keeps these values closed: it decrypts none of them
-without the master password, whatever program asks. It knows which entries
-ask for it from the server, and from a local copy of the vault that carries
-its MAC of them, which needs the vault key. A local copy that another
-program edited makes the agent sync before it decrypts anything.
+without the master password, whatever program asks. It knows the vault from
+the server, and from a local copy of the vault that carries its MAC of it,
+which needs the vault key. A local copy that another program edited makes
+the agent sync before it decrypts anything.
+
+Once any entry of the account asks for the master password again, the agent
+also asks for it, the same way, before it decrypts a value it can't place in
+the vault as it last synced it: an older copy of an entry, such as one in a
+backup of the local copy, which can hold what the entry holds now, or
+anything else. Such a value fails with `reprompt_required` under
+`RBW_NONINTERACTIVE`, and `rbw item unlock` doesn't open it. Values that
+`rbw` read from the local copy just before a sync changed the entry can be
+such values: read the local copy again. Accounts without entries that ask
+for the master password again see no change.
 
 As in the official clients, the re-prompt is a safeguard against someone at
 an unlocked computer, not more encryption: such an entry is encrypted with

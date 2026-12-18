@@ -5,6 +5,14 @@
 const ENTRY_UNLOCK_IDLE: std::time::Duration =
     std::time::Duration::from_secs(120);
 
+// How long a value the agent encrypted can be sealed into an item without
+// the master password (see Minted). rbw seals an entry right after it
+// encrypts its values.
+const MINTED_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+
+// As many as a few hundred entries' worth of values encrypted at once.
+const MINTED_MAX: usize = 10_000;
+
 // A use measured on both clocks, so that neither a sleep (which the
 // monotonic clock skips) nor a clock change (which the wall clock follows)
 // keeps an entry open longer.
@@ -23,11 +31,65 @@ impl LastUse {
     }
 
     fn expired(self) -> bool {
-        self.instant.elapsed() >= ENTRY_UNLOCK_IDLE
-            || self
-                .time
-                .elapsed()
-                .map_or(true, |elapsed| elapsed >= ENTRY_UNLOCK_IDLE)
+        self.older_than(ENTRY_UNLOCK_IDLE)
+    }
+
+    fn older_than(self, age: std::time::Duration) -> bool {
+        self.instant.elapsed() >= age
+            || self.time.elapsed().map_or(true, |elapsed| elapsed >= age)
+    }
+}
+
+// The values that the agent encrypted for a caller lately, by fingerprint.
+// SealEntry decrypts the values of the entry it seals, and those of a new
+// or edited entry are values that rbw had the agent encrypt just before:
+// not yet in the vault, so the agent couldn't place them (see reprompt.rs).
+// A caller knows what it had encrypted, so sealing such a value reveals
+// nothing; Decrypt and DecryptMany don't take them. A value counts until
+// an item is sealed with it, until a sync finds it in the vault, which then
+// says whether it needs the master password, or for a few minutes, and
+// none once the vault locks.
+#[derive(Default)]
+pub struct Minted {
+    values: std::collections::HashMap<[u8; 32], LastUse>,
+}
+
+impl Minted {
+    pub fn add(&mut self, fingerprint: [u8; 32]) {
+        self.values.retain(|_, made| !made.older_than(MINTED_FOR));
+        if self.values.len() >= MINTED_MAX {
+            // the oldest goes, so that a program that has many values
+            // encrypted doesn't keep rbw's from counting
+            if let Some(oldest) = self
+                .values
+                .iter()
+                .min_by_key(|(_, made)| made.instant)
+                .map(|(fingerprint, _)| *fingerprint)
+            {
+                self.values.remove(&oldest);
+            }
+        }
+        self.values.insert(fingerprint, LastUse::now());
+    }
+
+    pub fn contains(&self, fingerprint: &[u8; 32]) -> bool {
+        self.values
+            .get(fingerprint)
+            .is_some_and(|made| !made.older_than(MINTED_FOR))
+    }
+
+    pub fn remove(&mut self, fingerprint: &[u8; 32]) {
+        self.values.remove(fingerprint);
+    }
+
+    // Once in the vault, a value goes by what the vault says of it.
+    pub fn forget_known(&mut self, known: &crate::reprompt::Known) {
+        self.values
+            .retain(|fingerprint, _| !known.contains(fingerprint));
+    }
+
+    pub fn clear(&mut self) {
+        self.values.clear();
     }
 }
 
@@ -78,10 +140,13 @@ pub struct State {
     pub sync_timeout: crate::timeout::Timeout,
     pub sync_timeout_duration: std::time::Duration,
     pub notifications_handler: crate::notifications::Handler,
-    // the values that need the master password again (see reprompt.rs),
-    // or None until the agent knows them from a sync or from a local copy
-    // of the vault that carries its MAC
-    pub master_password_reprompt: Option<crate::reprompt::Protected>,
+    // what the agent knows of the vault, which tells the values that open
+    // without the master password (see reprompt.rs), or None until it
+    // knows from a sync or from a local copy of the vault that carries its
+    // MAC
+    pub known: Option<crate::reprompt::Known>,
+    // the values it encrypted lately (see Minted)
+    pub minted: Minted,
     // entries that rbw item unlock opened, by id, with when they were
     // last read
     pub unlocked_entries: std::collections::HashMap<String, LastUse>,
@@ -156,6 +221,7 @@ impl State {
         self.security_version = 1;
         self.views = None;
         self.unlocked_entries.clear();
+        self.minted.clear();
         self.timeout.clear();
     }
 
@@ -193,36 +259,36 @@ impl State {
         self.sync_timeout.set(self.sync_timeout_duration);
     }
 
-    // Learns which values need the master password again from entries the
-    // agent synced from the server.
-    pub fn set_master_password_reprompt(
-        &mut self,
-        entries: &[rbw::db::Entry],
-    ) {
-        self.master_password_reprompt =
-            Some(crate::reprompt::protected(entries));
+    // Learns the vault (see reprompt.rs) from what the agent synced from
+    // the server.
+    pub fn set_known(&mut self, synced: &rbw::api::SyncData) {
+        let known = crate::reprompt::Known::new(
+            &synced.entries,
+            &synced.folders,
+            &synced.collections,
+        );
+        self.minted.forget_known(&known);
+        self.known = Some(known);
     }
 
-    // Learns them from the local copy of the vault, if it carries the
-    // agent's MAC of them under the vault key, so that no other program
-    // changed them.
-    pub fn trust_master_password_reprompt(&mut self, db: &rbw::db::Db) {
-        let (Some(keys), Some(mac)) = (&self.priv_key, &db.reprompt_mac)
-        else {
-            return;
-        };
-        let protected = crate::reprompt::protected(&db.entries);
-        if crate::reprompt::verify(keys, &protected, mac) {
-            self.master_password_reprompt = Some(protected);
+    // Learns it from the local copy of the vault, if it carries the agent's
+    // MAC of it under the vault key, so that no other program changed it.
+    pub fn trust_known(&mut self, db: &rbw::db::Db) {
+        if let Some(known) = self
+            .priv_key
+            .as_ref()
+            .and_then(|keys| crate::reprompt::trusted(keys, db))
+        {
+            self.known = Some(known);
         }
     }
 
-    // The MAC that lets a later agent trust the local copy of the vault,
-    // when the vault is unlocked and the agent knows the protected values.
-    pub fn master_password_reprompt_mac(&self) -> Option<String> {
-        Some(crate::reprompt::mac(
+    // The MACs that let a later agent trust the local copy of the vault,
+    // when the vault is unlocked and the agent knows the vault.
+    pub fn known_macs(&self) -> Option<crate::reprompt::Macs> {
+        Some(crate::reprompt::macs(
             self.priv_key.as_ref()?,
-            self.master_password_reprompt.as_ref()?,
+            self.known.as_ref()?,
         ))
     }
 
@@ -351,6 +417,74 @@ mod test {
             .await
             .is_err());
         flight.run(async { Ok(()) }).await.unwrap();
+    }
+
+    #[test]
+    fn values_the_agent_encrypted_count_until_sealed_synced_or_old() {
+        let mut minted = Minted::default();
+        minted.add([1; 32]);
+        minted.add([2; 32]);
+        minted.add([3; 32]);
+        assert!(minted.contains(&[1; 32]));
+        assert!(!minted.contains(&[4; 32]));
+
+        // sealed into an item
+        minted.remove(&[1; 32]);
+        assert!(!minted.contains(&[1; 32]));
+
+        // found in the vault by a sync
+        let mut keys = rbw::locked::Vec::new();
+        keys.extend(0..64);
+        let keys = rbw::locked::Keys::new(keys);
+        let cipherstring =
+            rbw::cipherstring::CipherString::encrypt_symmetric(&keys, b"x")
+                .unwrap();
+        minted.add(cipherstring.fingerprint());
+        let known = crate::reprompt::Known::new(
+            &[],
+            &[rbw::db::Folder {
+                id: "f1".to_string(),
+                name: cipherstring.to_string(),
+            }],
+            &[],
+        );
+        minted.forget_known(&known);
+        assert!(!minted.contains(&cipherstring.fingerprint()));
+        assert!(minted.contains(&[2; 32]));
+
+        // a few minutes old, on either clock
+        let made = minted.values[&[2; 32]];
+        minted.values.insert(
+            [2; 32],
+            LastUse {
+                time: made.time - MINTED_FOR,
+                ..made
+            },
+        );
+        assert!(!minted.contains(&[2; 32]));
+        assert!(minted.contains(&[3; 32]));
+
+        // the oldest goes first when there are too many
+        minted.values.clear();
+        let now = LastUse::now();
+        for i in 1..MINTED_MAX {
+            let mut fingerprint = [0; 32];
+            fingerprint[..8].copy_from_slice(&i.to_be_bytes());
+            minted.values.insert(fingerprint, now);
+        }
+        if let Some(instant) =
+            now.instant.checked_sub(std::time::Duration::from_secs(1))
+        {
+            minted.values.insert([0; 32], LastUse { instant, ..now });
+        }
+        assert!(minted.contains(&[0; 32]));
+        minted.add([0xff; 32]);
+        assert!(!minted.contains(&[0; 32]));
+        assert!(minted.contains(&[0xff; 32]));
+        assert_eq!(minted.values.len(), MINTED_MAX);
+
+        minted.clear();
+        assert!(!minted.contains(&[3; 32]));
     }
 
     #[test]

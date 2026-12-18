@@ -1760,12 +1760,6 @@ pub fn add(
     // organization's key
     let org_id = target.as_ref().map(|target| target.org_id.as_str());
 
-    let name = crate::actions::encrypt(name, None, org_id)?;
-
-    let username = username
-        .map(|username| crate::actions::encrypt(username, None, org_id))
-        .transpose()?;
-
     let (password, notes) = if secure_note {
         let contents = rbw::edit::edit("", HELP_NOTES)?;
         // prepend blank line to be parsed as pw by `parse_editor`
@@ -1774,6 +1768,13 @@ pub fn add(
     } else {
         parse_editor(&rbw::edit::edit("", HELP_PW)?)
     };
+
+    // encrypted once the editor is closed, right before the agent seals
+    // them, which it does without asking only for a while
+    let name = crate::actions::encrypt(name, None, org_id)?;
+    let username = username
+        .map(|username| crate::actions::encrypt(username, None, org_id))
+        .transpose()?;
     let password = password
         .map(|password| crate::actions::encrypt(&password, None, org_id))
         .transpose()?;

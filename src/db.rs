@@ -640,9 +640,18 @@ pub struct Db {
     pub last_sync: Option<String>,
     // the agent's MAC of which values need the master password again, as
     // it learned them from the server, so that an agent started later can
-    // trust the entries' reprompt flags without syncing first
+    // trust the entries' reprompt flags without syncing first. rbw-ng
+    // agents from before known_mac check this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reprompt_mac: Option<String>,
+    // the agent's MAC of every value of the vault, its sealed items and
+    // the names of its folders and collections, with which need the master
+    // password again, as it learned them from the server: an agent started
+    // later then knows without syncing first which values it can place,
+    // and asks for the master password for the others. Older versions
+    // leave it out when they write the db, and the next agent syncs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_mac: Option<String>,
 }
 
 // What a V2 account signs with its ML-DSA key, which its account key
