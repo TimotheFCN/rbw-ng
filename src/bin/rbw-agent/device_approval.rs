@@ -21,6 +21,10 @@ use crate::{sock::Sock, state::State};
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+// How long rbw ssh-agent approval waits for an SSH request to wait for an
+// approval: long enough for the git a program just started to get there.
+const SSH_APPROVAL_WAIT: Duration = Duration::from_secs(60);
+
 // rbw unlock --device: waits for the device approval in flight, or starts
 // one, and tells the client its fingerprint.
 pub async fn unlock(
@@ -98,19 +102,29 @@ pub async fn unlock_ssh(
     }
 }
 
+// rbw ssh-agent approval: the oldest SSH request that waits for a device
+// approval, once there is one.
 pub async fn show_ssh_approval(
     sock: &mut Sock,
     state: &Arc<Mutex<State>>,
 ) -> anyhow::Result<()> {
     let mut waiting = state.lock().await.ssh_waiters.subscribe();
     let pending = tokio::time::timeout(
-        Duration::from_secs(60),
+        SSH_APPROVAL_WAIT,
         waiting.wait_for(|waiting| !waiting.is_empty()),
     );
     let first = tokio::select! {
         () = sock.closed() => return Err(canceled()),
         current = pending => current
-            .context("no SSH agent device approval is pending")??
+            .map_err(|_| coded(
+                ErrorCode::SshApprovalNotPending,
+                format!(
+                    "no SSH agent request waited for device approval in {} \
+                     seconds",
+                    SSH_APPROVAL_WAIT.as_secs()
+                ),
+            ))?
+            .map_err(|_| canceled())?
             .first()
             .cloned()
             .unwrap(),

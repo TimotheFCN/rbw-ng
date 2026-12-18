@@ -350,6 +350,9 @@ pub enum ErrorCode {
     DeviceApprovalExpired,
     DeviceApprovalCanceled,
     DeviceApprovalSessionInvalid,
+    // rbw ssh-agent approval found no SSH agent request waiting for device
+    // approval
+    SshApprovalNotPending,
     TouchIdCanceled,
     TouchIdUnavailable,
     // the security key asks for its PIN, and the login has none

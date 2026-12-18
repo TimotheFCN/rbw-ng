@@ -57,6 +57,7 @@ The message is for people and can change. Some codes carry more:
 | `device_approval_expired` | the device approval request timed out |
 | `device_approval_canceled` | the request was canceled locally, for example by `rbw lock` or a profile change |
 | `device_approval_session_invalid` | the server rejected the cached login and it could not be refreshed; run `rbw login` |
+| `ssh_approval_not_pending` | `rbw ssh-agent approval` found no SSH agent request waiting for device approval |
 | `touch_id_canceled` | the person canceled Touch ID |
 | `touch_id_unavailable` | Touch ID can't unlock the vault now |
 | `security_key_pin_required` | the security key asks for its PIN |
@@ -251,13 +252,33 @@ rbw config set ssh_unlock_with_device true
 ```
 
 While the vault is locked, listing keys or asking the agent to sign starts a
-device approval request and waits for it. On Linux the agent writes the
-fingerprint to the requesting process's controlling terminal, if it can
-open it. A tool that runs Git without a terminal can run
-`rbw ssh-agent approval` while Git waits and relay the fingerprint to the
-person approving. This command waits up to one minute for a pending request,
-prints its fingerprint to stdout, and does not start an agent or a request.
-Compare the fingerprint with the one on your other device before approving.
+device approval request and waits for it, or waits for the one in flight:
+SSH requests and `rbw unlock --device` that wait at once share one request.
+On Linux the agent writes the fingerprint, and the programs that asked, to
+the terminal of the program that connected, if it has one. The agent's log
+has them too. Compare the fingerprint with the one on your other device
+before approving.
+
+A tool that runs Git without a terminal can relay the fingerprint to the
+person approving:
+
+```sh
+rbw ssh-agent approval --json
+```
+
+```json
+{"fingerprint":"alpha-bravo-charlie-delta-echo","program":"ssh-keygen (4242) <- git (4200), inside bash"}
+```
+
+It waits up to one minute for an SSH request to wait for a device approval,
+and answers as soon as one does: `fingerprint` is the phrase to compare,
+and `program` names the programs behind the request, for a person to read
+(the format can change), or `an unknown program`. When several requests
+wait, it answers about the one that has waited longest. Without `--json`,
+it prints the fingerprint alone, on one line. It exits with status 0 when
+it printed one. When no request waited within the minute, it exits with
+status 1 and `ssh_approval_not_pending`, and with `agent` when no agent
+runs: it starts neither the agent nor a request.
 
 No local GUI or terminal prompt is needed to unlock. A denial, disconnect or
 timeout fails the waiting request. The existing cached-session requirements
