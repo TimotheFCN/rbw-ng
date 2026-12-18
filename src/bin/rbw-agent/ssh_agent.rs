@@ -1,3 +1,5 @@
+use std::os::fd::{AsFd as _, OwnedFd};
+
 use signature::{RandomizedSigner as _, SignatureEncoding as _, Signer as _};
 
 const SSH_AGENT_RSA_SHA2_256: u32 = 2;
@@ -59,6 +61,7 @@ impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
             peer: crate::peer::peer(socket),
             chain: None,
             binding: SessionBinding::Unbound,
+            socket: socket.as_fd().try_clone_to_owned(),
         }
     }
 }
@@ -119,9 +122,78 @@ pub struct SshSession {
     chain: Option<crate::peer::Chain>,
     // Session binding state from session-bind@openssh.com.
     binding: SessionBinding,
+    socket: std::io::Result<OwnedFd>,
 }
 
 impl SshSession {
+    // Unlocks the vault for a request that needs it: with device approval
+    // when ssh_unlock_with_device is on, and the connection isn't one that
+    // OpenSSH forwarded, or with the usual prompt.
+    async fn unlock_if_needed(
+        &mut self,
+    ) -> anyhow::Result<rbw::protocol::Environment> {
+        let (locked, use_device, environment) = {
+            let mut state = self.state.lock().await;
+            state.lock_if_expired();
+            let locked = state.needs_unlock();
+            let mut use_device = state.ssh_unlock_with_device;
+            if locked && use_device && !self.may_ask_for_device_approval() {
+                log::warn!(
+                    "{} asked through a forwarded SSH agent connection, or \
+                     one with an invalid session-bind, while the vault was \
+                     locked: device approval is never used for such a \
+                     connection, so the usual unlock prompt asks instead",
+                    crate::peer::describe_pid(
+                        self.peer.map(|peer| peer.pid())
+                    )
+                );
+                use_device = false;
+            }
+            if !locked || !use_device {
+                state.set_timeout();
+            }
+            (locked, use_device, state.last_environment().clone())
+        };
+        if locked {
+            if use_device {
+                let program = self.ensure_chain().one_line();
+                let socket = self.socket.as_ref().map_err(|error| {
+                    anyhow::anyhow!(
+                        "could not monitor the SSH agent connection: {error}"
+                    )
+                })?;
+                crate::device_approval::unlock_ssh(
+                    socket,
+                    self.peer,
+                    &program,
+                    &self.state,
+                )
+                .await?;
+            } else {
+                crate::actions::unlock_state(
+                    self.state.clone(),
+                    &environment,
+                )
+                .await?;
+            }
+        }
+        Ok(environment)
+    }
+
+    // A host the agent is forwarded to must not be able to send approval
+    // requests to the person's phone: approving one there unlocks the vault
+    // here. ssh-add and ssh-keygen don't bind their connections, so an
+    // unbound one can ask; a relay of the socket (socat, `ssh -R` onto it)
+    // arrives unbound too, and can ask as well. OpenSSH never sends a
+    // malformed or badly signed session-bind, so a connection that did
+    // can't ask either.
+    fn may_ask_for_device_approval(&self) -> bool {
+        matches!(
+            self.binding,
+            SessionBinding::Unbound | SessionBinding::LocalAuth(_)
+        )
+    }
+
     fn ensure_chain(&mut self) -> &crate::peer::Chain {
         self.chain
             .get_or_insert_with(|| crate::peer::describe_chain(self.peer))
@@ -726,7 +798,16 @@ impl ssh_agent_lib::agent::Session for SshSession {
         Vec<ssh_agent_lib::proto::Identity>,
         ssh_agent_lib::error::AgentError,
     > {
-        match crate::actions::get_ssh_public_keys(self.state.clone()).await {
+        let result = async {
+            let environment = self.unlock_if_needed().await?;
+            crate::actions::get_ssh_public_keys(
+                self.state.clone(),
+                &environment,
+            )
+            .await
+        }
+        .await;
+        match result {
             Ok(identities) => Ok(identities),
             Err(e) => {
                 // ssh only says "agent refused operation", so say here why.
@@ -757,12 +838,17 @@ impl ssh_agent_lib::agent::Session for SshSession {
         let pubkey =
             ssh_agent_lib::ssh_key::PublicKey::new(request.pubkey, "");
 
-        let (key_name, private_key) =
-            crate::actions::find_ssh_private_key(self.state.clone(), pubkey)
-                .await
-                .map_err(|e| {
-                    ssh_agent_lib::error::AgentError::Other(e.into())
-                })?;
+        let environment = self
+            .unlock_if_needed()
+            .await
+            .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?;
+        let (key_name, private_key) = crate::actions::find_ssh_private_key(
+            self.state.clone(),
+            &environment,
+            pubkey,
+        )
+        .await
+        .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?;
 
         // the name of the entry is for the person reading the prompt; what
         // an approval is for has to be the key itself, since two entries can
@@ -917,6 +1003,8 @@ mod tests {
                 touch_id_unlock: false,
                 ssh_confirm: true,
                 ssh_confirm_ttl: std::time::Duration::from_secs(3600),
+                ssh_unlock_with_device: false,
+                ssh_waiters: crate::device_approval::SshWaiters::default(),
                 service_socket: None,
                 #[cfg(target_os = "macos")]
                 biometric_unlock: None,
@@ -930,6 +1018,7 @@ mod tests {
             peer: None,
             chain: None,
             binding: SessionBinding::Unbound,
+            socket: Err(std::io::Error::other("no socket")),
         }
     }
 
@@ -976,6 +1065,39 @@ mod tests {
             .handle_session_bind(&make_session_bind_extension(false, true));
         assert!(matches!(resp, Response::Failure));
         assert_eq!(session.binding, SessionBinding::Invalid);
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_connection_never_asks_for_device_approval() {
+        let mut session = dummy_session();
+        assert!(session.may_ask_for_device_approval());
+        session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        assert!(session.may_ask_for_device_approval());
+
+        let mut session = dummy_session();
+        session
+            .handle_session_bind(&make_session_bind_extension(true, false));
+        assert!(!session.may_ask_for_device_approval());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_session_bind_never_asks_for_device_approval() {
+        // badly signed
+        let mut session = dummy_session();
+        session
+            .handle_session_bind(&make_session_bind_extension(false, true));
+        assert_eq!(session.binding, SessionBinding::Invalid);
+        assert!(!session.may_ask_for_device_approval());
+
+        // bound again after binding for a login
+        let mut session = dummy_session();
+        session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        session
+            .handle_session_bind(&make_session_bind_extension(false, false));
+        assert_eq!(session.binding, SessionBinding::Invalid);
+        assert!(!session.may_ask_for_device_approval());
     }
 
     #[tokio::test]

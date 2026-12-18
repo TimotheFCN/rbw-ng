@@ -57,6 +57,7 @@ The message is for people and can change. Some codes carry more:
 | `device_approval_expired` | the device approval request timed out |
 | `device_approval_canceled` | the request was canceled locally, for example by `rbw lock` or a profile change |
 | `device_approval_session_invalid` | the server rejected the cached login and it could not be refreshed; run `rbw login` |
+| `ssh_approval_not_pending` | `rbw ssh-agent approval` found no SSH agent request waiting for device approval |
 | `touch_id_canceled` | the person canceled Touch ID |
 | `touch_id_unavailable` | Touch ID can't unlock the vault now |
 | `security_key_pin_required` | the security key asks for its PIN |
@@ -220,8 +221,10 @@ rbw unlock --device
 This uses the Bitwarden and Vaultwarden Log in with Device API. Start with a
 normally logged-in, synced rbw profile and an official Bitwarden app that can
 approve requests for the same account. Compare the fingerprint on stderr with
-the one on the approving device before approving. The requesting machine can
-be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
+the one on the approving device before approving. If you can't see the
+fingerprint where the request came from, deny the request on your device:
+anyone who knows the account's email can send one, and approving it gives
+the requester the key to the vault. The requesting machine can be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
 push; where supported, you can also open pending requests in the approving
 app directly.
 
@@ -241,6 +244,75 @@ vault is unlocked any way, the waiting commands succeed. A change to
 `lock_timeout` or another setting that applies at once leaves the request
 waiting. To cancel, end every waiting `rbw unlock --device` process or run
 `rbw lock`. Entries that ask for the master password still require it.
+
+#### SSH agent and Git signing
+
+Enable device approval for the SSH agent of the current profile:
+
+```sh
+rbw config set ssh_unlock_with_device true
+```
+
+While the vault is locked, listing keys or asking the agent to sign starts a
+device approval request and waits for it, or waits for the one in flight:
+SSH requests and `rbw unlock --device` that wait at once share one request.
+On Linux the agent writes the fingerprint, and the programs that asked, to
+the terminal of the program that connected, if it has one. The agent's log
+has them too. Compare the fingerprint with the one on your other device
+before approving, and deny a request whose fingerprint you can't see.
+
+A tool that runs Git without a terminal can relay the fingerprint to the
+person approving:
+
+```sh
+rbw ssh-agent approval --json
+```
+
+```json
+{"fingerprint":"alpha-bravo-charlie-delta-echo","program":"ssh-keygen (4242) <- git (4200), inside bash"}
+```
+
+It waits up to one minute for an SSH request to wait for a device approval,
+and answers as soon as one does: `fingerprint` is the phrase to compare,
+and `program` names the programs behind the request, for a person to read
+(the format can change), or `an unknown program`. When several requests
+wait, it answers about the one that has waited longest. Without `--json`,
+it prints the fingerprint alone, on one line. It exits with status 0 when
+it printed one. When no request waited within the minute, it exits with
+status 1 and `ssh_approval_not_pending`, and with `agent` when no agent
+runs: it starts neither the agent nor a request.
+
+No local GUI or terminal prompt is needed to unlock. A denial, disconnect or
+timeout fails the waiting request. After a denial or a timeout, an SSH
+request starts no new device approval for a minute, and fails at once
+instead, so that a program that retries on its own doesn't send the
+approving device one request after another. The same holds for 30 seconds
+after every request that waited for an approval stopped waiting once its
+fingerprint was shown, such as a client that gave up: the approving device
+still shows that request. An approval that `rbw lock` ended, or that an
+unlock some other way ended, holds nothing back. An SSH request still
+waits for an approval that `rbw unlock --device` started, which these
+delays don't hold back. The existing cached-session requirements still
+apply, and approval leaves `ssh_confirm` and item reprompts in effect.
+
+An approval can take longer than a server waits for a login: `sshd` closes
+a connection that hasn't authenticated after its `LoginGraceTime`, two
+minutes by default. A login that waits longer fails even once the approval
+unlocks the vault; run it again, or unlock first with
+`rbw unlock --device`.
+
+A connection that OpenSSH forwarded (`ssh -A`, which binds it as
+forwarded with `session-bind@openssh.com`) never starts a device approval:
+a host you log in to could otherwise send approval requests to your phone.
+Neither does a connection whose `session-bind@openssh.com` is malformed or
+badly signed, which OpenSSH never sends. Such a connection gets the usual
+unlock prompt instead, and the agent's log says why.
+`ssh-add` and `ssh-keygen` don't bind their connections, so an unbound
+connection can still ask. A relay of the agent's socket (socat, `ssh -R`
+onto the socket, a container's socket service) arrives unbound too, so
+whoever can reach a relayed socket can start a request: only enable this
+on an agent socket you trust. Run `rbw config unset ssh_unlock_with_device`
+to restore the default unlock prompt.
 
 ### Unlocking any command with device approval
 
@@ -311,9 +383,9 @@ After that, a command with the old key fails with `session_invalid`.
 `rbw config show` prints the profile's settings as JSON, and
 `rbw config set KEY VALUE` changes one. A change to `lock_timeout` (in
 seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
-`device_approval_poll_interval`, `touch_id_unlock`, `ssh_confirm` or
-`ssh_confirm_ttl` applies to a running agent at once, without locking the
-vault; any other change stops the agent.
+`device_approval_poll_interval`, `touch_id_unlock`, `ssh_confirm`,
+`ssh_confirm_ttl` or `ssh_unlock_with_device` applies to a running agent at
+once, without locking the vault; any other change stops the agent.
 
 ## Status
 

@@ -34,6 +34,9 @@ pub struct Config {
     // every time.
     #[serde(default)]
     pub ssh_confirm_ttl: u64,
+    // Let an SSH agent request unlock the vault with device approval.
+    #[serde(default)]
+    pub ssh_unlock_with_device: bool,
     // The macOS-only name of ssh_confirm in 1.17.0, still read so those
     // configs keep asking. `rbw config` keeps it equal to ssh_confirm, so
     // that going back to 1.17.0, which only knows this key, keeps asking
@@ -70,6 +73,7 @@ impl Default for Config {
             touch_id_unlock: false,
             ssh_confirm: false,
             ssh_confirm_ttl: 0,
+            ssh_unlock_with_device: false,
             touch_id_ssh: false,
             client_cert_path: None,
             device_id: None,

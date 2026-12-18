@@ -219,6 +219,9 @@ pub struct State {
     pub ssh_confirm: bool,
     // How long an approved SSH signature lasts (zero means ask every time).
     pub ssh_confirm_ttl: std::time::Duration,
+    pub ssh_unlock_with_device: bool,
+    // the SSH requests that wait for a device approval
+    pub ssh_waiters: crate::device_approval::SshWaiters,
     // the macOS service's socket, when the agent serves SSH there too while
     // the service waits for it to stop
     pub service_socket: Option<ServiceSocket>,

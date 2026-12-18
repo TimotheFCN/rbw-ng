@@ -268,6 +268,7 @@ pub enum Action {
     // password
     UnlockTouchId,
     UnlockDevice,
+    SshApproval,
     // Let the protected values of an entry with master password reprompt
     // be decrypted for a while, once the master password checks out: the
     // one given, or the one pinentry asks for without it
@@ -349,6 +350,9 @@ pub enum ErrorCode {
     DeviceApprovalExpired,
     DeviceApprovalCanceled,
     DeviceApprovalSessionInvalid,
+    // rbw ssh-agent approval found no SSH agent request waiting for device
+    // approval
+    SshApprovalNotPending,
     TouchIdCanceled,
     TouchIdUnavailable,
     // the security key asks for its PIN, and the login has none
@@ -396,6 +400,12 @@ pub enum ErrorCode {
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Response {
+    // a device approval that an SSH agent request waits for: its
+    // fingerprint, and who asked, for the person approving
+    SshApproval {
+        fingerprint: String,
+        program: String,
+    },
     Ack,
     // a line for the person at the terminal while the request goes on, such
     // as to touch the security key

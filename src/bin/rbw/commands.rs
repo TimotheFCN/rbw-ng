@@ -1330,6 +1330,11 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
                 .parse()
                 .context("failed to parse value for ssh_confirm_ttl")?;
         }
+        "ssh_unlock_with_device" => {
+            config.ssh_unlock_with_device = value.parse().context(
+                "failed to parse value for ssh_unlock_with_device",
+            )?;
+        }
         "extra_headers" => return Err(extra_headers_key_error()),
         _ => {
             let Some(name) = key.strip_prefix(EXTRA_HEADERS_PREFIX) else {
@@ -1358,6 +1363,7 @@ const AGENT_SETTINGS: &[&str] = &[
     "touch_id_unlock",
     "ssh_confirm",
     "ssh_confirm_ttl",
+    "ssh_unlock_with_device",
     "touch_id_ssh",
 ];
 
@@ -1400,6 +1406,7 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         "touch_id_unlock" => config.touch_id_unlock = false,
         "ssh_confirm" | "touch_id_ssh" => config.set_ssh_confirm(false),
         "ssh_confirm_ttl" => config.ssh_confirm_ttl = 0,
+        "ssh_unlock_with_device" => config.ssh_unlock_with_device = false,
         "extra_headers" => config.extra_headers.clear(),
         _ => {
             let Some(name) = key.strip_prefix(EXTRA_HEADERS_PREFIX) else {

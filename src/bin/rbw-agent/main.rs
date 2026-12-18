@@ -73,6 +73,8 @@ async fn tokio_main(
             ssh_confirm_ttl: std::time::Duration::from_secs(
                 config.ssh_confirm_ttl,
             ),
+            ssh_unlock_with_device: config.ssh_unlock_with_device,
+            ssh_waiters: crate::device_approval::SshWaiters::default(),
             service_socket: None,
             #[cfg(target_os = "macos")]
             biometric_unlock: None,
