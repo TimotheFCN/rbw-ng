@@ -349,6 +349,22 @@ fn an_update_keeps_what_rbw_does_not_model() {
             panic!()
         };
         uri.push(extra("futureUriKey"));
+        // a URI without an address, which rbw doesn't show
+        uris.push(Value::Map(vec![
+            (Value::Text("uri".to_string()), Value::Null),
+            extra("futureUriKey"),
+        ]));
+    }
+    for list in ["fields", "passwordHistory"] {
+        let Some(Value::Array(items)) =
+            get_mut(content.content_mut().unwrap(), list)
+        else {
+            panic!("{list}");
+        };
+        let Value::Map(item) = &mut items[0] else {
+            panic!()
+        };
+        item.push(extra("futureItemKey"));
     }
 
     // the same password: its date stays
@@ -370,6 +386,14 @@ fn an_update_keeps_what_rbw_does_not_model() {
     );
     let uris = get(data, "uris").and_then(Value::as_array).unwrap();
     assert!(get(uris[0].as_map().unwrap(), "futureUriKey").is_some());
+    assert_eq!(uris.len(), 3);
+    assert!(get(uris[2].as_map().unwrap(), "futureUriKey").is_some());
+    for list in ["fields", "passwordHistory"] {
+        let items = get(content_map(&content), list)
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(get(items[0].as_map().unwrap(), "futureItemKey").is_some());
+    }
     assert_eq!(
         text(content_map(&content), "name").unwrap().as_deref(),
         Some("renamed")
@@ -399,6 +423,17 @@ fn an_update_keeps_what_rbw_does_not_model() {
     // what it shows is what was set
     let shown = content.to_entry(&edited).unwrap();
     assert_eq!(shown, edited);
+
+    // a field taken out, and the other one moved up: what it kept goes
+    // with it
+    edited.fields.remove(0);
+    content.update(&edited, None).unwrap();
+    let fields = get(content_map(&content), "fields")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert_eq!(fields.len(), 1);
+    assert!(get(fields[0].as_map().unwrap(), "futureItemKey").is_none());
+    assert_eq!(content.to_entry(&edited).unwrap(), edited);
 
     // no fields and no history: left out
     edited.fields.clear();

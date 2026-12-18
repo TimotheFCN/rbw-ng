@@ -218,6 +218,41 @@ fn set(map: &mut Map, key: &str, value: Value) {
     }
 }
 
+// The maps of the list `key` of `map`, taken out of it for an update.
+// Anything else in the list is wiped.
+fn take_maps(map: &mut Map, key: &str) -> Vec<Option<Map>> {
+    let Some(Value::Array(list)) = get_mut(map, key) else {
+        return vec![];
+    };
+    std::mem::take(list)
+        .into_iter()
+        .map(|value| match value {
+            Value::Map(map) => Some(map),
+            mut other => {
+                wipe(&mut other);
+                None
+            }
+        })
+        .collect()
+}
+
+// The first map of `maps` that `matches`, taken out, or a new one.
+fn take_matching(
+    maps: &mut [Option<Map>],
+    matches: impl Fn(&Map) -> bool,
+) -> Map {
+    maps.iter_mut()
+        .find(|map| map.as_ref().is_some_and(&matches))
+        .and_then(Option::take)
+        .unwrap_or_default()
+}
+
+fn wipe_maps(maps: Vec<Option<Map>>) {
+    for map in maps.into_iter().flatten() {
+        wipe(&mut Value::Map(map));
+    }
+}
+
 fn remove(map: &mut Map, key: &str) {
     map.retain_mut(|(k, value)| {
         let keep = k.as_text() != Some(key);
@@ -868,33 +903,15 @@ impl Content {
                         Value::Text(now.to_string()),
                     );
                 }
-                let old_uris = match get_mut(type_data, "uris") {
-                    Some(Value::Array(old)) => std::mem::take(old),
-                    _ => vec![],
-                };
-                let mut old_uris: Vec<_> =
-                    old_uris.into_iter().map(Some).collect();
-                let new_uris: Vec<_> = uris
+                let mut old_uris = take_maps(type_data, "uris");
+                let mut new_uris: Vec<_> = uris
                     .iter()
                     .map(|uri| {
                         // a URI that was there keeps what rbw doesn't model
-                        let mut map = old_uris
-                            .iter_mut()
-                            .find(|old| {
-                                old.as_ref()
-                                    .and_then(Value::as_map)
-                                    .and_then(|old| {
-                                        text(old, "uri").ok().flatten()
-                                    })
-                                    .as_deref()
-                                    == Some(uri.uri.as_str())
-                            })
-                            .and_then(Option::take)
-                            .and_then(|old| match old {
-                                Value::Map(map) => Some(map),
-                                _ => None,
-                            })
-                            .unwrap_or_default();
+                        let mut map = take_matching(&mut old_uris, |old| {
+                            text(old, "uri").ok().flatten().as_deref()
+                                == Some(uri.uri.as_str())
+                        });
                         set(&mut map, "uri", Value::Text(uri.uri.clone()));
                         set(
                             &mut map,
@@ -904,9 +921,16 @@ impl Content {
                         Value::Map(map)
                     })
                     .collect();
-                for old in old_uris.iter_mut().flatten() {
-                    wipe(old);
+                // one without an address, which rbw doesn't show and so
+                // can't have removed, stays
+                for old in &mut old_uris {
+                    if old.as_ref().is_some_and(|old| {
+                        matches!(get(old, "uri"), None | Some(Value::Null))
+                    }) {
+                        new_uris.extend(old.take().map(Value::Map));
+                    }
                 }
+                wipe_maps(old_uris);
                 if new_uris.is_empty() {
                     remove(type_data, "uris");
                 } else {
@@ -944,53 +968,64 @@ impl Content {
             }
         }
 
+        // a field or a password of the history that was there keeps what
+        // rbw doesn't model
+        let mut old_fields = take_maps(content, "fields");
         let fields: Vec<_> = entry
             .fields
             .iter()
             .map(|field| {
-                Value::Map(vec![
-                    (
-                        Value::Text("name".to_string()),
-                        opt_text(field.name.as_deref()),
-                    ),
-                    (
-                        Value::Text("value".to_string()),
-                        opt_text(field.value.as_deref()),
-                    ),
-                    (
-                        Value::Text("type".to_string()),
-                        serialized(Some(
-                            &field.ty.unwrap_or(crate::api::FieldType::Text),
-                        )),
-                    ),
-                    (
-                        Value::Text("linkedId".to_string()),
-                        serialized(field.linked_id.as_ref()),
-                    ),
-                ])
+                let mut map = take_matching(&mut old_fields, |old| {
+                    text(old, "name").ok().flatten() == field.name
+                });
+                set(&mut map, "name", opt_text(field.name.as_deref()));
+                set(&mut map, "value", opt_text(field.value.as_deref()));
+                set(
+                    &mut map,
+                    "type",
+                    serialized(Some(
+                        &field.ty.unwrap_or(crate::api::FieldType::Text),
+                    )),
+                );
+                set(
+                    &mut map,
+                    "linkedId",
+                    serialized(field.linked_id.as_ref()),
+                );
+                Value::Map(map)
             })
             .collect();
+        wipe_maps(old_fields);
         if fields.is_empty() {
             remove(content, "fields");
         } else {
             set(content, "fields", Value::Array(fields));
         }
+        let mut old_history = take_maps(content, "passwordHistory");
         let history: Vec<_> = entry
             .history
             .iter()
             .map(|entry| {
-                Value::Map(vec![
-                    (
-                        Value::Text("password".to_string()),
-                        Value::Text(entry.password.clone()),
-                    ),
-                    (
-                        Value::Text("lastUsedDate".to_string()),
-                        Value::Text(entry.last_used_date.clone()),
-                    ),
-                ])
+                let mut map = take_matching(&mut old_history, |old| {
+                    text(old, "password").ok().flatten().as_deref()
+                        == Some(entry.password.as_str())
+                        && text(old, "lastUsedDate").ok().flatten().as_deref()
+                            == Some(entry.last_used_date.as_str())
+                });
+                set(
+                    &mut map,
+                    "password",
+                    Value::Text(entry.password.clone()),
+                );
+                set(
+                    &mut map,
+                    "lastUsedDate",
+                    Value::Text(entry.last_used_date.clone()),
+                );
+                Value::Map(map)
             })
             .collect();
+        wipe_maps(old_history);
         if history.is_empty() {
             remove(content, "passwordHistory");
         } else {
