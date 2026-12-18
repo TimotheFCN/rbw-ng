@@ -11,7 +11,8 @@
   the `ssh` that connected. Each is named by what it was run as, plus the
   kernel's name for it when that differs, so a CLI that runs on node or
   Python is named after its script. Names can't add or hide lines. On Linux,
-  pinentry gets a whole question. (m11y, #20)
+  pinentry gets a whole question, and the prompt goes away when the
+  program that asked hangs up. (m11y, #20)
 * `ssh_confirm_ttl`, in seconds, lets `ssh_confirm` remember an approval for
   that long, or until the vault locks. `0`, the default, still asks for
   every signature. An approval holds for one key, one target, and the
@@ -117,9 +118,14 @@
   every way of logging in and unlocking. Their entries were unreadable
   ("unimplemented cipherstring type: 7", or a JSON error at sync). Unlocking
   checks the signatures over the account's keys and fails if they don't
-  hold, or if they are older than those the account had before. On such an account, `rbw` seals the personal entries it creates or
-  edits as the official clients do, so older versions of rbw-ng can't read
-  them: update every copy of `rbw` that reads the account. Bank accounts,
+  hold, or if they are older than those the account had before, and so
+  does a sync that brings such keys; a sync that brings newer keys, or
+  the keys of an organization joined since, gives them to an unlocked
+  agent without another unlock. If the account was deleted and made again
+  under the same address, run `rbw purge` and log in again. On such an
+  account, `rbw` seals the personal entries it creates or edits as the
+  official clients do, so older versions of rbw-ng can't read them: update
+  every copy of `rbw` that reads the account. Bank accounts,
   passports and driver's licences are still left out, as are other types
   `rbw` doesn't know (RoryCL, #35; see
   [docs/scripting.md](docs/scripting.md)).
@@ -148,7 +154,26 @@
   2024.12.0. Bitwarden refuses to log in accounts with its newer ("V2")
   account encryption, which every account created since November 2026
   has, from older clients, and answered "Please update your app to
-  continue using Bitwarden" (RoryCL, #35).
+  continue using Bitwarden" (RoryCL, #35). Servers leave it to a client
+  this recent to ask for a two-step code sent by email, which `rbw` now
+  does at every such login, not only after SSO.
+* A wrong or expired two-step code sent by email fails with
+  `incorrect_code` on Vaultwarden, as a wrong authenticator code does,
+  instead of `server` and HTTP 400.
+* A login no longer fails with a bare HTTP 400 when the account has a
+  two-step method `rbw` doesn't know next to ones it does.
+* `rbw edit` and `rbw remove` refuse an entry in a collection the account
+  can only read with `forbidden`, before the editor opens, instead of
+  failing afterwards with `server` and HTTP 400.
+* `rbw sync` on a profile that isn't logged in fails with `not_logged_in`
+  under `RBW_NONINTERACTIVE`, not `other`, and a value in a cipherstring
+  of a type `rbw` can't decrypt fails with `unsupported`.
+* The SSH agent keeps running when accepting a connection fails (out of
+  file descriptors, for example) instead of exiting and taking the socket
+  with it, and it closes a connection that announces a message of more
+  than 256 KiB instead of reading it into memory.
+* A wrapped key longer than the agent's locked memory holds makes
+  unlocking fail with an error instead of a panic.
 * `rbw get` on an entry that asks for the master password again printed
   nothing and exited 0, with or without `RBW_NONINTERACTIVE`, so a program
   read an empty password as a success; `rbw code` failed with `other`. Like
@@ -190,7 +215,7 @@
   `rbw history`, `rbw get --list-fields`, `rbw get --list-editable-fields`
   and `rbw item get --field` can't set the clipboard or rewrite the screen
   when their output goes to a terminal, and the same goes for an error
-  message that quotes one of them. A field that holds one line, such as a
+  message or a warning that quotes one of them. A field that holds one line, such as a
   username, a URI or a custom field, also can't print a line break that
   would make it pass for another field. When a value on the screen lost
   characters this way, rbw says so on stderr, since copying it from there
