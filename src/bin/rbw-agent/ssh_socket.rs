@@ -9,7 +9,7 @@
 // keeps accepting, as the agent's own socket does, and its connections
 // fail on a message longer than OpenSSH's agent takes.
 
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, OwnedFd};
 
 // What OpenSSH's agent takes (AGENT_MAX_LEN).
 const MAX_MESSAGE_LEN: u32 = 256 * 1024;
@@ -107,7 +107,7 @@ impl Connection {
 
     // The socket again, to watch for the client hanging up while the
     // library holds the connection.
-    pub fn socket(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+    pub fn socket(&self) -> std::io::Result<OwnedFd> {
         self.stream.as_fd().try_clone_to_owned()
     }
 }
@@ -157,6 +157,102 @@ impl tokio::io::AsyncWrite for Connection {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+// What `asking` answers, unless the client hangs up first: nobody is there
+// for the answer then, and a prompt left up would hold up the requests
+// queued behind it and could still be approved. `socket` is the
+// connection's (see Connection::socket).
+pub async fn while_connected<T>(
+    socket: &std::io::Result<OwnedFd>,
+    asking: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let Ok(socket) = socket else {
+        return asking.await;
+    };
+    tokio::select! {
+        answer = asking => answer,
+        () = closed(socket) => {
+            Err(anyhow::anyhow!("the SSH client hung up"))
+        }
+    }
+}
+
+// Resolves once the SSH client of a connection hung up, as soon as it
+// does. `socket` is the connection's (see Connection::socket).
+#[cfg(not(target_os = "macos"))]
+pub async fn closed(socket: &OwnedFd) {
+    use tokio::io::{unix::AsyncFd, Interest};
+
+    // A copy of the socket, watched for readiness alone: the agent protocol
+    // owns reads, and a queued request must stay in the socket. A queued
+    // request makes it readable; the hangup comes as another event.
+    let registered = socket.try_clone().and_then(|socket| {
+        // SAFETY: the OwnedFd owns its descriptor, and closes it only once
+        // the AsyncFd is dropped.
+        unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }
+            .map_err(|error| error.into_parts().1)
+    });
+    let socket = match registered {
+        Ok(socket) => socket,
+        Err(error) => {
+            log::warn!("could not watch an SSH agent connection: {error}");
+            return;
+        }
+    };
+    loop {
+        let Ok(mut ready) = socket.readable().await else {
+            return;
+        };
+        if ready.ready().is_read_closed() || ready.ready().is_error() {
+            return;
+        }
+        ready.clear_ready();
+    }
+}
+
+// Resolves once the SSH client hung up.
+#[cfg(target_os = "macos")]
+pub async fn closed(socket: &OwnedFd) {
+    while !is_closed(socket) {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_closed(socket: &OwnedFd) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    use rustix::event::kqueue::{
+        kevent, kqueue, Event, EventFilter, EventFlags,
+    };
+
+    // macOS poll doesn't report this socket hangup with no events requested.
+    // kqueue reports EOF even if an agent request is still queued.
+    let Ok(queue) = kqueue() else {
+        return true;
+    };
+    let read = Event::new(
+        EventFilter::Read(socket.as_raw_fd()),
+        EventFlags::ADD,
+        std::ptr::null_mut(),
+    );
+    let mut events = [read];
+    // SAFETY: the borrowed socket outlives this private kqueue.
+    match unsafe {
+        kevent(
+            &queue,
+            &[read],
+            &mut events[..],
+            Some(std::time::Duration::ZERO),
+        )
+    } {
+        Ok(0) | Err(rustix::io::Errno::INTR) => false,
+        Ok(_) => events[0]
+            .flags()
+            .intersects(EventFlags::EOF | EventFlags::ERROR),
+        Err(_) => true,
     }
 }
 
@@ -222,5 +318,56 @@ mod test {
             client.unwrap();
             accepted.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ssh_disconnect_is_seen_without_reading_requests() {
+        let (mut cli, mut agent) = tokio::net::UnixStream::pair().unwrap();
+        let socket = agent.as_fd().try_clone_to_owned().unwrap();
+        cli.write_all(b"queued request").await.unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            closed(&socket)
+        )
+        .await
+        .is_err());
+        drop(cli);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            closed(&socket),
+        )
+        .await
+        .expect("the hangup is seen");
+        let mut data = [0; b"queued request".len()];
+        agent.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"queued request");
+    }
+
+    #[tokio::test]
+    async fn a_question_ends_when_its_client_hangs_up() {
+        let (cli, agent) = tokio::net::UnixStream::pair().unwrap();
+        let socket = agent.as_fd().try_clone_to_owned();
+        assert_eq!(
+            while_connected(&socket, async { Ok(7) }).await.unwrap(),
+            7
+        );
+        let asked = tokio::spawn(async move {
+            while_connected(
+                &socket,
+                std::future::pending::<anyhow::Result<()>>(),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!asked.is_finished());
+        drop(cli);
+        tokio::time::timeout(std::time::Duration::from_secs(2), asked)
+            .await
+            .expect("the hangup ends the question")
+            .unwrap()
+            .unwrap_err();
+        // without a socket to watch, the question is asked all the same
+        let none = Err(std::io::Error::other("no socket"));
+        assert_eq!(while_connected(&none, async { Ok(7) }).await.unwrap(), 7);
     }
 }

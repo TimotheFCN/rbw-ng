@@ -438,10 +438,12 @@ impl SshSession {
                 PROMPT_BUDGET,
             )
         };
-        self.ask(&text).await.map_err(|e| {
-            log::warn!("refused to sign with {key}: {e:#}");
-            ssh_agent_lib::error::AgentError::Other(e.into())
-        })?;
+        crate::ssh_socket::while_connected(&self.socket, self.ask(&text))
+            .await
+            .map_err(|e| {
+                log::warn!("refused to sign with {key}: {e:#}");
+                ssh_agent_lib::error::AgentError::Other(e.into())
+            })?;
 
         // the key was decrypted before the request waited for the prompt
         // and the ones queued ahead of it, so don't sign if the agent

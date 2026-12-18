@@ -241,7 +241,7 @@ impl Drop for Waiting {
 // ssh_unlock_with_device was turned off.
 async fn ssh_stops(socket: &OwnedFd, state: &Arc<Mutex<State>>) {
     tokio::select! {
-        () = ssh_closed(socket) => {}
+        () = crate::ssh_socket::closed(socket) => {}
         () = async {
             while state.lock().await.ssh_unlock_with_device {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -250,77 +250,6 @@ async fn ssh_stops(socket: &OwnedFd, state: &Arc<Mutex<State>>) {
             "ssh_unlock_with_device was turned off: an SSH request stops \
              waiting for device approval"
         ),
-    }
-}
-
-// Resolves once the SSH client hung up, as soon as it does.
-#[cfg(not(target_os = "macos"))]
-async fn ssh_closed(socket: &OwnedFd) {
-    use tokio::io::{unix::AsyncFd, Interest};
-
-    // A copy of the socket, watched for readiness alone: the agent protocol
-    // owns reads, and a queued request must stay in the socket. A queued
-    // request makes it readable; the hangup comes as another event.
-    let registered = socket.try_clone().and_then(|socket| {
-        // SAFETY: the OwnedFd owns its descriptor, and closes it only once
-        // the AsyncFd is dropped.
-        unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }
-            .map_err(|error| error.into_parts().1)
-    });
-    let socket = match registered {
-        Ok(socket) => socket,
-        Err(error) => {
-            log::warn!("could not watch an SSH agent connection: {error}");
-            return;
-        }
-    };
-    loop {
-        let Ok(mut ready) = socket.readable().await else {
-            return;
-        };
-        if ready.ready().is_read_closed() || ready.ready().is_error() {
-            return;
-        }
-        ready.clear_ready();
-    }
-}
-
-// Resolves once the SSH client hung up.
-#[cfg(target_os = "macos")]
-async fn ssh_closed(socket: &OwnedFd) {
-    while !ssh_socket_closed(socket) {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn ssh_socket_closed(socket: &OwnedFd) -> bool {
-    use std::os::fd::AsRawFd as _;
-
-    use rustix::event::kqueue::{
-        kevent, kqueue, Event, EventFilter, EventFlags,
-    };
-
-    // macOS poll doesn't report this socket hangup with no events requested.
-    // kqueue reports EOF even if an agent request is still queued.
-    let Ok(queue) = kqueue() else {
-        return true;
-    };
-    let read = Event::new(
-        EventFilter::Read(socket.as_raw_fd()),
-        EventFlags::ADD,
-        std::ptr::null_mut(),
-    );
-    let mut events = [read];
-    // SAFETY: the borrowed socket outlives this private kqueue.
-    match unsafe {
-        kevent(&queue, &[read], &mut events[..], Some(Duration::ZERO))
-    } {
-        Ok(0) | Err(rustix::io::Errno::INTR) => false,
-        Ok(_) => events[0]
-            .flags()
-            .intersects(EventFlags::EOF | EventFlags::ERROR),
-        Err(_) => true,
     }
 }
 
@@ -1348,29 +1277,6 @@ mod tests {
         assert_eq!(programs(), ["ssh-add (12)"]);
         drop(third);
         assert!(listed.borrow().is_empty());
-    }
-
-    #[tokio::test]
-    async fn ssh_disconnect_is_seen_without_reading_requests() {
-        use std::os::fd::AsFd as _;
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let (mut cli, mut agent) = tokio::net::UnixStream::pair().unwrap();
-        let socket = agent.as_fd().try_clone_to_owned().unwrap();
-        cli.write_all(b"queued request").await.unwrap();
-        assert!(tokio::time::timeout(
-            Duration::from_millis(500),
-            ssh_closed(&socket)
-        )
-        .await
-        .is_err());
-        drop(cli);
-        tokio::time::timeout(Duration::from_secs(2), ssh_closed(&socket))
-            .await
-            .expect("the hangup is seen");
-        let mut data = [0; b"queued request".len()];
-        agent.read_exact(&mut data).await.unwrap();
-        assert_eq!(&data, b"queued request");
     }
 
     #[tokio::test]
