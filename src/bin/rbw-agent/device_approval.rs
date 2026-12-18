@@ -2,7 +2,7 @@ use std::{
     future::Future,
     io::Write as _,
     os::fd::OwnedFd,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, SystemTime},
 };
 
@@ -14,27 +14,81 @@ use rbw::{
 };
 use tokio::{
     sync::{watch, Mutex},
-    time::Instant,
+    task::AbortHandle,
 };
 
 use crate::{sock::Sock, state::State};
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+// rbw unlock --device: waits for the device approval in flight, or starts
+// one, and tells the client its fingerprint.
 pub async fn unlock(
     sock: &mut Sock,
     state: &Arc<Mutex<State>>,
 ) -> anyhow::Result<()> {
-    unlock_from(Requester::Cli(sock), state).await?;
+    if let Some(mut approval) = approval(state).await? {
+        let phrase = tokio::select! {
+            biased;
+            () = sock.closed() => return Err(canceled()),
+            phrase = approval.fingerprint() => phrase?,
+        };
+        if let Some(phrase) = phrase {
+            let message = format!(
+                "Device approval fingerprint: {phrase}\n\
+                 Approve only if this phrase matches the one on your other Bitwarden device.\n\
+                 Waiting for approval (Ctrl-C to cancel)…"
+            );
+            sock.send(&Response::Progress { message }).await?;
+            tokio::select! {
+                biased;
+                () = sock.closed() => return Err(canceled()),
+                result = approval.finished() => result?,
+            }
+        }
+    }
     sock.send(&Response::Ack).await
 }
 
+// An SSH agent request that needs the vault unlocked: waits for the device
+// approval in flight, or starts one, while the client stays connected.
 pub async fn unlock_ssh(
     socket: &OwnedFd,
-    terminal: Option<std::fs::File>,
+    mut terminal: Option<std::fs::File>,
     state: &Arc<Mutex<State>>,
 ) -> anyhow::Result<()> {
-    unlock_from(Requester::Ssh { socket, terminal }, state).await
+    anyhow::ensure!(
+        state.lock().await.ssh_unlock_with_device,
+        "SSH agent device unlock is disabled"
+    );
+    let Some(mut approval) = approval(state).await? else {
+        return Ok(());
+    };
+    let phrase = tokio::select! {
+        biased;
+        () = ssh_closed(socket) => return Err(canceled()),
+        phrase = approval.fingerprint() => phrase?,
+    };
+    let Some(phrase) = phrase else {
+        return Ok(());
+    };
+    let _published = PublishedApproval::new(
+        state.lock().await.ssh_approval.clone(),
+        phrase.clone(),
+    );
+    if let Some(terminal) = &mut terminal {
+        let _ = writeln!(
+            terminal,
+            "\nDevice approval fingerprint: {phrase}\n\
+             Approve only if this phrase matches the one on your other Bitwarden device.\n\
+             Waiting for approval (Ctrl-C to cancel)…"
+        );
+    }
+    tokio::select! {
+        biased;
+        () = ssh_closed(socket) => Err(canceled()),
+        result = approval.finished() => result,
+    }
 }
 
 pub async fn show_ssh_approval(
@@ -60,54 +114,23 @@ pub async fn show_ssh_approval(
 // Never leave a fingerprint visible for an approval that ended.
 struct PublishedApproval(watch::Sender<Option<String>>);
 
+impl PublishedApproval {
+    fn new(sender: watch::Sender<Option<String>>, phrase: String) -> Self {
+        sender.send_replace(Some(phrase));
+        Self(sender)
+    }
+}
+
 impl Drop for PublishedApproval {
     fn drop(&mut self) {
         self.0.send_replace(None);
     }
 }
 
-enum Requester<'a> {
-    Cli(&'a mut Sock),
-    Ssh {
-        socket: &'a OwnedFd,
-        terminal: Option<std::fs::File>,
-    },
-}
-
-impl Requester<'_> {
-    async fn closed(&self) {
-        match self {
-            Self::Cli(sock) => sock.closed().await,
-            Self::Ssh { socket, .. } => {
-                while !ssh_socket_closed(socket) {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            }
-        }
-    }
-
-    async fn report(&mut self, phrase: &str) -> anyhow::Result<()> {
-        let comparison = "Approve only if this phrase matches the one on your other Bitwarden device.";
-        match self {
-            Self::Cli(sock) => {
-                let message = format!(
-                    "Device approval fingerprint: {phrase}\n\
-                     {comparison}\n\
-                     Waiting for approval (Ctrl-C to cancel)…"
-                );
-                sock.send(&Response::Progress { message }).await
-            }
-            Self::Ssh { terminal, .. } => {
-                if let Some(terminal) = terminal {
-                    let _ = writeln!(
-                        terminal,
-                        "\nDevice approval fingerprint: {phrase}\n{comparison}\n\
-                         Waiting for approval (Ctrl-C to cancel)…"
-                    );
-                }
-                Ok(())
-            }
-        }
+// Resolves once the SSH client hung up.
+async fn ssh_closed(socket: &OwnedFd) {
+    while !ssh_socket_closed(socket) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -155,179 +178,419 @@ fn ssh_socket_closed(socket: &OwnedFd) -> bool {
     }
 }
 
-async fn unlock_from(
-    mut requester: Requester<'_>,
+// Joins the device approval in flight, or starts one; None when the vault
+// is unlocked. The vault's unlock is one request to the server, which every
+// request that wants it shares: they see one fingerprint, and one approval
+// unlocks for all. Dropping the Approval stops waiting; the request goes on
+// for the others, and is canceled once nobody waits for it.
+pub async fn approval(
     state: &Arc<Mutex<State>>,
-) -> anyhow::Result<()> {
-    let (_approval_guard, unlock_lock, mut revoked, published) = {
-        let state = state.lock().await;
-        if !state.needs_unlock() {
-            return Ok(());
-        }
-        if matches!(&requester, Requester::Ssh { .. }) {
-            anyhow::ensure!(
-                state.ssh_unlock_with_device,
-                "SSH agent device unlock is disabled"
-            );
-        }
-        // Only one device request at a time. Password unlock uses its own lock.
-        (
-            state
-                .device_approval_lock
-                .clone()
-                .try_lock_owned()
-                .context("another device approval is in progress")?,
-            state.unlock_lock.clone(),
-            state.device_approval_revoked.subscribe(),
-            matches!(&requester, Requester::Ssh { .. })
-                .then(|| PublishedApproval(state.ssh_approval.clone())),
-        )
-    };
-    let deadline = Instant::now() + APPROVAL_TIMEOUT;
-    let started = SystemTime::now();
-
-    let prepare = async {
-        let db = crate::actions::load_db().await?;
-        if db.needs_login() {
-            return Err(coded(ErrorCode::NotLoggedIn, "not logged in"));
-        }
-        let (api, config) = rbw::actions::api_client_async().await?;
-        let email = normalized_email(&config)?;
-        let device_id =
-            tokio::fs::read_to_string(rbw::dirs::device_id_file())
-                .await
-                .context(
-                    "could not read the existing rbw device identifier",
-                )?;
-        let user_id = db
-            .user_id
-            .clone()
-            .context("missing cached account ID; run rbw sync first")?;
-        anyhow::ensure!(
-            db.protected_key.is_some() && db.protected_private_key.is_some(),
-            "missing cached vault keys; run rbw sync first"
-        );
-        let client = api.device_approval_client(device_id.trim()).await?;
-        let check_session = async |db: &rbw::db::Db| {
-            let token =
-                db.access_token.as_deref().context("missing access token")?;
-            client.check_session(token, &user_id, &email).await
-        };
-        if let Err(error) = check_session(&db).await {
-            if code(&error) != ErrorCode::DeviceApprovalSessionInvalid {
-                return Err(error);
-            }
-            // A refresh may rotate the token. Let sync save it even if the
-            // command disconnects while the exchange is in flight.
-            if let Err(error) =
-                tokio::spawn(crate::actions::sync(None, state.clone()))
-                    .await?
-            {
-                if code(&error) == ErrorCode::NotLoggedIn {
-                    return Err(coded(
-                        ErrorCode::DeviceApprovalSessionInvalid,
-                        "could not refresh the rbw login; run rbw login",
-                    ));
-                }
-                return Err(error).context("could not refresh the rbw login");
-            }
-            check_session(&crate::actions::load_db().await?).await?;
-        }
-        let request =
-            tokio::task::spawn_blocking(device_approval::Request::new)
-                .await??;
-        let public_key = request.public_key()?;
-        let phrase =
-            device_approval::fingerprint(&email, public_key.as_bytes())?;
-        let id = client
-            .start(&request, &email, public_key.as_bytes())
-            .await?;
-        Ok((user_id, email, config, client, request, id, phrase))
-    };
-    let (user_id, email, config, client, request, id, phrase) =
-        while_pending(&requester, &mut revoked, deadline, prepare).await?;
-    if let Some(published) = &published {
-        published.0.send_replace(Some(phrase.clone()));
+) -> anyhow::Result<Option<Approval>> {
+    if !state.lock().await.needs_unlock() {
+        return Ok(None);
     }
-    tokio::time::timeout_at(deadline, requester.report(&phrase))
-        .await
-        .map_err(|_| expired())??;
+    let config = rbw::config::Config::load_async().await?;
+    let account = Account::of(&config);
+    let mut locked = state.lock().await;
+    if !locked.needs_unlock() {
+        return Ok(None);
+    }
+    let slot = &mut locked.device_approval;
+    // a request for another account would fail once approved
+    slot.config_changed(&config);
+    if let Some(approval) = slot.join() {
+        return Ok(Some(approval));
+    }
+    let state = state.clone();
+    Ok(Some(slot.start(account, APPROVAL_TIMEOUT, move |flight| {
+        approve(flight, state)
+    })))
+}
 
-    let poll_interval =
-        Duration::from_secs(config.device_approval_poll_interval.get());
-    let generation = revoked.clone();
-    while_pending(&requester, &mut revoked, deadline, async {
-        let response = loop {
-            tokio::time::sleep(poll_interval).await;
-            match client.poll(&request, id).await {
-                Ok(Some(response)) => break response,
-                Ok(None) => {}
-                Err(error)
-                    if matches!(
-                        code(&error),
-                        ErrorCode::Network
-                            | ErrorCode::Server { status: Some(429) }
-                    ) => {}
-                Err(error) => return Err(error),
+// What the server and the approving device know the request by. A change
+// to any other setting leaves the request as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Account {
+    email: Option<String>,
+    base_url: String,
+    identity_url: String,
+}
+
+impl Account {
+    fn of(config: &rbw::config::Config) -> Self {
+        Self {
+            email: config
+                .email
+                .as_deref()
+                .map(|email| email.trim().to_lowercase()),
+            base_url: config.base_url(),
+            identity_url: config.identity_url(),
+        }
+    }
+}
+
+// Why the agent ended an approval before the server answered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    // the vault was unlocked another way, which is what the waiters wanted
+    Unlocked,
+    // rbw lock, or the account changed
+    Canceled,
+}
+
+#[derive(Clone)]
+enum Status {
+    Starting,
+    // the fingerprint phrase to compare on the approving device
+    Waiting(String),
+    Done(Result<(), Failure>),
+}
+
+// An error as the client sees it, which every waiter gets a copy of.
+#[derive(Clone)]
+struct Failure {
+    code: ErrorCode,
+    message: String,
+}
+
+impl Failure {
+    fn new(error: &anyhow::Error) -> Self {
+        Self {
+            code: code(error),
+            message: format!("{error:#}"),
+        }
+    }
+
+    fn error(&self) -> anyhow::Error {
+        coded(self.code.clone(), self.message.clone())
+    }
+}
+
+struct Flight {
+    account: Account,
+    status: watch::Sender<Status>,
+    // set by the agent, with the state locked
+    stop: watch::Sender<Option<Stop>>,
+}
+
+impl Flight {
+    fn publish(&self, phrase: String) {
+        self.status.send_replace(Status::Waiting(phrase));
+    }
+
+    fn stopped(&self) -> Option<Stop> {
+        *self.stop.borrow()
+    }
+
+    // Whether a new request can still wait for this one.
+    fn open(&self) -> bool {
+        self.stopped().is_none()
+            && !matches!(*self.status.borrow(), Status::Done(_))
+    }
+}
+
+// Held by each waiter: the approval is canceled when the last one goes.
+struct Ticket {
+    flight: Arc<Flight>,
+    task: AbortHandle,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+// The approval in flight, kept in the agent's state.
+#[derive(Default)]
+pub struct Slot(Option<Weak<Ticket>>);
+
+impl Slot {
+    fn flight(&self) -> Option<Arc<Ticket>> {
+        self.0.as_ref().and_then(Weak::upgrade)
+    }
+
+    fn join(&self) -> Option<Approval> {
+        let ticket = self.flight().filter(|ticket| ticket.flight.open())?;
+        let status = ticket.flight.status.subscribe();
+        Some(Approval {
+            _ticket: ticket,
+            status,
+        })
+    }
+
+    fn start<W, F>(
+        &mut self,
+        account: Account,
+        timeout: Duration,
+        work: W,
+    ) -> Approval
+    where
+        W: FnOnce(Arc<Flight>) -> F,
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let flight = Arc::new(Flight {
+            account,
+            status: watch::Sender::new(Status::Starting),
+            stop: watch::Sender::new(None),
+        });
+        let status = flight.status.subscribe();
+        let task =
+            tokio::spawn(run(flight.clone(), timeout, work(flight.clone())));
+        let ticket = Arc::new(Ticket {
+            flight,
+            task: task.abort_handle(),
+        });
+        self.0 = Some(Arc::downgrade(&ticket));
+        Approval {
+            _ticket: ticket,
+            status,
+        }
+    }
+
+    // The first reason to stop is the one that counts.
+    fn stop(&self, stop: Stop) {
+        if let Some(ticket) = self.flight() {
+            ticket.flight.stop.send_if_modified(|current| {
+                current.is_none() && {
+                    *current = Some(stop);
+                    true
+                }
+            });
+        }
+    }
+
+    // The vault was unlocked: whoever waits for the approval is done.
+    pub fn unlocked(&self) {
+        self.stop(Stop::Unlocked);
+    }
+
+    pub fn cancel(&self) {
+        self.stop(Stop::Canceled);
+    }
+
+    // Cancels the approval if the server or the account it is for changed.
+    pub fn config_changed(&self, config: &rbw::config::Config) {
+        if self.flight().is_some_and(|ticket| {
+            ticket.flight.account != Account::of(config)
+        }) {
+            self.cancel();
+        }
+    }
+}
+
+pub struct Approval {
+    _ticket: Arc<Ticket>,
+    status: watch::Receiver<Status>,
+}
+
+impl Approval {
+    // The fingerprint phrase, once the server has the request; None when
+    // the vault was unlocked before that.
+    pub async fn fingerprint(&mut self) -> anyhow::Result<Option<String>> {
+        let status = self
+            .status
+            .wait_for(|status| !matches!(status, Status::Starting))
+            .await
+            .map_err(|_| canceled())?;
+        match &*status {
+            Status::Waiting(phrase) => Ok(Some(phrase.clone())),
+            Status::Done(result) => {
+                result.clone().map_err(|failure| failure.error())?;
+                Ok(None)
             }
-        };
+            Status::Starting => unreachable!(),
+        }
+    }
 
-        let _unlock_guard = unlock_lock.lock().await;
-        let current_config = rbw::config::Config::load_async().await?;
-        let db = crate::actions::load_db().await?;
-        if normalized_email(&current_config)? != email
-            || config.base_url() != current_config.base_url()
-            || config.identity_url() != current_config.identity_url()
-            || db.user_id.as_deref() != Some(user_id.as_str())
-            || db.needs_login()
-        {
-            return Err(coded(
-                ErrorCode::DeviceApprovalCanceled,
-                "the rbw account changed during device approval",
-            ));
+    // Waits until the vault is unlocked, or the approval failed.
+    pub async fn finished(&mut self) -> anyhow::Result<()> {
+        let status = self
+            .status
+            .wait_for(|status| matches!(status, Status::Done(_)))
+            .await
+            .map_err(|_| canceled())?;
+        match &*status {
+            Status::Done(result) => {
+                result.clone().map_err(|failure| failure.error())
+            }
+            _ => unreachable!(),
         }
-        // A sync can rotate tokens or update wrapped keys during approval.
-        // Validate the recovered key against the current cached vault.
-        let key = request.recover_user_key(
-            &response,
-            db.protected_key
-                .as_deref()
-                .context("missing cached protected key")?,
-        )?;
-        drop(request);
-        let (keys, org_keys) = rbw::actions::unlock_with_key(
-            key,
-            db.protected_private_key
-                .as_deref()
-                .context("missing cached private key")?,
-            &db.protected_org_keys,
-        )
-        .context("device approval key could not unlock the cached vault")?;
+    }
+}
 
-        let mut state = state.lock().await;
-        if matches!(
-            &requester,
-            Requester::Ssh { socket, .. }
-                if !state.ssh_unlock_with_device || ssh_socket_closed(socket)
-        ) {
-            return Err(canceled());
+// Ends the approval for its waiters however the task stops.
+struct Finish(Arc<Flight>);
+
+impl Finish {
+    fn done(self, result: anyhow::Result<()>) {
+        self.0.status.send_replace(Status::Done(
+            result.map_err(|error| Failure::new(&error)),
+        ));
+    }
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.0.status.send_if_modified(|status| {
+            !matches!(status, Status::Done(_)) && {
+                *status = Status::Done(Err(Failure::new(&canceled())));
+                true
+            }
+        });
+    }
+}
+
+async fn run(
+    flight: Arc<Flight>,
+    timeout: Duration,
+    work: impl Future<Output = anyhow::Result<()>>,
+) {
+    let mut stop = flight.stop.subscribe();
+    let finish = Finish(flight);
+    let result = tokio::select! {
+        biased;
+        stop = stop.wait_for(Option::is_some) => {
+            match stop.map(|stop| *stop) {
+                Ok(Some(Stop::Unlocked)) => Ok(()),
+                _ => Err(canceled()),
+            }
         }
-        // Cancellation may have arrived since select last polled the receiver.
-        if !matches!(generation.has_changed(), Ok(false)) {
-            return Err(canceled());
+        () = tokio::time::sleep(timeout) => Err(expired()),
+        result = work => result,
+    };
+    finish.done(result);
+}
+
+async fn approve(
+    flight: Arc<Flight>,
+    state: Arc<Mutex<State>>,
+) -> anyhow::Result<()> {
+    let started = SystemTime::now();
+    let unlock_lock = state.lock().await.unlock_lock.clone();
+
+    let db = crate::actions::load_db().await?;
+    if db.needs_login() {
+        return Err(coded(ErrorCode::NotLoggedIn, "not logged in"));
+    }
+    let (api, config) = rbw::actions::api_client_async().await?;
+    let email = normalized_email(&config)?;
+    let device_id = tokio::fs::read_to_string(rbw::dirs::device_id_file())
+        .await
+        .context("could not read the existing rbw device identifier")?;
+    let user_id = db
+        .user_id
+        .clone()
+        .context("missing cached account ID; run rbw sync first")?;
+    anyhow::ensure!(
+        db.protected_key.is_some() && db.protected_private_key.is_some(),
+        "missing cached vault keys; run rbw sync first"
+    );
+    let client = api.device_approval_client(device_id.trim()).await?;
+    let check_session = async |db: &rbw::db::Db| {
+        let token =
+            db.access_token.as_deref().context("missing access token")?;
+        client.check_session(token, &user_id, &email).await
+    };
+    if let Err(error) = check_session(&db).await {
+        if code(&error) != ErrorCode::DeviceApprovalSessionInvalid {
+            return Err(error);
         }
-        // The monotonic timer may pause while the host is suspended.
-        if started
-            .elapsed()
-            .map_or(true, |elapsed| elapsed >= APPROVAL_TIMEOUT)
+        // A refresh may rotate the token. Let sync save it even if the
+        // approval is canceled while the exchange is in flight.
+        if let Err(error) =
+            tokio::spawn(crate::actions::sync(None, state.clone())).await?
         {
-            return Err(expired());
+            if code(&error) == ErrorCode::NotLoggedIn {
+                return Err(coded(
+                    ErrorCode::DeviceApprovalSessionInvalid,
+                    "could not refresh the rbw login; run rbw login",
+                ));
+            }
+            return Err(error).context("could not refresh the rbw login");
         }
-        state.set_unlocked(keys, org_keys);
-        state.set_timeout();
-        Ok(())
-    })
-    .await
+        check_session(&crate::actions::load_db().await?).await?;
+    }
+    let request =
+        tokio::task::spawn_blocking(device_approval::Request::new).await??;
+    let public_key = request.public_key()?;
+    let phrase = device_approval::fingerprint(&email, public_key.as_bytes())?;
+    let id = client
+        .start(&request, &email, public_key.as_bytes())
+        .await?;
+    flight.publish(phrase);
+
+    let response = loop {
+        // a change to the interval applies to the next wait
+        let interval = rbw::config::Config::load_async()
+            .await
+            .map_or(config.device_approval_poll_interval, |config| {
+                config.device_approval_poll_interval
+            });
+        tokio::time::sleep(Duration::from_secs(interval.get())).await;
+        match client.poll(&request, id).await {
+            Ok(Some(response)) => break response,
+            Ok(None) => {}
+            Err(error)
+                if matches!(
+                    code(&error),
+                    ErrorCode::Network
+                        | ErrorCode::Server { status: Some(429) }
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    };
+
+    let _unlock_guard = unlock_lock.lock().await;
+    let current_config = rbw::config::Config::load_async().await?;
+    let db = crate::actions::load_db().await?;
+    if Account::of(&current_config) != flight.account
+        || db.user_id.as_deref() != Some(user_id.as_str())
+        || db.needs_login()
+    {
+        return Err(coded(
+            ErrorCode::DeviceApprovalCanceled,
+            "the rbw account changed during device approval",
+        ));
+    }
+    // A sync can rotate tokens or update wrapped keys during approval.
+    // Validate the recovered key against the current cached vault.
+    let key = request.recover_user_key(
+        &response,
+        db.protected_key
+            .as_deref()
+            .context("missing cached protected key")?,
+    )?;
+    drop(request);
+    let (keys, org_keys) = rbw::actions::unlock_with_key(
+        key,
+        db.protected_private_key
+            .as_deref()
+            .context("missing cached private key")?,
+        &db.protected_org_keys,
+    )
+    .context("device approval key could not unlock the cached vault")?;
+
+    let mut state = state.lock().await;
+    // The agent may have stopped the approval since it was last polled.
+    match flight.stopped() {
+        Some(Stop::Unlocked) => return Ok(()),
+        Some(Stop::Canceled) => return Err(canceled()),
+        None => {}
+    }
+    if !state.needs_unlock() {
+        return Ok(());
+    }
+    // The monotonic timer may pause while the host is suspended.
+    if started
+        .elapsed()
+        .map_or(true, |elapsed| elapsed >= APPROVAL_TIMEOUT)
+    {
+        return Err(expired());
+    }
+    state.set_unlocked(keys, org_keys);
+    state.set_timeout();
+    Ok(())
 }
 
 fn normalized_email(config: &rbw::config::Config) -> anyhow::Result<String> {
@@ -350,99 +613,252 @@ fn expired() -> anyhow::Error {
     coded(ErrorCode::DeviceApprovalExpired, "device approval expired")
 }
 
-async fn while_pending<T>(
-    requester: &Requester<'_>,
-    revoked: &mut watch::Receiver<()>,
-    deadline: Instant,
-    work: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<T> {
-    tokio::select! {
-        biased;
-        () = requester.closed() => Err(canceled()),
-        _ = revoked.changed() => Err(canceled()),
-        () = tokio::time::sleep_until(deadline) => Err(expired()),
-        result = work => result,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn revocation_beats_a_ready_approval() {
-        let (_cli, agent) = tokio::net::UnixStream::pair().unwrap();
-        let mut sock = Sock::new(agent);
-        let requester = Requester::Cli(&mut sock);
-        let (revoke, mut revoked) = watch::channel(());
-        revoke.send_replace(());
-        let deadline = Instant::now() + APPROVAL_TIMEOUT;
-        let error =
-            while_pending::<()>(&requester, &mut revoked, deadline, async {
-                panic!("revoked approval ran")
+    fn account() -> Account {
+        let mut config = rbw::config::Config::new();
+        config.email = Some("Someone@Example.com".to_string());
+        config.base_url = Some("https://vault.example.com".to_string());
+        Account::of(&config)
+    }
+
+    // Work that publishes its fingerprint, then ends as `end` says. It
+    // counts its runs, and `alive` closes once it was dropped.
+    fn work(
+        runs: &Arc<std::sync::atomic::AtomicU32>,
+        end: tokio::sync::oneshot::Receiver<anyhow::Result<()>>,
+        alive: tokio::sync::oneshot::Sender<()>,
+    ) -> impl FnOnce(
+        Arc<Flight>,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = anyhow::Result<()>> + Send>,
+    > {
+        let runs = runs.clone();
+        move |flight| {
+            Box::pin(async move {
+                let _alive = alive;
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                flight.publish("alpha bravo".to_string());
+                end.await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("dropped")))
             })
-            .await
-            .unwrap_err();
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_share_one_approval() {
+        let mut slot = Slot::default();
+        let runs = Arc::default();
+        let (end, ended) = tokio::sync::oneshot::channel();
+        let (alive, _gone) = tokio::sync::oneshot::channel();
+        let mut first = slot.start(
+            account(),
+            APPROVAL_TIMEOUT,
+            work(&runs, ended, alive),
+        );
+        let mut second = slot.join().expect("joins the approval in flight");
+        assert_eq!(
+            first.fingerprint().await.unwrap().as_deref(),
+            Some("alpha bravo")
+        );
+        // a request that comes later gets the same phrase at once
+        assert_eq!(
+            second.fingerprint().await.unwrap().as_deref(),
+            Some("alpha bravo")
+        );
+        end.send(Ok(())).unwrap();
+        first.finished().await.unwrap();
+        second.finished().await.unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // a finished approval takes no one else
+        assert!(slot.join().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failure_reaches_every_waiter_with_its_code() {
+        let mut slot = Slot::default();
+        let (end, ended) = tokio::sync::oneshot::channel();
+        let (alive, _gone) = tokio::sync::oneshot::channel();
+        let mut first = slot.start(
+            account(),
+            APPROVAL_TIMEOUT,
+            work(&Arc::default(), ended, alive),
+        );
+        let mut second = slot.join().unwrap();
+        end.send(Err(coded(
+            ErrorCode::DeviceApprovalDenied,
+            "device approval was denied",
+        )))
+        .unwrap();
+        for approval in [&mut first, &mut second] {
+            let error = approval.finished().await.unwrap_err();
+            assert_eq!(code(&error), ErrorCode::DeviceApprovalDenied);
+            assert_eq!(error.to_string(), "device approval was denied");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_approval_goes_on_until_the_last_waiter_leaves() {
+        let mut slot = Slot::default();
+        let (_end, ended) = tokio::sync::oneshot::channel();
+        let (alive, mut gone) = tokio::sync::oneshot::channel();
+        let mut first = slot.start(
+            account(),
+            APPROVAL_TIMEOUT,
+            work(&Arc::default(), ended, alive),
+        );
+        let second = slot.join().unwrap();
+        first.fingerprint().await.unwrap();
+        drop(first);
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            gone.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let mut third = slot.join().expect("still open to new requests");
+        drop(second);
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            gone.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            third.fingerprint().await.unwrap().as_deref(),
+            Some("alpha bravo")
+        );
+        drop(third);
+        // the request is dropped, and the next one starts afresh
+        assert!(gone.await.is_err());
+        assert!(slot.join().is_none());
+    }
+
+    #[tokio::test]
+    async fn unlocking_another_way_ends_the_wait_successfully() {
+        let mut slot = Slot::default();
+        // still preparing the request
+        let mut before = slot
+            .start(account(), APPROVAL_TIMEOUT, |_| std::future::pending());
+        slot.unlocked();
+        assert!(before.fingerprint().await.unwrap().is_none());
+        before.finished().await.unwrap();
+
+        // waiting for the approving device
+        let (_end, ended) = tokio::sync::oneshot::channel();
+        let (alive, _gone) = tokio::sync::oneshot::channel();
+        let mut waiting = slot.start(
+            account(),
+            APPROVAL_TIMEOUT,
+            work(&Arc::default(), ended, alive),
+        );
+        waiting.fingerprint().await.unwrap();
+        slot.unlocked();
+        // a lock that comes after doesn't undo it
+        slot.cancel();
+        waiting.finished().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lock_cancels_the_approval() {
+        let mut slot = Slot::default();
+        let mut approval = slot
+            .start(account(), APPROVAL_TIMEOUT, |_| std::future::pending());
+        slot.cancel();
+        assert!(slot.join().is_none());
+        let error = approval.finished().await.unwrap_err();
+        assert_eq!(code(&error), ErrorCode::DeviceApprovalCanceled);
         assert_eq!(error.to_string(), "device approval was canceled");
+    }
+
+    #[tokio::test]
+    async fn a_stop_beats_an_approval_that_is_ready() {
+        let mut slot = Slot::default();
+        let (ready, go) = tokio::sync::oneshot::channel::<()>();
+        let mut approval =
+            slot.start(account(), APPROVAL_TIMEOUT, |_| async {
+                go.await.unwrap();
+                Ok(())
+            });
+        ready.send(()).unwrap();
+        slot.cancel();
+        let error = approval.finished().await.unwrap_err();
         assert_eq!(code(&error), ErrorCode::DeviceApprovalCanceled);
     }
 
     #[tokio::test]
-    async fn client_disconnect_and_deadline_stop_pending_work() {
-        let (cli, agent) = tokio::net::UnixStream::pair().unwrap();
-        let mut sock = Sock::new(agent);
-        let requester = Requester::Cli(&mut sock);
-        let (_revoke, mut revoked) = watch::channel(());
-        let timeout = while_pending(
-            &requester,
-            &mut revoked,
-            Instant::now(),
-            std::future::pending::<anyhow::Result<()>>(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(timeout.to_string(), "device approval expired");
-        assert_eq!(code(&timeout), ErrorCode::DeviceApprovalExpired);
-        drop(cli);
-        let canceled = while_pending(
-            &requester,
-            &mut revoked,
-            Instant::now() + APPROVAL_TIMEOUT,
-            std::future::pending::<anyhow::Result<()>>(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(canceled.to_string(), "device approval was canceled");
-        assert_eq!(code(&canceled), ErrorCode::DeviceApprovalCanceled);
+    async fn an_approval_expires() {
+        let mut slot = Slot::default();
+        let mut approval =
+            slot.start(account(), Duration::ZERO, |_| std::future::pending());
+        let error = approval.fingerprint().await.unwrap_err();
+        assert_eq!(code(&error), ErrorCode::DeviceApprovalExpired);
+        assert_eq!(error.to_string(), "device approval expired");
     }
 
     #[tokio::test]
-    async fn ssh_disconnect_cancels_approval_without_reading_requests() {
+    async fn ssh_disconnect_is_seen_without_reading_requests() {
         use std::os::fd::AsFd as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let (mut cli, mut agent) = tokio::net::UnixStream::pair().unwrap();
         let socket = agent.as_fd().try_clone_to_owned().unwrap();
-        let requester = Requester::Ssh {
-            socket: &socket,
-            terminal: None,
-        };
         cli.write_all(b"queued request").await.unwrap();
         assert!(!ssh_socket_closed(&socket));
         drop(cli);
-        let (_revoke, mut revoked) = watch::channel(());
-        let error = while_pending(
-            &requester,
-            &mut revoked,
-            Instant::now() + Duration::from_secs(2),
-            std::future::pending::<anyhow::Result<()>>(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.to_string(), "device approval was canceled");
-        assert_eq!(code(&error), ErrorCode::DeviceApprovalCanceled);
+        tokio::time::timeout(Duration::from_secs(2), ssh_closed(&socket))
+            .await
+            .expect("the hangup is seen");
         let mut data = [0; b"queued request".len()];
         agent.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"queued request");
+    }
+
+    #[tokio::test]
+    async fn only_a_change_of_account_cancels_the_approval() {
+        let mut config = rbw::config::Config::new();
+        config.email = Some("Someone@Example.com".to_string());
+        config.base_url = Some("https://vault.example.com".to_string());
+        let mut slot = Slot::default();
+        let _approval =
+            slot.start(Account::of(&config), APPROVAL_TIMEOUT, |_| {
+                std::future::pending()
+            });
+
+        config.lock_timeout = 60;
+        config.sync_interval = 0;
+        config.pinentry = "pinentry-tty".to_string();
+        config.device_approval_poll_interval =
+            std::num::NonZeroU64::new(5).unwrap();
+        config.email = Some(" someone@example.com".to_string());
+        slot.config_changed(&config);
+        assert!(slot.join().is_some());
+
+        config.email = Some("someone.else@example.com".to_string());
+        slot.config_changed(&config);
+        assert!(slot.join().is_none());
+
+        for change in [
+            |config: &mut rbw::config::Config| {
+                config.base_url =
+                    Some("https://other.example.com".to_string());
+            },
+            |config: &mut rbw::config::Config| {
+                config.identity_url =
+                    Some("https://vault.example.com/sso".to_string());
+            },
+        ] {
+            let mut config = rbw::config::Config::new();
+            config.email = Some("someone@example.com".to_string());
+            config.base_url = Some("https://vault.example.com".to_string());
+            let mut slot = Slot::default();
+            let _approval =
+                slot.start(Account::of(&config), APPROVAL_TIMEOUT, |_| {
+                    std::future::pending()
+                });
+            change(&mut config);
+            slot.config_changed(&config);
+            assert!(slot.join().is_none());
+        }
     }
 }

@@ -10,6 +10,7 @@ mod orgs;
 mod scripting;
 mod service;
 mod sock;
+mod text;
 
 #[derive(Debug, clap::Args)]
 struct FindArgs {
@@ -883,7 +884,13 @@ fn main() {
         if json_errors() {
             print_json_error(rbw::error::code(&e), &format!("{e:#}"));
         } else {
-            eprintln!("{e:#}");
+            // the message can quote something from the vault, such as an
+            // entry name, and a terminal acts on the control characters in
+            // it (see text.rs)
+            eprintln!(
+                "{}",
+                text::error_message(&e, text::stderr_is_terminal())
+            );
         }
         std::process::exit(status);
     }

@@ -723,7 +723,9 @@ pub async fn reload_config(
     // the next request makes a client with the settings as they are now
     rbw::api::forget_clients();
     let mut state = state.lock().await;
-    state.device_approval_revoked.send_replace(());
+    // these settings leave a device approval as it is, unless the file
+    // also changed the account it is for
+    state.device_approval.config_changed(&config);
     state.timeout_duration =
         std::time::Duration::from_secs(config.lock_timeout);
     if !state.needs_unlock() {
@@ -736,7 +738,24 @@ pub async fn reload_config(
     } else {
         state.sync_timeout.clear();
     }
-    state.ssh_confirm = config.confirms_ssh_signatures();
+    let new_ssh_confirm = config.confirms_ssh_signatures();
+    let new_ssh_confirm_ttl =
+        std::time::Duration::from_secs(config.ssh_confirm_ttl);
+    if (state.ssh_confirm && !new_ssh_confirm)
+        || state.ssh_confirm_ttl != new_ssh_confirm_ttl
+    {
+        // asking again from now on, or under a different ttl, says nothing
+        // about approvals given before
+        if !state.ssh_approvals.is_empty() {
+            log::info!(
+                "dropped the approvals to sign with ssh keys: ssh_confirm \
+                 settings changed"
+            );
+        }
+        state.ssh_approvals.clear();
+    }
+    state.ssh_confirm = new_ssh_confirm;
+    state.ssh_confirm_ttl = new_ssh_confirm_ttl;
     state.ssh_unlock_with_device = config.ssh_unlock_with_device;
     #[cfg(target_os = "macos")]
     {

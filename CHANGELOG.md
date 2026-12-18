@@ -4,12 +4,48 @@
 
 ### Added
 
+* The `ssh_confirm` prompt says what a signature is for, such as logging in
+  as `git` to the server with a given host key, or signing for `git` with
+  `ssh-keygen -Y sign`. It lists the programs behind the request, one per
+  line under the program that asked, instead of naming only the parent of
+  the `ssh` that connected. Each is named by what it was run as, plus the
+  kernel's name for it when that differs, so a CLI that runs on node or
+  Python is named after its script. Names can't add or hide lines. On Linux,
+  pinentry gets a whole question. (m11y, #20)
+* `ssh_confirm_ttl`, in seconds, lets `ssh_confirm` remember an approval for
+  that long, or until the vault locks. `0`, the default, still asks for
+  every signature. An approval holds for one key, one target, and the
+  programs the prompt listed and any they start. On macOS, where it isn't
+  known how much of a long text the Touch ID dialog shows, the prompt
+  lists at most five programs. For a login, the target is the user and the
+  server's host key, on a connection that `ssh` made and bound to that
+  server with `session-bind@openssh.com`. For `ssh-keygen -Y sign`, as git
+  uses to sign commits, it is the namespace, on a connection that
+  `ssh-keygen` made. An agent forwarded by OpenSSH (`ssh -A`, 8.9 or
+  later), and anything else the agent can't tie to a target, is asked
+  every time. A relay of the agent's socket (socat, `ssh -R` onto it, a
+  container's socket service) isn't known to be forwarded: a login through
+  one is kept only when the relay itself is `ssh`. The programs
+  covered stop below the nearest interactive shell (one started without
+  `-c` or a script), or below a known multiplexer, display server or
+  compositor. They never include another user's process. Without such a
+  shell, at most the program that asked and its parent are covered.
+  Programs are matched by pid and start time, and shells by the kernel's
+  name for them. A connection is tied to the process that made it when the
+  agent accepts it (with a pidfd on Linux 6.5 and later): if that process
+  has exited by the time a signature needs its programs, or its pid has
+  gone to another, the request is asked about as coming from an unknown
+  program and is never covered. Changing `ssh_confirm_ttl` applies to a
+  running agent without locking the vault, and drops the approvals given
+  so far. `rbw config show` lists it. (m11y, #20)
 * `rbw unlock --device` lets an already logged-in profile unlock after
   approval in another Bitwarden app. Compare the request fingerprint shown
   in the terminal before approving. The command can refresh an expired
   login, works without a local GUI or master password prompt, and reports
-  separate scripting errors for denied, expired, and canceled requests. The
-  approval polling interval is configurable (20 seconds by default).
+  separate scripting errors for denied, expired, and canceled requests.
+  Commands that wait at once share one request, and unlocking with the
+  master password while they wait lets them succeed. The approval polling
+  interval is configurable (20 seconds by default).
 
 * `rbw config set ssh_unlock_with_device true` lets key listing and signing
   requests unlock the vault through device approval, including on headless
@@ -71,11 +107,40 @@
 
 ### Fixed
 
+* `rbw get` on an entry that asks for the master password again printed
+  nothing and exited 0, with or without `RBW_NONINTERACTIVE`, so a program
+  read an empty password as a success; `rbw code` failed with `other`. Like
+  `rbw item get`, they now ask for the master password through pinentry in a
+  terminal, and with `RBW_NONINTERACTIVE` fail with `reprompt_required` and
+  print nothing, as do `--field`, `--full`, `--raw`, `--clipboard`,
+  `rbw history`, `rbw edit` and `rbw remove`. `rbw get --field` still reads
+  the values that `rbw item list` shows, such as the username, without
+  asking.
 * On macOS, `rbw` finds the agent from a shell that sets a `TMPDIR` of its
   own. The agent's socket was under `TMPDIR`, so `rbw` started a second agent
   there, which asked for the master password again and kept running after
   the shell closed. The socket is now under the per-user temporary folder
   that launchd gives the login.
+* Text that rbw prints to a terminal can no longer be turned into terminal
+  commands by the vault's contents. A name, username, folder, URI, note or
+  field name that holds control characters (an escape sequence written by
+  another member of an organization, for example), or invisible and
+  bidirectional characters that make it read as something else, is printed
+  with `?` in their place, so `rbw list`, `rbw search`, `rbw get`,
+  `rbw history`, `rbw get --list-fields`, `rbw get --list-editable-fields`
+  and `rbw item get --field` can't set the clipboard or rewrite the screen
+  when their output goes to a terminal, and the same goes for an error
+  message that quotes one of them. A field that holds one line, such as a
+  username, a URI or a custom field, also can't print a line break that
+  would make it pass for another field. When a value on the screen lost
+  characters this way, rbw says so on stderr, since copying it from there
+  would give something else. Output to a pipe or a file, `--raw`,
+  `rbw item`'s JSON, `--clipboard` and `RBW_ERROR_FORMAT=json` keep the
+  exact bytes (m11y, #24).
+* `rbw-fzf` looks the selected entry up by its id and makes the text it shows
+  printable, so a name that holds a control character, a tab or a quote can't
+  select another entry. It now needs Perl's JSON::PP module, which Fedora
+  and RHEL package as `perl-JSON-PP` (m11y, #24).
 
 ## [1.20.0] - 2026-12-01
 
