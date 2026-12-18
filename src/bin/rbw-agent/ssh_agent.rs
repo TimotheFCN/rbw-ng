@@ -1,4 +1,4 @@
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::OwnedFd;
 
 use signature::{RandomizedSigner as _, SignatureEncoding as _, Signer as _};
 
@@ -42,26 +42,40 @@ impl SshAgent {
             listeners.push(tokio::net::UnixListener::bind(&path)?);
         }
 
-        futures::future::try_join_all(listeners.into_iter().map(
-            |listener| ssh_agent_lib::agent::listen(listener, self.clone()),
-        ))
+        futures::future::try_join_all(
+            listeners
+                .into_iter()
+                .map(|listener| self.clone().serve(listener)),
+        )
         .await?;
 
         Ok(())
     }
+
+    // Serves one socket (see ssh_socket.rs).
+    pub async fn serve(
+        self,
+        listener: tokio::net::UnixListener,
+    ) -> Result<(), ssh_agent_lib::error::AgentError> {
+        ssh_agent_lib::agent::listen(
+            crate::ssh_socket::Listener::new(listener),
+            self,
+        )
+        .await
+    }
 }
 
-impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
+impl ssh_agent_lib::agent::Agent<crate::ssh_socket::Listener> for SshAgent {
     fn new_session(
         &mut self,
-        socket: &tokio::net::UnixStream,
+        connection: &crate::ssh_socket::Connection,
     ) -> impl ssh_agent_lib::agent::Session {
         SshSession {
             state: self.state.clone(),
-            peer: crate::peer::peer(socket),
+            peer: crate::peer::peer(connection.stream()),
             chain: None,
             binding: SessionBinding::Unbound,
-            socket: socket.as_fd().try_clone_to_owned(),
+            socket: connection.socket(),
         }
     }
 }

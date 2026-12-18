@@ -810,9 +810,7 @@ pub async fn serve_service_socket(
             .with_context(|| format!("failed to read {}", path.display()))?;
         let agent = crate::ssh_agent::SshAgent::new(state.clone());
         let task = tokio::spawn(async move {
-            if let Err(e) =
-                ssh_agent_lib::agent::listen(listener, agent).await
-            {
+            if let Err(e) = agent.serve(listener).await {
                 log::warn!("the service's SSH socket stopped: {e}");
             }
         });
