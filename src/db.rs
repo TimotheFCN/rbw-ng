@@ -126,6 +126,107 @@ impl Entry {
         values.into_iter().flatten().collect()
     }
 
+    // Wipes the values that map_values maps, of an entry that holds them
+    // in plaintext (see PlainEntry).
+    pub fn wipe_values(&mut self) {
+        use zeroize::Zeroize as _;
+
+        self.name.zeroize();
+        self.notes.zeroize();
+        match &mut self.data {
+            EntryData::Login {
+                username,
+                password,
+                totp,
+                uris,
+            } => {
+                for value in [username, password, totp] {
+                    value.zeroize();
+                }
+                for uri in uris {
+                    uri.uri.zeroize();
+                }
+            }
+            EntryData::Card {
+                cardholder_name,
+                number,
+                brand,
+                exp_month,
+                exp_year,
+                code,
+            } => {
+                for value in [
+                    cardholder_name,
+                    number,
+                    brand,
+                    exp_month,
+                    exp_year,
+                    code,
+                ] {
+                    value.zeroize();
+                }
+            }
+            EntryData::Identity {
+                title,
+                first_name,
+                middle_name,
+                last_name,
+                address1,
+                address2,
+                address3,
+                city,
+                state,
+                postal_code,
+                country,
+                phone,
+                email,
+                ssn,
+                license_number,
+                passport_number,
+                username,
+            } => {
+                for value in [
+                    title,
+                    first_name,
+                    middle_name,
+                    last_name,
+                    address1,
+                    address2,
+                    address3,
+                    city,
+                    state,
+                    postal_code,
+                    country,
+                    phone,
+                    email,
+                    ssn,
+                    license_number,
+                    passport_number,
+                    username,
+                ] {
+                    value.zeroize();
+                }
+            }
+            EntryData::SecureNote => {}
+            EntryData::SshKey {
+                private_key,
+                public_key,
+                fingerprint,
+            } => {
+                for value in [private_key, public_key, fingerprint] {
+                    value.zeroize();
+                }
+            }
+        }
+        for field in &mut self.fields {
+            field.name.zeroize();
+            field.value.zeroize();
+        }
+        for entry in &mut self.history {
+            entry.password.zeroize();
+        }
+    }
+
     // The entry with each of its encrypted values replaced by
     // `f(path, value)`, where the path names the value within the entry,
     // such as "name", "data.password", "fields.0.value" or "history.1". A
@@ -469,6 +570,24 @@ pub struct Collection {
     pub hide_passwords: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manage: bool,
+}
+
+// An entry whose values are in plaintext, as an opened sealed item gives
+// them (see blob::Content::to_entry), wiped when it is dropped.
+pub struct PlainEntry(pub Entry);
+
+impl std::ops::Deref for PlainEntry {
+    type Target = Entry;
+
+    fn deref(&self) -> &Entry {
+        &self.0
+    }
+}
+
+impl Drop for PlainEntry {
+    fn drop(&mut self) {
+        self.0.wipe_values();
+    }
 }
 
 #[derive(

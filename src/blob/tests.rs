@@ -320,6 +320,29 @@ fn new_items_have_the_shape_of_bitwarden_items() {
     assert!(get(type_data(&bare), "uris").is_none());
 }
 
+// What the agent opens of a sealed item is wiped once used.
+#[test]
+fn plain_entries_are_wiped() {
+    for entry in every_type() {
+        let mut wiped = entry.clone();
+        wiped.wipe_values();
+        wiped
+            .map_values(|path, value| {
+                assert!(value.is_empty(), "{}: {path}", entry.id);
+                Ok::<_, std::convert::Infallible>(String::new())
+            })
+            .unwrap();
+        let mut values = 0;
+        entry
+            .map_values(|_, _| {
+                values += 1;
+                Ok::<_, std::convert::Infallible>(String::new())
+            })
+            .unwrap();
+        assert!(values > 1, "{}", entry.id);
+    }
+}
+
 #[test]
 fn an_update_keeps_what_rbw_does_not_model() {
     let mut content = Content::new(&login());

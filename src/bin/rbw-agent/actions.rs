@@ -1628,10 +1628,14 @@ fn open_entry(
         })
         .transpose()
         .context("failed to decrypt individual item encryption key")?;
-    let plain = sealed
-        .open(item_key.as_ref().unwrap_or(&key))
-        .with_context(|| format!("failed to open the entry {}", entry.id))?
-        .to_entry(entry)?;
+    let plain = rbw::db::PlainEntry(
+        sealed
+            .open(item_key.as_ref().unwrap_or(&key))
+            .with_context(|| {
+                format!("failed to open the entry {}", entry.id)
+            })?
+            .to_entry(entry)?,
+    );
     let Some(views) = state.views.as_mut() else {
         return Err(anyhow::anyhow!(
             "failed to find decryption keys in in-memory state"
@@ -1776,12 +1780,12 @@ async fn seal(
         .await?;
         plaintexts.insert(path.as_str(), plaintext);
     }
-    let plain = entry.map_values(|path, _| {
+    let plain = rbw::db::PlainEntry(entry.map_values(|path, _| {
         plaintexts
             .get(path)
             .map(|plaintext| plaintext.to_string())
             .ok_or_else(|| anyhow::anyhow!("failed to find the value {path}"))
-    })?;
+    })?);
     drop(plaintexts);
 
     let now = rbw::api::format_rfc3339(std::time::SystemTime::now());
@@ -1822,8 +1826,9 @@ async fn seal(
                         }
                     })
                 };
-                let base_plain =
-                    base.map_values(|_, value| decrypt(value))?;
+                let base_plain = rbw::db::PlainEntry(
+                    base.map_values(|_, value| decrypt(value))?,
+                );
                 let mut content = rbw::blob::Content::new(&base_plain);
                 if !content
                     .adopt_legacy(server, &mut |value| decrypt(value))?
@@ -2052,19 +2057,26 @@ pub async fn subscribe_to_notifications(
         })
 }
 
-// The entries of the local copy, with views of its sealed items in their
-// place, as rbw reads them (see open_entries).
-async fn load_opened_entries(
+// The SSH keys of the local copy, with views of the sealed ones in their
+// place, as rbw reads them (see open_entries). Other entries stay sealed.
+async fn load_ssh_key_entries(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 ) -> anyhow::Result<Vec<rbw::db::Entry>> {
     let db = load_db().await?;
-    if db.entries.iter().all(|entry| entry.blob.is_none()) {
-        return Ok(db.entries);
+    let ssh_keys: Vec<_> = db
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            matches!(entry.data, rbw::db::EntryData::SshKey { .. })
+        })
+        .collect();
+    if ssh_keys.iter().all(|entry| entry.blob.is_none()) {
+        return Ok(ssh_keys);
     }
     learn_master_password_reprompt(state).await?;
     let mut state = state.lock().await;
-    let mut entries = Vec::with_capacity(db.entries.len());
-    for entry in db.entries {
+    let mut entries = Vec::with_capacity(ssh_keys.len());
+    for entry in ssh_keys {
         if entry.blob.is_none() {
             entries.push(entry);
             continue;
@@ -2091,7 +2103,7 @@ pub async fn get_ssh_public_keys(
     };
     unlock_state(state.clone(), &environment).await?;
 
-    let entries = load_opened_entries(&state).await?;
+    let entries = load_ssh_key_entries(&state).await?;
     let mut identities = Vec::new();
 
     for entry in entries {
@@ -2178,7 +2190,7 @@ pub async fn find_ssh_private_key(
 
     let request_bytes = request_public_key.to_bytes();
 
-    let entries = load_opened_entries(&state).await?;
+    let entries = load_ssh_key_entries(&state).await?;
 
     for entry in entries {
         if let rbw::db::EntryData::SshKey {
