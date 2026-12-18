@@ -287,6 +287,10 @@ async fn handle_request(
             crate::device_approval::unlock(sock, &state).await?;
             false
         }
+        rbw::protocol::Action::SshApproval => {
+            crate::device_approval::show_ssh_approval(sock, &state).await?;
+            return Ok(());
+        }
         rbw::protocol::Action::ReloadConfig => {
             crate::actions::reload_config(sock, state.clone()).await?;
             false

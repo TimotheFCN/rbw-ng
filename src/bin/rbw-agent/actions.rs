@@ -462,7 +462,7 @@ pub async fn login_success(
     Ok(())
 }
 
-async fn unlock_state(
+pub async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
@@ -723,7 +723,9 @@ pub async fn reload_config(
     // the next request makes a client with the settings as they are now
     rbw::api::forget_clients();
     let mut state = state.lock().await;
-    state.device_approval_revoked.send_replace(());
+    // these settings leave a device approval as it is, unless the file
+    // also changed the account it is for
+    state.device_approval.config_changed(&config);
     state.timeout_duration =
         std::time::Duration::from_secs(config.lock_timeout);
     if !state.needs_unlock() {
@@ -736,7 +738,29 @@ pub async fn reload_config(
     } else {
         state.sync_timeout.clear();
     }
-    state.ssh_confirm = config.confirms_ssh_signatures();
+    let new_ssh_confirm = config.confirms_ssh_signatures();
+    let new_ssh_confirm_ttl =
+        std::time::Duration::from_secs(config.ssh_confirm_ttl);
+    if (state.ssh_confirm && !new_ssh_confirm)
+        || state.ssh_confirm_ttl != new_ssh_confirm_ttl
+    {
+        // asking again from now on, or under a different ttl, says nothing
+        // about approvals given before
+        if !state.ssh_approvals.is_empty() {
+            log::info!(
+                "dropped the approvals to sign with ssh keys: ssh_confirm \
+                 settings changed"
+            );
+        }
+        state.ssh_approvals.clear();
+    }
+    state.ssh_confirm = new_ssh_confirm;
+    state.ssh_confirm_ttl = new_ssh_confirm_ttl;
+    // SSH requests stop waiting for a device approval once it is off
+    if state.ssh_unlock_with_device && !config.ssh_unlock_with_device {
+        state.device_approval.ssh_unlock_turned_off();
+    }
+    state.ssh_unlock_with_device = config.ssh_unlock_with_device;
     #[cfg(target_os = "macos")]
     {
         state.touch_id_unlock = config.touch_id_unlock;
@@ -1624,15 +1648,8 @@ pub async fn subscribe_to_notifications(
 
 pub async fn get_ssh_public_keys(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<Vec<ssh_agent_lib::proto::Identity>> {
-    let environment = {
-        let mut state = state.lock().await;
-        state.lock_if_expired();
-        state.set_timeout();
-        state.last_environment().clone()
-    };
-    unlock_state(state.clone(), &environment).await?;
-
     let db = load_db().await?;
     let mut identities = Vec::new();
 
@@ -1651,7 +1668,7 @@ pub async fn get_ssh_public_keys(
         // one broken entry should not hide every other key
         let plaintext = match decrypt_cipher(
             state.clone(),
-            &environment,
+            environment,
             encrypted,
             entry.key.as_deref(),
             entry.org_id.as_deref(),
@@ -1686,7 +1703,7 @@ pub async fn get_ssh_public_keys(
         let comment = if public_key.comment().is_empty() {
             decrypt_cipher(
                 state.clone(),
-                &environment,
+                environment,
                 &entry.name,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
@@ -1708,16 +1725,9 @@ pub async fn get_ssh_public_keys(
 
 pub async fn find_ssh_private_key(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
     request_public_key: ssh_agent_lib::ssh_key::PublicKey,
 ) -> anyhow::Result<(String, ssh_agent_lib::ssh_key::PrivateKey)> {
-    let environment = {
-        let mut state = state.lock().await;
-        state.lock_if_expired();
-        state.set_timeout();
-        state.last_environment().clone()
-    };
-    unlock_state(state.clone(), &environment).await?;
-
     let request_bytes = request_public_key.to_bytes();
 
     let db = load_db().await?;
@@ -1739,7 +1749,7 @@ pub async fn find_ssh_private_key(
             // missing, should not stop the search for the requested key
             let public_key_plaintext = match decrypt_cipher(
                 state.clone(),
-                &environment,
+                environment,
                 public_key_enc,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
@@ -1774,7 +1784,7 @@ pub async fn find_ssh_private_key(
 
                 let private_key_plaintext = decrypt_cipher(
                     state.clone(),
-                    &environment,
+                    environment,
                     private_key_enc,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
@@ -1788,7 +1798,7 @@ pub async fn find_ssh_private_key(
                     .map_err(anyhow::Error::new)?;
                 let name = decrypt_cipher(
                     state.clone(),
-                    &environment,
+                    environment,
                     &entry.name,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),

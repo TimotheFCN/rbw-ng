@@ -17,8 +17,12 @@ opens pinentry, which a program can't answer.
 | When | Code |
 | --- | --- |
 | The account isn't logged in | `not_logged_in` |
-| The vault is locked and there is no session | `locked` |
+| The vault is locked, with no session and no `RBW_UNLOCK=device` | `locked` |
 | Anything else would ask | `input_required` |
+
+A program that can't show pinentry, but whose user can approve on another
+Bitwarden device, can set `RBW_UNLOCK=device` instead (see
+[Unlocking any command with device approval](#unlocking-any-command-with-device-approval)).
 
 ## Errors
 
@@ -53,6 +57,7 @@ The message is for people and can change. Some codes carry more:
 | `device_approval_expired` | the device approval request timed out |
 | `device_approval_canceled` | the request was canceled locally, for example by `rbw lock` or a profile change |
 | `device_approval_session_invalid` | the server rejected the cached login and it could not be refreshed; run `rbw login` |
+| `ssh_approval_not_pending` | `rbw ssh-agent approval` found no SSH agent request waiting for device approval |
 | `touch_id_canceled` | the person canceled Touch ID |
 | `touch_id_unavailable` | Touch ID can't unlock the vault now |
 | `security_key_pin_required` | the security key asks for its PIN |
@@ -216,8 +221,10 @@ rbw unlock --device
 This uses the Bitwarden and Vaultwarden Log in with Device API. Start with a
 normally logged-in, synced rbw profile and an official Bitwarden app that can
 approve requests for the same account. Compare the fingerprint on stderr with
-the one on the approving device before approving. The requesting machine can
-be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
+the one on the approving device before approving. If you can't see the
+fingerprint where the request came from, deny the request on your device:
+anyone who knows the account's email can send one, and approving it gives
+the requester the key to the vault. The requesting machine can be headless. Vaultwarden needs its Bitwarden push relay configured for mobile
 push; where supported, you can also open pending requests in the approving
 app directly.
 
@@ -230,9 +237,130 @@ default and retries rate limits and temporary network failures until its
 15-minute deadline. To change the interval for a profile, run
 `rbw config set device_approval_poll_interval SECONDS` with a positive
 integer shorter than the approval deadline. Shorter intervals can hit
-Vaultwarden's rate limit. Password unlock remains available while it
-waits. To cancel, end the `rbw unlock --device` process or run `rbw lock`.
-Entries that ask for the master password still require it.
+Vaultwarden's rate limit. Several `rbw unlock --device` that run at once
+share one request: they show the same fingerprint, and one approval unlocks
+for all of them. Password unlock remains available while it waits; once the
+vault is unlocked any way, the waiting commands succeed. A change to
+`lock_timeout` or another setting that applies at once leaves the request
+waiting. To cancel, end every waiting `rbw unlock --device` process or run
+`rbw lock`. Entries that ask for the master password still require it.
+
+#### SSH agent and Git signing
+
+Enable device approval for the SSH agent of the current profile:
+
+```sh
+rbw config set ssh_unlock_with_device true
+```
+
+While the vault is locked, listing keys or asking the agent to sign starts a
+device approval request and waits for it, or waits for the one in flight:
+SSH requests and `rbw unlock --device` that wait at once share one request.
+On Linux the agent writes the fingerprint, and the programs that asked, to
+the terminal of the program that connected, if it has one. The agent's log
+has them too. Compare the fingerprint with the one on your other device
+before approving, and deny a request whose fingerprint you can't see.
+
+A tool that runs Git without a terminal can relay the fingerprint to the
+person approving:
+
+```sh
+rbw ssh-agent approval --json
+```
+
+```json
+{"fingerprint":"alpha-bravo-charlie-delta-echo","program":"ssh-keygen (4242) <- git (4200), inside bash"}
+```
+
+It waits up to one minute for an SSH request to wait for a device approval,
+and answers as soon as one does: `fingerprint` is the phrase to compare,
+and `program` names the programs behind the request, for a person to read
+(the format can change), or `an unknown program`. When several requests
+wait, it answers about the one that has waited longest. Without `--json`,
+it prints the fingerprint alone, on one line. It exits with status 0 when
+it printed one. When no request waited within the minute, it exits with
+status 1 and `ssh_approval_not_pending`, and with `agent` when no agent
+runs: it starts neither the agent nor a request.
+
+No local GUI or terminal prompt is needed to unlock. A denial, disconnect or
+timeout fails the waiting request. After a denial or a timeout, an SSH
+request starts no new device approval for a minute, and fails at once
+instead, so that a program that retries on its own doesn't send the
+approving device one request after another. The same holds for 30 seconds
+after every request that waited for an approval stopped waiting once its
+fingerprint was shown, such as a client that gave up: the approving device
+still shows that request. An approval that `rbw lock` ended, or that an
+unlock some other way ended, holds nothing back. An SSH request still
+waits for an approval that `rbw unlock --device` started, which these
+delays don't hold back. The existing cached-session requirements still
+apply, and approval leaves `ssh_confirm` and item reprompts in effect.
+
+An approval can take longer than a server waits for a login: `sshd` closes
+a connection that hasn't authenticated after its `LoginGraceTime`, two
+minutes by default. A login that waits longer fails even once the approval
+unlocks the vault; run it again, or unlock first with
+`rbw unlock --device`.
+
+A connection that OpenSSH forwarded (`ssh -A`, which binds it as
+forwarded with `session-bind@openssh.com`) never starts a device approval:
+a host you log in to could otherwise send approval requests to your phone.
+Neither does a connection whose `session-bind@openssh.com` is malformed or
+badly signed, which OpenSSH never sends. Such a connection gets the usual
+unlock prompt instead, and the agent's log says why.
+`ssh-add` and `ssh-keygen` don't bind their connections, so an unbound
+connection can still ask. A relay of the agent's socket (socat, `ssh -R`
+onto the socket, a container's socket service) arrives unbound too, so
+whoever can reach a relayed socket can start a request: only enable this
+on an agent socket you trust. Run `rbw config unset ssh_unlock_with_device`
+to restore the default unlock prompt.
+
+### Unlocking any command with device approval
+
+```sh
+RBW_UNLOCK=device rbw get NAME
+```
+
+With `RBW_UNLOCK=device`, a command that finds the vault locked unlocks it
+with device approval, as `rbw unlock --device` does, then goes on: `get`,
+`code`, `list`, `search`, `item get` and every other command that needs an
+unlocked vault. This suits a program that runs one command for a password,
+with its stdin and stdout piped and no terminal for pinentry. The
+fingerprint and progress go to stderr; stdout holds only what the command
+prints, and nothing when it fails. A program must show stderr to the person
+as it comes, not once the command ends, so that they can compare the
+fingerprint before they approve. A program that only collects stderr can
+send it to the terminal instead, for example with `2>/dev/tty`.
+
+Before a command, `rbw` unlocks a locked vault with the first of these that
+applies:
+
+1. `RBW_SESSION`, which unlocks without asking anyone. If the session no
+   longer works, the command fails with `session_invalid` and doesn't fall
+   back to device approval.
+2. `RBW_UNLOCK=device`: device approval.
+3. `RBW_NONINTERACTIVE=1`: the command fails with `locked`.
+4. pinentry, for the master password.
+
+An unlocked vault needs none of them, and the command doesn't wait.
+`RBW_UNLOCK=device` waits for the approval even with
+`RBW_NONINTERACTIVE=1`, since the person answers on another device, not
+here: up to 15 minutes, until the request is approved, denied or canceled.
+Commands that wait at once share one request, and an unlock with the master
+password meanwhile lets them go on, as with `rbw unlock --device`.
+
+Device approval only unlocks; it can't log in. A profile that isn't logged
+in fails with `not_logged_in`, as without `RBW_UNLOCK`. Nor does it open
+[entries that ask for the master password again](#entries-that-ask-for-the-master-password-again):
+reading their closed values still asks through pinentry, or fails with
+`reprompt_required` under `RBW_NONINTERACTIVE`. The command fails
+with the codes of `rbw unlock --device`: `device_approval_denied`,
+`device_approval_expired`, `device_approval_canceled` (for example after
+`rbw lock`) and `device_approval_session_invalid`. Ending the command
+withdraws it from the request, which goes on while other commands wait for
+it. An empty `RBW_UNLOCK` is the same as none. Any other value makes every
+command that needs an unlocked vault fail with `invalid_input`, even when
+the vault is unlocked, so that a value a later release adds never quietly
+means pinentry.
 
 ### Session keys
 
@@ -255,9 +383,9 @@ After that, a command with the old key fails with `session_invalid`.
 `rbw config show` prints the profile's settings as JSON, and
 `rbw config set KEY VALUE` changes one. A change to `lock_timeout` (in
 seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
-`device_approval_poll_interval`, `touch_id_unlock` or `ssh_confirm` applies
-to a running agent at once, without locking the vault; any other change
-stops the agent.
+`device_approval_poll_interval`, `touch_id_unlock`, `ssh_confirm`,
+`ssh_confirm_ttl` or `ssh_unlock_with_device` applies to a running agent at
+once, without locking the vault; any other change stops the agent.
 
 ## Status
 
@@ -405,8 +533,14 @@ an identity's title and names, an SSH key's public key and fingerprint. Its
 notes, custom fields and password history stay closed too. With
 `RBW_NONINTERACTIVE`, reading a closed value fails with `reprompt_required`,
 and `rbw item list --secrets` lists the entry as `rbw item list` does; in a
-terminal, pinentry asks for the master password. Searches by name
-(`rbw search`, `rbw get NAME`) don't look into its notes and fields.
+terminal, pinentry asks for the master password. The same goes for
+`rbw get` (with `--field`, `--full`, `--raw` or `--clipboard` too),
+`rbw code`, `rbw history`, `rbw edit` and `rbw remove`: without the master
+password they fail and print nothing, rather than show the entry without
+its closed values. `rbw get --field` still reads what `rbw item list`
+shows without asking: a login's `username` and `uris`, a card's `brand`, an
+identity's `name`, an SSH key's `public_key` and `fingerprint`. Searches by
+name (`rbw search`, `rbw get NAME`) don't look into its notes and fields.
 
 Ask the person for the master password and pass it to
 `rbw item unlock ID --password-stdin`. The agent checks that it opens the
@@ -569,3 +703,44 @@ its service, so the vault locks.
   `socket`.
 
 The keys the agent serves are the vault's SSH key entries.
+
+With `ssh_confirm` on, the agent asks before each signature (Touch ID on
+macOS, a graphical pinentry elsewhere), and refuses the signature when the
+prompt can't be shown or isn't answered. The prompt says what the signature
+is for and lists the programs that asked.
+
+`ssh_confirm_ttl`, in seconds, lets an approval stand for that long, or
+until the vault locks, so that a program that signs over and over (a `git
+rebase` of signed commits, an agent that pushes) is asked once. `0`, the
+default, asks every time. An approval holds for the same key, the same
+target, and the programs the prompt listed and any they start. The target
+is:
+
+* for a login, the user and the server's host key, on a connection that
+  OpenSSH's `ssh` (8.9 or later) made and bound to that server with
+  `session-bind@openssh.com`;
+* for a signature by `ssh-keygen -Y sign`, which is how git signs, its
+  namespace (`git`, `file`, ...), when the program that connected is
+  `ssh-keygen`.
+
+The program that connected is matched by the kernel's name for it.
+Anything else, such as a login on a connection that isn't bound, or an
+agent forwarded with OpenSSH's own forwarding (`ssh -A`), which binds the
+connection as forwarded, is asked every time. A relay of the agent's
+socket, such as socat, `ssh -R` onto the socket or a container's socket
+service, passes on whatever the far end sends, including a binding that
+says it isn't forwarded, so the agent can't tell it from a local login. A
+login through a relay is kept only when the relay itself is `ssh`, as it is
+for `ssh -R`. The programs an approval covers stop
+below the nearest interactive shell, one started without `-c` or a script,
+and below a known terminal multiplexer, display server or compositor: a
+command run from a terminal is asked again in another terminal, while a
+script or an agent that runs `git` through `bash -c` is asked once. They
+are also only the programs the prompt lists: on macOS, where it isn't known
+how much of a long text the Touch ID dialog shows, it lists at most five,
+and a longer chain is covered only as far as it is listed. A connection
+belongs to the program that made it, which the agent notes (pid and start
+time) when it accepts the connection. If that program has exited by the
+time a signature needs its programs, or its pid has gone to another
+program, the request is asked about as coming from an unknown program, and
+is never covered.

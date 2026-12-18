@@ -434,6 +434,10 @@ def organizations(rbw, quiet, shared_id, server, email, password):
     check("generate --org --collection saves what it prints",
           len(generated) == 20 and rbw.run("get", "--org", "Family", "Family NAS",
                                           env=quiet).stdout.strip() == generated)
+    result = rbw.run("get", "--org", "Family", "Family NAS",
+                     env={**quiet, "RBW_UNLOCK": "device"})
+    check("RBW_UNLOCK=device reads an unlocked vault without approval",
+          result.stdout.strip() == generated and not result.stderr)
     failed = rbw.fails("generate", "--org", "Family", "--collection", "Nowhere", "20",
                        "Family TV", env=quiet, needle="Nowhere")
     check("generate with an unknown collection fails before printing or saving",
@@ -679,6 +683,43 @@ def reprompt_kinds(rbw, quiet, kinds):
           found.returncode == 0 and found.stdout == "", found.stderr)
 
 
+def reprompt_get(rbw, quiet, password, protected_id):
+    """rbw get and rbw code on an entry that asks for the master password
+    again: without it they fail and print nothing, and what rbw item list
+    shows still reads."""
+    scripted = {**quiet, "RBW_ERROR_FORMAT": "json"}
+    for args in (["get", "Bank"], ["get", "--field", "password", "Bank"],
+                 ["get", "--field", "totp", "Bank"], ["get", "--full", "Bank"],
+                 ["get", "--raw", "Bank"], ["get", "--clipboard", "Bank"],
+                 ["get", "--list-fields", "Bank"], ["code", "Bank"],
+                 ["get", "--field", "pin", "Protected card"],
+                 ["get", "Protected note"]):
+        result = rbw.run(*args, env=scripted, check=False)
+        error = json.loads(result.stderr.strip().splitlines()[-1]) if result.stderr.strip() else {}
+        check(f"rbw {' '.join(args)} needs the entry unlocked",
+              result.returncode != 0 and result.stdout == ""
+              and error.get("code") == "reprompt_required", f"{result.stdout!r} {result.stderr!r}")
+    # in a terminal pinentry asks, and this one fails
+    result = rbw.run("get", "Bank", check=False)
+    check("rbw get fails when pinentry gives no password",
+          result.returncode != 0 and result.stdout == "" and "pinentry" in result.stderr,
+          result.stderr)
+    for args, value in ((["get", "--field", "username", "Bank"], "me"),
+                        (["get", "--field", "brand", "Protected card"], "Visa"),
+                        (["get", "--field", "name", "Protected identity"], "Mx Alex Martin"),
+                        (["get", "--field", "public_key", "Protected ssh key"], "ssh-ed25519 AAAA")):
+        result = rbw.run(*args, env=quiet)
+        check(f"rbw {' '.join(args)} reads what rbw item list shows",
+              result.stdout == value + "\n" and result.stderr == "", result.stderr)
+    rbw.run("item", "unlock", protected_id, "--password-stdin", stdin=password, env=quiet)
+    check("rbw get reads it once it is open",
+          rbw.run("get", "Bank", env=quiet).stdout == "bank-password\n")
+    check("and so does rbw code",
+          len(rbw.run("code", "Bank", env=quiet).stdout.strip()) == 6)
+    rbw.run("lock")
+    rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+
+
 def reprompt(rbw, quiet, password, protected_id):
     """An entry that asks for the master password again."""
     listed = next(i for i in rbw.json("item", "list", env=quiet) if i["id"] == protected_id)
@@ -782,9 +823,10 @@ def totp(secret_b32, at=None):
     return f"{value % 1_000_000:06d}"
 
 
-def api(server, email, password):
-    """Logs in to the server's API; returns a function that calls it, and
-    the master password hash."""
+def api(server, email, password, device=None):
+    """Logs in to the server's API, as the device with that identifier or a
+    new one; returns a function that calls it, and the master password
+    hash."""
     import urllib.parse
     import uuid
 
@@ -800,18 +842,19 @@ def api(server, email, password):
     form = urllib.parse.urlencode({
         "grant_type": "password", "username": email, "password": master_hash,
         "scope": "api offline_access", "client_id": "cli", "deviceType": "8",
-        "deviceIdentifier": str(uuid.uuid4()), "deviceName": "embedded-host-sim",
+        "deviceIdentifier": device or str(uuid.uuid4()), "deviceName": "embedded-host-sim",
     }).encode()
     request = urllib.request.Request(server.rstrip("/") + "/identity/connect/token", data=form)
     with urllib.request.urlopen(request) as response:
         access_token = json.loads(response.read())["access_token"]
 
-    def call(path, body=None):
+    def call(path, body=None, method=None):
         request = urllib.request.Request(
             server.rstrip("/") + path,
             data=None if body is None else json.dumps(body).encode(),
             headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {access_token}"})
+                     "Authorization": f"Bearer {access_token}"},
+            method=method)
         with urllib.request.urlopen(request) as response:
             answer = response.read()
             return json.loads(answer) if answer else None
@@ -1152,6 +1195,7 @@ def scenario(server, password):
         listed = rbw.json("profiles", "--json", "--status", env={"RBW_PROFILE": "elsewhere"})
         check("also from another profile, through the profile's own agent",
               listed == expected, str(listed))
+        reprompt_get(rbw, quiet, password, protected_id)
         reprompt(rbw, quiet, password, protected_id)
         reprompt_kinds(rbw, quiet, protected)
         reprompt_attacks(rbw, quiet, password, protected_id, email)
@@ -1256,6 +1300,541 @@ def registering(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def approving_device(server, email, password):
+    """Another device of the account, which answers requests to log in with
+    a device; returns a function that lists the pending requests and one
+    that approves or denies one."""
+    import uuid
+
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    device = str(uuid.uuid4())
+    call, _ = api(server, email, password, device)
+    user_key = decrypt(*stretched_key(email, password),
+                       call("/api/accounts/profile")["key"])
+
+    def pending():
+        return [request for request in call("/api/auth-requests")["data"]
+                if request["requestApproved"] is None and not request["responseDate"]]
+
+    def answer(request, approve):
+        key = ""
+        if approve:
+            public_key = serialization.load_der_public_key(
+                base64.b64decode(request["publicKey"]))
+            key = "4." + b64(public_key.encrypt(user_key, padding.OAEP(
+                mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None)))
+        call(f"/api/auth-requests/{request['id']}", {
+            "key": key, "masterPasswordHash": None, "deviceIdentifier": device,
+            "requestApproved": approve}, method="PUT")
+
+    return pending, answer
+
+
+def unlock_device(rbw, env, args=("unlock", "--device")):
+    """Starts rbw unlock --device, or another command that unlocks with
+    device approval; returns it once it waits for approval, with the
+    fingerprint it shows on stderr."""
+    import re
+    import select
+
+    proc = subprocess.Popen(
+        [os.path.join(BIN, "rbw"), *args], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**rbw.env, **env})
+    shown = b""
+    deadline = time.time() + 60
+    while b"Waiting for approval" not in shown:
+        ready, _, _ = select.select([proc.stderr], [], [], max(0, deadline - time.time()))
+        chunk = os.read(proc.stderr.fileno(), 4096) if ready else b""
+        if not chunk:
+            proc.kill()
+            raise AssertionError(f"rbw {' '.join(args)} doesn't wait: {shown.decode()!r}")
+        shown += chunk
+    proc.shown = shown.decode()
+    return proc, re.search(r"fingerprint: (.+)", proc.shown).group(1)
+
+
+def outputs(proc):
+    """The exit status of a command that waited for approval, its stdout,
+    and its stderr."""
+    stdout, stderr = proc.communicate(timeout=60)
+    return proc.returncode, stdout.decode(), proc.shown + stderr.decode()
+
+
+def ended(proc):
+    """The exit status of an rbw unlock --device, and its output."""
+    status, stdout, stderr = outputs(proc)
+    return status, stdout + stderr
+
+
+def json_error(stderr):
+    """The code of the JSON error on the last line of stderr."""
+    lines = stderr.strip().splitlines()
+    try:
+        return json.loads(lines[-1])["code"] if lines else None
+    except ValueError:
+        return None
+
+
+def device_approval(server, password):
+    """rbw unlock --device: the requests that wait at once share one
+    approval, which ends once the vault is unlocked any way, and which a
+    change of an unrelated setting leaves going."""
+    email = f"scripting-device-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, email)
+    quiet = {"RBW_NONINTERACTIVE": "1", "RBW_ERROR_FORMAT": "json"}
+    procs = []
+
+    def waits():
+        proc, fingerprint = unlock_device(rbw, quiet)
+        procs.append(proc)
+        return proc, fingerprint
+
+    def unlocked():
+        return rbw.json("status", "--json")["status"] == "unlocked"
+
+    try:
+        rbw.run("config", "set", "device_approval_poll_interval", "1")
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        pending, answer = approving_device(server, email, password)
+
+        rbw.run("lock")
+        first, fingerprint = waits()
+        second, same = waits()
+        requests = pending()
+        check("two unlock --device at once share one request",
+              same == fingerprint and len(requests) == 1, f"{fingerprint} {same} {requests}")
+        answer(requests[0], True)
+        check("one approval unlocks both",
+              [ended(first)[0], ended(second)[0]] == [0, 0] and unlocked())
+
+        rbw.run("lock")
+        first, _ = waits()
+        second, _ = waits()
+        first.terminate()
+        first.wait()
+        time.sleep(3)
+        check("another unlock --device ending leaves the request",
+              second.poll() is None and len(pending()) == 1)
+        answer(pending()[0], True)
+        check("and its approval unlocks", ended(second)[0] == 0 and unlocked())
+
+        rbw.run("lock")
+        proc, _ = waits()
+        rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+        status, stderr = ended(proc)
+        check("unlocking with the password ends unlock --device successfully",
+              status == 0 and unlocked(), stderr)
+        for request in pending():
+            answer(request, False)
+
+        rbw.run("lock")
+        proc, _ = waits()
+        rbw.run("config", "set", "lock_timeout", "3600")
+        time.sleep(3)
+        check("config set lock_timeout leaves unlock --device waiting", proc.poll() is None)
+        answer(pending()[0], True)
+        status, stderr = ended(proc)
+        check("and its approval unlocks", status == 0 and unlocked(), stderr)
+
+        rbw.run("lock")
+        proc, _ = waits()
+        rbw.run("lock")
+        status, stderr = ended(proc)
+        check("rbw lock cancels unlock --device",
+              status != 0 and '"device_approval_canceled"' in stderr.strip().splitlines()[-1],
+              stderr)
+        for request in pending():
+            answer(request, False)
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def device_unlock(server, password):
+    """RBW_UNLOCK=device: a command that finds the vault locked waits for
+    device approval, with the fingerprint on stderr and only its value on
+    stdout, even with RBW_NONINTERACTIVE; RBW_SESSION comes first."""
+    email = f"scripting-unlock-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, email)
+    quiet = {"RBW_NONINTERACTIVE": "1", "RBW_ERROR_FORMAT": "json"}
+    device = {**quiet, "RBW_UNLOCK": "device"}
+    get = ("get", "Ratune")
+    procs = []
+
+    def waits(env=device):
+        proc, fingerprint = unlock_device(rbw, env, get)
+        procs.append(proc)
+        return proc, fingerprint
+
+    def unlocked():
+        return rbw.json("status", "--json")["status"] == "unlocked"
+
+    try:
+        check("RBW_UNLOCK=device can't log in",
+              rbw.error(*get, env=device)["code"] == "not_logged_in")
+        rbw.run("config", "set", "device_approval_poll_interval", "1")
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 1, "name": "Ratune", "notes": None,
+            "login": {"username": "someone", "password": "ratune-secret", "uris": []}}))
+        pending, answer = approving_device(server, email, password)
+        error = rbw.error(*get, env={"RBW_UNLOCK": "pinentry"})
+        check("an unknown RBW_UNLOCK fails", error["code"] == "invalid_input", str(error))
+
+        # as a program that runs one command for a password would, with
+        # pinentry failing if it were asked
+        rbw.run("lock")
+        proc, fingerprint = waits({"RBW_UNLOCK": "device"})
+        answer(pending()[0], True)
+        status, stdout, stderr = outputs(proc)
+        check("RBW_UNLOCK=device unlocks a locked vault for get, which prints only its value",
+              status == 0 and stdout == "ratune-secret\n" and unlocked()
+              and f"fingerprint: {fingerprint}" in stderr, f"{status} {stdout!r} {stderr!r}")
+
+        rbw.run("lock")
+        proc, _ = waits()
+        answer(pending()[0], False)
+        status, stdout, stderr = outputs(proc)
+        check("a denied approval fails get, with nothing on stdout",
+              status != 0 and stdout == "" and json_error(stderr) == "device_approval_denied",
+              f"{status} {stdout!r} {stderr!r}")
+
+        rbw.run("lock")
+        proc, _ = waits()
+        rbw.run("lock")
+        status, stdout, stderr = outputs(proc)
+        check("rbw lock cancels a get that waits for approval",
+              status != 0 and stdout == "" and json_error(stderr) == "device_approval_canceled",
+              f"{status} {stdout!r} {stderr!r}")
+        for request in pending():
+            answer(request, False)
+
+        rbw.run("lock")
+        first, fingerprint = waits()
+        second, same = waits()
+        requests = pending()
+        check("two locked get at once share one request",
+              same == fingerprint and len(requests) == 1, f"{fingerprint} {same} {requests}")
+        answer(requests[0], True)
+        results = [outputs(first), outputs(second)]
+        check("one approval answers both",
+              [result[:2] for result in results] == [(0, "ratune-secret\n")] * 2,
+              str(results))
+
+        session = rbw.run("unlock", "--password-stdin", "--session", stdin=password,
+                          env=quiet).stdout.strip().splitlines()[-1]
+        rbw.stop()
+        proc = subprocess.Popen(
+            [os.path.join(BIN, "rbw"), *get], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**rbw.env, **device, "RBW_SESSION": session})
+        procs.append(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+        check("RBW_SESSION comes before RBW_UNLOCK=device",
+              proc.returncode == 0 and stdout.decode() == "ratune-secret\n"
+              and not stderr and not pending(), f"{stdout!r} {stderr!r} {pending()}")
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def ssh_string(data):
+    """A string of the SSH wire format."""
+    return len(data).to_bytes(4, "big") + data
+
+
+def ssh_agent_answers(socket_path, *messages):
+    """Sends SSH agent messages on one connection; returns the type of each
+    answer."""
+    import socket
+
+    def read(sock, size):
+        data = b""
+        while len(data) < size:
+            chunk = sock.recv(size - len(data))
+            if not chunk:
+                raise AssertionError("the SSH agent hung up")
+            data += chunk
+        return data
+
+    answers = []
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(60)
+        sock.connect(socket_path)
+        for message in messages:
+            sock.sendall(ssh_string(message))
+            answer = read(sock, int.from_bytes(read(sock, 4), "big"))
+            answers.append(answer[0])
+    return answers
+
+
+def session_bind(forwarding):
+    """session-bind@openssh.com, as OpenSSH's ssh sends it for a connection
+    it forwards to another host (or uses to log in), signed by a host key."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    raw = key.public_key().public_bytes(serialization.Encoding.Raw,
+                                        serialization.PublicFormat.Raw)
+    session_id = secrets.token_bytes(32)
+    signature = ssh_string(b"ssh-ed25519") + ssh_string(key.sign(session_id))
+    return (bytes([27]) + ssh_string(b"session-bind@openssh.com")
+            + ssh_string(ssh_string(b"ssh-ed25519") + ssh_string(raw))
+            + ssh_string(session_id) + ssh_string(signature)
+            + bytes([1 if forwarding else 0]))
+
+
+def ssh_device_unlock(server, password):
+    """ssh_unlock_with_device: an SSH agent request on a locked vault waits
+    for device approval, shares it with other requests, and goes on once
+    the vault is unlocked any way; a forwarded or badly bound connection
+    never asks, and a denial, or a client that hangs up, holds off new
+    requests for a while."""
+    tools = ("ssh-add", "ssh-keygen", "script")
+    if not all(shutil.which(tool) for tool in tools):
+        print(f"skip SSH agent device unlock: needs {', '.join(tools)}")
+        return
+    email = f"scripting-ssh-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, email)
+    quiet = {"RBW_NONINTERACTIVE": "1", "RBW_ERROR_FORMAT": "json"}
+    procs = []
+
+    def unlocked():
+        return rbw.json("status", "--json")["status"] == "unlocked"
+
+    def ssh(*args, tty=False):
+        """Starts an OpenSSH tool on the agent; in a terminal of its own
+        with tty, whose output then comes on stdout."""
+        command = list(args)
+        if tty:
+            command = ["script", "-qfec", " ".join(args), "/dev/null"]
+        proc = subprocess.Popen(command, env={**rbw.env, "SSH_AUTH_SOCK": socket_path},
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        procs.append(proc)
+        return proc
+
+    def waiting(count=1):
+        """The requests the approving device sees, once there are `count`."""
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            requests = pending()
+            if len(requests) >= count:
+                return requests
+            time.sleep(0.5)
+        raise AssertionError(f"no device approval request after 30 seconds: {pending()}")
+
+    def done(proc):
+        """Its exit status and output, with line ends as they came."""
+        stdout, stderr = proc.communicate(timeout=60)
+        return proc.returncode, stdout.decode(), stderr.decode()
+
+    def approval(*args):
+        return subprocess.Popen([os.path.join(BIN, "rbw"), "ssh-agent", "approval", *args],
+                                env={**rbw.env, **quiet}, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def settle():
+        """Denies what the agent no longer waits for."""
+        for request in pending():
+            answer(request, False)
+
+    try:
+        rbw.run("config", "set", "device_approval_poll_interval", "1")
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 5, "name": "Laptop", "sshKey": {"privateKey": SSH_PRIVATE_KEY}}))
+        rbw.run("sync", env=quiet)
+        check("rbw config show has ssh_unlock_with_device when it is off",
+              rbw.json("config", "show")["ssh_unlock_with_device"] is False)
+        rbw.run("config", "set", "ssh_unlock_with_device", "true")
+        check("and when it is on", rbw.json("config", "show")["ssh_unlock_with_device"] is True)
+        socket_path = rbw.run("ssh-agent", "socket").stdout.strip()
+        pending, answer = approving_device(server, email, password)
+        public_key = os.path.join(home, "key.pub")
+        message = os.path.join(home, "message")
+        with open(message, "w") as f:
+            f.write("signed\n")
+
+        # listing keys from a terminal, with the fingerprint shown there
+        # and to rbw ssh-agent approval
+        rbw.run("lock")
+        proc = ssh("ssh-add", "-L", tty=True)
+        requests = waiting()
+        plain = approval()
+        fingerprint = plain.communicate(timeout=70)[0].strip()
+        shown = approval("--json")
+        shown = json.loads(shown.communicate(timeout=70)[0])
+        check("rbw ssh-agent approval prints the fingerprint of the request ssh-add waits for",
+              plain.returncode == 0 and len(fingerprint.split("-")) == 5
+              and len(fingerprint.splitlines()) == 1, repr(fingerprint))
+        check("and with --json, the program that asked",
+              shown["fingerprint"] == fingerprint and "ssh-add" in shown["program"], str(shown))
+        answer(requests[0], True)
+        status, stdout, stderr = done(proc)
+        check("an approval lets ssh-add list the key, and unlocks",
+              status == 0 and "ssh-ed25519 " in stdout and unlocked(), f"{status} {stderr!r}")
+        # the terminal turns each line feed into CRLF on the way out
+        written = stdout.replace("\r\n", "\n")
+        check("the requesting terminal shows the fingerprint and who asked, in CRLF lines",
+              f"Device approval fingerprint: {fingerprint}\r\n" in written
+              and "ssh-add" in written.split("Device approval")[0], repr(stdout))
+        with open(public_key, "w") as f:
+            f.write(next(line for line in stdout.splitlines()
+                         if line.startswith("ssh-ed25519 ")) + "\n")
+
+        # signing, as git does
+        rbw.run("lock")
+        proc = ssh("ssh-keygen", "-Y", "sign", "-n", "git", "-f", public_key, message)
+        answer(waiting()[0], True)
+        status, _, stderr = done(proc)
+        check("an approval lets ssh-keygen -Y sign sign",
+              status == 0 and os.path.exists(message + ".sig") and unlocked(), stderr)
+
+        # two requests at once
+        rbw.run("lock")
+        first = ssh("ssh-add", "-L")
+        waiting()
+        second = ssh("ssh-add", "-L")
+        time.sleep(2)
+        requests = pending()
+        check("two SSH requests at once share one approval request",
+              len(requests) == 1 and second.poll() is None, str(requests))
+        answer(requests[0], True)
+        check("and one approval lets both go on",
+              [done(first)[0], done(second)[0]] == [0, 0] and unlocked())
+
+        # the client hangs up, then the stale request is approved
+        rbw.run("lock")
+        proc = ssh("ssh-add", "-L")
+        requests = waiting()
+        proc.kill()
+        proc.wait()
+        time.sleep(2)
+        answer(requests[0], True)
+        time.sleep(3)
+        check("approving after the SSH client hung up doesn't unlock", not unlocked())
+        # a program that gives up and tries again would add a request to
+        # the approving device each time
+        started = time.time()
+        proc = ssh("ssh-add", "-L")
+        status, _, stderr = done(proc)
+        check("right after a client hung up, an SSH request fails at once, without a new request",
+              status != 0 and time.time() - started < 10 and not pending(), stderr)
+        proc, _ = unlock_device(rbw, quiet)
+        procs.append(proc)
+        answer(waiting()[0], True)
+        check("but rbw unlock --device still asks", ended(proc)[0] == 0 and unlocked())
+        rbw.run("lock")
+
+        # rbw lock while a request waits
+        proc = ssh("ssh-add", "-L")
+        requests = waiting()
+        rbw.run("lock")
+        status, _, _ = done(proc)
+        answer(requests[0], True)
+        time.sleep(3)
+        check("rbw lock fails the SSH request that waits, and its approval no longer unlocks",
+              status != 0 and not unlocked())
+
+        # the vault unlocked with the password meanwhile
+        proc = ssh("ssh-add", "-L")
+        waiting()
+        rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+        status, stdout, stderr = done(proc)
+        check("unlocking with the password lets the SSH request that waits go on",
+              status == 0 and "ssh-ed25519 " in stdout, f"{status} {stderr!r}")
+        settle()
+
+        # a setting that applies at once
+        rbw.run("lock")
+        proc = ssh("ssh-add", "-L")
+        requests = waiting()
+        rbw.run("config", "set", "lock_timeout", "3600")
+        time.sleep(3)
+        check("config set lock_timeout leaves the SSH request waiting", proc.poll() is None)
+        answer(requests[0], True)
+        status, _, stderr = done(proc)
+        check("and its approval lets it go on", status == 0 and unlocked(), stderr)
+
+        # the setting turned off
+        rbw.run("lock")
+        proc = ssh("ssh-add", "-L")
+        waiting()
+        rbw.run("config", "set", "ssh_unlock_with_device", "false")
+        status, _, _ = done(proc)
+        check("turning ssh_unlock_with_device off fails the SSH request that waits",
+              status != 0 and not unlocked())
+        settle()
+        proc = ssh("ssh-add", "-L")
+        status, _, _ = done(proc)
+        check("and with it off, a request asks the unlock prompt, not the device",
+              status != 0 and not pending())
+        rbw.run("config", "set", "ssh_unlock_with_device", "true")
+
+        # a connection OpenSSH forwarded to another host
+        answers = ssh_agent_answers(socket_path, session_bind(True), bytes([11]))
+        time.sleep(2)
+        check("a forwarded connection never asks for device approval",
+              answers == [6, 5] and not pending() and not unlocked(), str(answers))
+        logs = [os.path.join(root, "agent.err") for root, _, files in os.walk(home)
+                if "agent.err" in files]
+        check("and the agent's log says so",
+              any("forwarded SSH agent connection" in open(log).read() for log in logs))
+        # the signature's last bytes zeroed, before the forwarding flag
+        badly_signed = session_bind(False)[:-10] + bytes(10)
+        answers = ssh_agent_answers(socket_path, badly_signed, bytes([11]))
+        time.sleep(2)
+        check("nor does a connection with a badly signed session-bind",
+              answers == [5, 5] and not pending() and not unlocked(), str(answers))
+
+        # a denial, after which SSH requests start none for a while
+        proc = ssh("ssh-add", "-L")
+        answer(waiting()[0], False)
+        status, _, _ = done(proc)
+        check("a denial fails the SSH request", status != 0 and not unlocked())
+        nothing = approval()
+        started = time.time()
+        proc = ssh("ssh-add", "-L")
+        status, _, _ = done(proc)
+        check("right after a denial, an SSH request fails at once, without a new request",
+              status != 0 and time.time() - started < 10 and not pending())
+        proc, _ = unlock_device(rbw, quiet)
+        procs.append(proc)
+        answer(waiting()[0], True)
+        check("but rbw unlock --device still asks", ended(proc)[0] == 0 and unlocked())
+        stdout, stderr = nothing.communicate(timeout=70)
+        check("rbw ssh-agent approval fails with ssh_approval_not_pending when nothing waits",
+              nothing.returncode == 1 and stdout == ""
+              and json_error(stderr) == "ssh_approval_not_pending"
+              and time.time() - started > 50, stderr)
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def wrong_server(server, password):
     """A server address that leads to no Bitwarden server."""
     home = tempfile.mkdtemp(prefix="rbw-scripting-")
@@ -1290,6 +1869,9 @@ def main():
         two_step(args.server, args.password)
         security_key(args.server, args.password)
         registering(args.server, args.password)
+        device_approval(args.server, args.password)
+        device_unlock(args.server, args.password)
+        ssh_device_unlock(args.server, args.password)
         wrong_server(args.server, args.password)
     except AssertionError as e:
         print(f"FAIL {e}")
