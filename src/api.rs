@@ -368,7 +368,12 @@ struct ConnectErrorRes {
     error_description: Option<String>,
     #[serde(rename = "ErrorModel", alias = "errorModel")]
     error_model: Option<ConnectErrorResErrorModel>,
-    #[serde(rename = "TwoFactorProviders", alias = "twoFactorProviders")]
+    #[serde(
+        default,
+        rename = "TwoFactorProviders",
+        alias = "twoFactorProviders",
+        deserialize_with = "known_two_factor_providers"
+    )]
     two_factor_providers: Option<Vec<TwoFactorProviderType>>,
     #[serde(rename = "TwoFactorProviders2", alias = "twoFactorProviders2")]
     two_factor_providers2:
@@ -378,6 +383,24 @@ struct ConnectErrorRes {
         alias = "ssoEmail2faSessionToken"
     )]
     sso_email_2fa_session_token: Option<String>,
+}
+
+// The providers of the list that rbw knows. A server may offer one it
+// doesn't, which is no reason to fail the login: the others still work.
+fn known_two_factor_providers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<TwoFactorProviderType>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let providers: Option<Vec<serde_json::Value>> =
+        serde::Deserialize::deserialize(deserializer)?;
+    Ok(providers.map(|providers| {
+        providers
+            .into_iter()
+            .filter_map(|provider| serde_json::from_value(provider).ok())
+            .collect()
+    }))
 }
 
 impl ConnectErrorRes {
@@ -4059,6 +4082,30 @@ mod tests {
         assert_eq!(
             webauthn["challenge"],
             "Pf_UKhLrSTdIlWvFUIcATXd_p2d5CuZKYa2jJzE8M4c"
+        );
+    }
+
+    #[test]
+    fn a_two_step_method_rbw_does_not_know_leaves_the_others() {
+        let response: ConnectErrorRes =
+            serde_json::from_value(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "Two factor required.",
+                "TwoFactorProviders": ["0", "42", 1],
+                "TwoFactorProviders2": { "0": null, "42": null, "1": null },
+            }))
+            .unwrap();
+        let Error::TwoFactorRequired { providers, .. } =
+            classify_login_error(&response, 400)
+        else {
+            panic!("not a two-step login")
+        };
+        assert_eq!(
+            providers,
+            [
+                TwoFactorProviderType::Authenticator,
+                TwoFactorProviderType::Email
+            ]
         );
     }
 
