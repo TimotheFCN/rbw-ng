@@ -972,7 +972,9 @@ pub fn tokens(db: &rbw::db::Db) -> anyhow::Result<(String, String)> {
     Ok((access_token, refresh_token))
 }
 
-fn check_writable(entry: &rbw::db::Entry) -> anyhow::Result<()> {
+// Before anything is asked of the person or the server: the server would
+// refuse, with an error that doesn't say why.
+pub fn check_writable(entry: &rbw::db::Entry) -> anyhow::Result<()> {
     if entry.read_only {
         return Err(coded(
             ErrorCode::Forbidden,

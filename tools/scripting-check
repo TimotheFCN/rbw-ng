@@ -516,6 +516,11 @@ def member(server, password):
                             "nor taken out of a read-only collection")):
             error = rbw.error(*args)
             check(f"{what}", error["code"] == "forbidden", str(error))
+        # by name too, without asking the server
+        error = rbw.error("edit", "Old note", stdin="new\n")
+        check("nor edited by name", error["code"] == "forbidden", str(error))
+        error = rbw.error("remove", "Old note")
+        check("nor removed by name", error["code"] == "forbidden", str(error))
 
         note = {"type": 2, "name": "Team note", "notes": "hello", "secureNote": {"type": 0},
                 "organizationId": org_id}

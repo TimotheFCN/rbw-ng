@@ -2198,6 +2198,7 @@ pub fn edit(
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
     // before the editor opens, so that what the person types isn't lost
+    crate::items::check_writable(&entry)?;
     require_revision_date(entry.revision_date.as_deref())?;
 
     let (edited, typed) = if let Some(field) = field {
@@ -3150,6 +3151,7 @@ pub fn remove(
     let scope = scope(&db, org, collection, ignore_case)?;
     let (entry, _) =
         find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
+    crate::items::check_writable(&entry)?;
 
     let written =
         rbw::actions::remove(access_token, refresh_token, &entry.id)?;
