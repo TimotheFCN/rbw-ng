@@ -231,23 +231,43 @@ async fn ssh_stops(socket: &OwnedFd, state: &Arc<Mutex<State>>) {
     }
 }
 
-// Resolves once the SSH client hung up.
+// Resolves once the SSH client hung up, as soon as it does.
+#[cfg(not(target_os = "macos"))]
 async fn ssh_closed(socket: &OwnedFd) {
-    while !ssh_socket_closed(socket) {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    use tokio::io::{unix::AsyncFd, Interest};
+
+    // A copy of the socket, watched for readiness alone: the agent protocol
+    // owns reads, and a queued request must stay in the socket. A queued
+    // request makes it readable; the hangup comes as another event.
+    let registered = socket.try_clone().and_then(|socket| {
+        // SAFETY: the OwnedFd owns its descriptor, and closes it only once
+        // the AsyncFd is dropped.
+        unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }
+            .map_err(|error| error.into_parts().1)
+    });
+    let socket = match registered {
+        Ok(socket) => socket,
+        Err(error) => {
+            log::warn!("could not watch an SSH agent connection: {error}");
+            return;
+        }
+    };
+    loop {
+        let Ok(mut ready) = socket.readable().await else {
+            return;
+        };
+        if ready.ready().is_read_closed() || ready.ready().is_error() {
+            return;
+        }
+        ready.clear_ready();
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn ssh_socket_closed(socket: &OwnedFd) -> bool {
-    use rustix::event::{poll, PollFd, PollFlags, Timespec};
-
-    // The agent protocol owns reads; a queued request must stay in its socket.
-    let mut fds = [PollFd::new(socket, PollFlags::empty())];
-    match poll(&mut fds, Some(&Timespec::default())) {
-        Ok(count) => count != 0,
-        Err(rustix::io::Errno::INTR) => false,
-        Err(_) => true,
+// Resolves once the SSH client hung up.
+#[cfg(target_os = "macos")]
+async fn ssh_closed(socket: &OwnedFd) {
+    while !ssh_socket_closed(socket) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -1280,7 +1300,12 @@ mod tests {
         let (mut cli, mut agent) = tokio::net::UnixStream::pair().unwrap();
         let socket = agent.as_fd().try_clone_to_owned().unwrap();
         cli.write_all(b"queued request").await.unwrap();
-        assert!(!ssh_socket_closed(&socket));
+        assert!(tokio::time::timeout(
+            Duration::from_millis(500),
+            ssh_closed(&socket)
+        )
+        .await
+        .is_err());
         drop(cli);
         tokio::time::timeout(Duration::from_secs(2), ssh_closed(&socket))
             .await
