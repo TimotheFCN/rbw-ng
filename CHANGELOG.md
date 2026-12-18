@@ -149,10 +149,6 @@
   account encryption, which every account created since November 2026
   has, from older clients, and answered "Please update your app to
   continue using Bitwarden" (RoryCL, #35).
-  continue using Bitwarden". Such an account still can't be read: logging
-  in, unlocking or syncing it now fails with a message that says so, and
-  with the `unsupported` error code, instead of "unimplemented cipherstring
-  type: 7" or a JSON error (RoryCL, #35).
 * `rbw get` on an entry that asks for the master password again printed
   nothing and exited 0, with or without `RBW_NONINTERACTIVE`, so a program
   read an empty password as a success; `rbw code` failed with `other`. Like
