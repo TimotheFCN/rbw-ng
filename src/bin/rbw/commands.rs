@@ -4287,7 +4287,21 @@ pub fn seal_entry(
     if db.account_keys.is_none() && !was_sealed {
         return Ok(None);
     }
-    let sealed = crate::actions::seal_entry(entry)?;
+    let editing = !entry.id.is_empty();
+    let sealed = crate::actions::seal_entry(entry).map_err(|e| {
+        // the agent's copy of the entry, or the values rbw read of it, are
+        // older than the vault the agent synced since: the entry changed
+        // on the server, as the server would have said on writing it
+        if editing
+            && rbw::error::code(&e) == rbw::protocol::ErrorCode::StaleValue
+        {
+            log::debug!("{e:#}");
+            anyhow::Error::new(rbw::error::Error::CipherOutOfDate)
+                .context("the agent synced a newer version of the entry")
+        } else {
+            e
+        }
+    })?;
     // its values are those of a view, which only the agent can read
     if was_sealed && sealed.is_none() {
         return Err(anyhow::anyhow!("the agent didn't encrypt the entry"));

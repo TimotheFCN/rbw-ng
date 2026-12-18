@@ -382,6 +382,11 @@ pub enum ErrorCode {
     // the entry asks for the master password again before its secrets are
     // shown, and wasn't unlocked with rbw item unlock
     RepromptRequired,
+    // the value isn't one of the vault as the agent last synced it, such
+    // as one read from the local copy of the vault just before a sync
+    // changed its entry, or an older copy of one: read the local copy
+    // again. The agent never decrypts such a value, master password or not.
+    StaleValue,
     // no such entry, folder or field
     NotFound,
     // the entry changed on the server since the last sync

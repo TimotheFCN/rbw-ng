@@ -5,8 +5,8 @@
 const ENTRY_UNLOCK_IDLE: std::time::Duration =
     std::time::Duration::from_secs(120);
 
-// How long a value the agent encrypted can be sealed into an item without
-// the master password (see Minted). rbw seals an entry right after it
+// How long a value the agent encrypted can be sealed into an item (see
+// Minted). rbw seals an entry right after it
 // encrypts its values.
 const MINTED_FOR: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -48,7 +48,9 @@ impl LastUse {
 // nothing; Decrypt and DecryptMany don't take them. A value counts until
 // an item is sealed with it, until a sync finds it in the vault, which then
 // says whether it needs the master password, or for a few minutes, and
-// none once the vault locks.
+// none once the vault locks. That a value counts once only bounds what a
+// caller that wrote an entry leaves behind; it stops no program, which can
+// have the agent encrypt the value again.
 #[derive(Default)]
 pub struct Minted {
     values: std::collections::HashMap<[u8; 32], LastUse>,
@@ -59,7 +61,11 @@ impl Minted {
         self.values.retain(|_, made| !made.older_than(MINTED_FOR));
         if self.values.len() >= MINTED_MAX {
             // the oldest goes, so that a program that has many values
-            // encrypted doesn't keep rbw's from counting
+            // encrypted doesn't keep rbw's from counting. A program that
+            // has as many encrypted in a burst can push out those of an
+            // rbw add between its Encrypt and its SealEntry, which then
+            // fails with stale_value and writes nothing; the program gains
+            // nothing it couldn't have by stopping rbw.
             if let Some(oldest) = self
                 .values
                 .iter()
@@ -333,6 +339,43 @@ pub fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 impl Drop for ServiceSocket {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+impl State {
+    // An agent unlocked with these keys, that knows nothing of the vault
+    // yet.
+    pub fn unlocked_for_test(keys: rbw::locked::Keys) -> Self {
+        let (timeout, _) = crate::timeout::Timeout::new();
+        let (sync_timeout, _) = crate::timeout::Timeout::new();
+        Self {
+            priv_key: Some(keys),
+            org_keys: Some(std::collections::HashMap::new()),
+            security_version: 1,
+            views: Some(crate::views::Views::new()),
+            timeout,
+            timeout_duration: std::time::Duration::from_secs(3600),
+            sync_timeout,
+            sync_timeout_duration: std::time::Duration::ZERO,
+            notifications_handler: crate::notifications::Handler::new(),
+            known: None,
+            minted: Minted::default(),
+            unlocked_entries: std::collections::HashMap::new(),
+            unlock_lock: std::sync::Arc::default(),
+            device_approval_lock: std::sync::Arc::default(),
+            device_approval_revoked: tokio::sync::watch::Sender::new(()),
+            sync_flight: std::sync::Arc::default(),
+            #[cfg(target_os = "macos")]
+            touch_id_unlock: false,
+            ssh_confirm: false,
+            service_socket: None,
+            #[cfg(target_os = "macos")]
+            biometric_unlock: None,
+            last_environment: rbw::protocol::Environment::new(None, vec![]),
+            #[cfg(feature = "clipboard")]
+            clipboard: None,
+        }
     }
 }
 

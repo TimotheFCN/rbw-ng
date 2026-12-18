@@ -580,13 +580,15 @@ def member(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def agent(rbw, action):
+def agent(rbw, action, interactive=False):
     """One request to the profile's agent, as any program of the user can
-    send it."""
+    send it: with RBW_NONINTERACTIVE, or as from a terminal, where the agent
+    would run the profile's pinentry, which fails."""
     import socket
 
+    env_vars = [] if interactive else [[b64(b"RBW_NONINTERACTIVE"), b64(b"1")]]
     request = {"tty": None, "action": action, "environment": {
-        "tty": None, "env_vars": [[b64(b"RBW_NONINTERACTIVE"), b64(b"1")]]}}
+        "tty": None, "env_vars": env_vars}}
     with socket.socket(socket.AF_UNIX) as sock:
         sock.connect(os.path.join(rbw.env["XDG_RUNTIME_DIR"], "rbw-scripting-check", "socket"))
         sock.sendall(json.dumps(request).encode() + b"\n")
@@ -605,6 +607,26 @@ def local_vault(rbw):
 def save_local_vault(path, db):
     with open(path, "w") as file:
         json.dump(db, file)
+
+
+def local_entry(db, entry_id):
+    return next(entry for entry in db["entries"] if entry["id"] == entry_id)
+
+
+def opened(rbw, entry):
+    """The entry, or the view of it that the agent hands out when it is
+    sealed."""
+    if not entry.get("blob"):
+        return entry
+    return agent(rbw, {"type": "OpenEntries", "entries": [entry]})["entries"][0]["Ok"]
+
+
+def decrypt_value(rbw, entry, cipherstring, interactive=False):
+    return agent(rbw, {"type": "Decrypt", "cipherstring": cipherstring,
+                       "entry_key": entry["key"], "org_id": entry["org_id"]}, interactive)
+
+
+STALE = {"code": "stale_value"}
 
 
 def reprompt_attacks(rbw, quiet, password, protected_id, email):
@@ -669,41 +691,163 @@ def reprompt_older_copies(rbw, quiet, password, protected_id):
     """An older copy of an entry that asks for the master password again,
     from before the entry was saved again with the same secrets, as a
     backup of the local copy of the vault keeps it: the agent can't place
-    it in the vault, and asks for the master password before it decrypts
-    any of it."""
-    def opened(entry):
-        """The entry, or the view of it that the agent hands out when it is
-        sealed."""
-        if not entry.get("blob"):
-            return entry
-        return agent(rbw, {"type": "OpenEntries", "entries": [entry]})["entries"][0]["Ok"]
-
-    def decrypt(entry, cipherstring):
-        return agent(rbw, {"type": "Decrypt", "cipherstring": cipherstring,
-                           "entry_key": entry["key"], "org_id": entry["org_id"]})
-
+    it in the vault, and decrypts none of it, master password or not."""
     _, db = local_vault(rbw)
-    older = opened(next(entry for entry in db["entries"] if entry["id"] == protected_id))
+    older = opened(rbw, local_entry(db, protected_id))
     rbw.run("item", "unlock", protected_id, "--password-stdin", stdin=password, env=quiet)
     item = rbw.json("item", "get", protected_id, env=quiet)
     rbw.run("item", "edit", protected_id, env=quiet, stdin=json.dumps(item))
     _, db = local_vault(rbw)
-    current = opened(next(entry for entry in db["entries"] if entry["id"] == protected_id))
+    current = opened(rbw, local_entry(db, protected_id))
     check("saving it again keeps its secrets, encrypted anew",
           rbw.json("item", "get", protected_id, env=quiet)["login"] == item["login"]
           and older["data"]["Login"]["totp"] != current["data"]["Login"]["totp"])
 
-    answer = decrypt(older, older["data"]["Login"]["totp"])
-    check("an older copy of a protected value needs the master password, though it opens "
-          "the same and the entry is open",
-          answer.get("code") == {"code": "reprompt_required"}, str(answer))
-    answer = decrypt(older, older["name"])
-    check("so does an older copy of what the entry shows",
-          answer.get("code") == {"code": "reprompt_required"}, str(answer))
-    answer = decrypt(current, current["name"])
+    for interactive in (False, True):
+        answer = decrypt_value(rbw, older, older["data"]["Login"]["totp"], interactive)
+        check("an older copy of a protected value doesn't open, though it opens the same and "
+              "the entry is open" + (", nor from a terminal" if interactive else ""),
+              answer.get("code") == STALE, str(answer))
+    answer = decrypt_value(rbw, older, older["name"])
+    check("nor an older copy of what the entry shows",
+          answer.get("code") == STALE, str(answer))
+    answer = decrypt_value(rbw, current, current["name"])
     check("which opens as it is now", answer.get("plaintext") == item["name"], str(answer))
     rbw.run("lock")
     rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+
+
+def stale_reads(rbw, quiet, entry_id):
+    """A program that read the local copy of the vault just before a sync
+    changed an entry, as rbw itself can: the agent refuses the values it
+    read as stale, with or without a terminal, and rbw reads the local copy
+    again. Returns the local copy from before the change."""
+    path, before = local_vault(rbw)
+    older = opened(rbw, local_entry(before, entry_id))
+    item = rbw.json("item", "get", entry_id, env=quiet)
+    item["notes"] = "changed while read"
+    rbw.run("item", "edit", entry_id, env=quiet, stdin=json.dumps(item))
+
+    for interactive in (False, True):
+        answer = decrypt_value(rbw, older, older["name"], interactive)
+        check("a value read before a sync changed its entry is stale"
+              + (", from a terminal too, without asking" if interactive else ""),
+              answer.get("code") == STALE, str(answer))
+    answer = agent(rbw, {"type": "DecryptMany", "items": [{
+        "cipherstring": older["name"], "entry_key": older["key"], "org_id": older["org_id"]}]})
+    check("and among several", answer["plaintexts"][0]["Err"]["code"] == STALE, str(answer))
+
+    # rbw itself reading the local copy as it was before that sync
+    save_local_vault(path, before)
+    got = rbw.json("item", "get", entry_id, env=quiet)
+    check("item get reads the local copy again, after a sync, and shows the entry as it "
+          "is now", got["notes"] == "changed while read", str(got)[:200])
+    save_local_vault(path, before)
+    listed = {i["id"]: i for i in rbw.json("item", "list", "--secrets", env=quiet)}
+    check("so does item list", listed[entry_id]["notes"] == "changed while read")
+    save_local_vault(path, before)
+    check("and rbw get", rbw.run("get", "--field", "notes", entry_id, env=quiet).stdout
+          == "changed while read\n")
+    return before
+
+
+def minted_values(rbw, template=None):
+    """Values that rbw has the agent encrypt for an entry it writes: not in
+    the vault yet, so the agent decrypts them for no one, and seals them
+    into an item once (V2 accounts, with a template entry)."""
+    def encrypted(text):
+        return agent(rbw, {"type": "Encrypt", "plaintext": text, "entry_key": None,
+                           "org_id": None})["cipherstring"]
+
+    value = encrypted("just encrypted")
+    for interactive in (False, True):
+        answer = agent(rbw, {"type": "Decrypt", "cipherstring": value, "entry_key": None,
+                             "org_id": None}, interactive)
+        check("Decrypt refuses a value the agent just encrypted"
+              + (", from a terminal too" if interactive else ""),
+              answer.get("code") == STALE, str(answer))
+    answer = agent(rbw, {"type": "DecryptMany", "items": [
+        {"cipherstring": value, "entry_key": None, "org_id": None}]})
+    check("and so does DecryptMany", answer["plaintexts"][0]["Err"]["code"] == STALE,
+          str(answer))
+    if template is None:
+        return
+    entry = new_entry(template, encrypted)
+    answer = agent(rbw, {"type": "SealEntry", "entry": entry})
+    check("SealEntry seals a new entry of values the agent just encrypted",
+          answer.get("type") == "Sealed" and answer["sealed"] is not None, str(answer)[:200])
+    answer = agent(rbw, {"type": "SealEntry", "entry": entry})
+    check("once", answer.get("code") == STALE, str(answer))
+
+
+def new_entry(template, encrypted, entry_id=""):
+    """An entry as rbw sends it to SealEntry, of values the agent just
+    encrypted."""
+    return {**template, "id": entry_id, "org_id": None, "collection_ids": [], "folder": None,
+            "folder_id": None, "name": encrypted("New"), "key": None, "blob": None,
+            "data": {"Login": {"username": None, "password": encrypted("new password"),
+                               "totp": None, "uris": []}},
+            "fields": [], "notes": None, "history": [], "master_password_reprompt": 0}
+
+
+def v2_seal_over(rbw, before, entry_id, bank_id):
+    """SealEntry writes over the entry as the agent's local copy has it,
+    which another program can swap for an older copy of the entry or for
+    another entry's."""
+    path, db = local_vault(rbw)
+    current = local_entry(db, entry_id)
+
+    def seal_over(base):
+        swapped = json.loads(json.dumps(db))
+        swapped["entries"] = [base if entry["id"] == entry_id else entry
+                              for entry in swapped["entries"]]
+        save_local_vault(path, swapped)
+        try:
+            encrypted = lambda text: agent(rbw, {  # noqa: E731
+                "type": "Encrypt", "plaintext": text, "entry_key": None,
+                "org_id": None})["cipherstring"]
+            return agent(rbw, {"type": "SealEntry",
+                               "entry": new_entry(current, encrypted, entry_id)})
+        finally:
+            save_local_vault(path, db)
+
+    answer = seal_over(current)
+    check("SealEntry writes over the entry as the agent synced it",
+          answer.get("type") == "Sealed", str(answer)[:200])
+    answer = seal_over({**local_entry(before, entry_id)})
+    check("but not over an older copy of it", answer.get("code") == STALE, str(answer))
+    answer = seal_over({**current, "blob": local_entry(db, bank_id)["blob"]})
+    check("nor over another entry's sealed item, which reprompt keeps closed",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
+
+
+def untrusted_local_copies(rbw, quiet, password, before, entry_id):
+    """An agent started on a local copy of the vault that doesn't carry its
+    MAC of what it holds syncs before it decrypts anything."""
+    def without_mac(db):
+        del db["known_mac"]
+
+    def with_older_entry(db):
+        db["entries"] = [local_entry(before, entry_id) if entry["id"] == entry_id else entry
+                         for entry in db["entries"]]
+
+    for what, edit in (("without its MAC (as older versions write it)", without_mac),
+                       ("with an older copy of an entry", with_older_entry)):
+        rbw.stop()
+        path, db = local_vault(rbw)
+        synced = db["last_sync"]
+        current = local_entry(db, entry_id)
+        edit(db)
+        save_local_vault(path, db)
+        time.sleep(1)
+        rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+        check("unlocking doesn't sync", rbw.json("status", "--json")["lastSync"] == synced)
+        answer = agent(rbw, {"type": "OpenEntries", "entries": [current]})
+        view = answer["entries"][0]["Ok"]
+        answer = decrypt_value(rbw, view, view["name"])
+        check(f"an agent started on a local copy {what} syncs before it decrypts",
+              "plaintext" in answer and rbw.json("status", "--json")["lastSync"] != synced,
+              str(answer))
 
 
 def reprompt_kinds(rbw, quiet, kinds):
@@ -1538,6 +1682,9 @@ def scenario(server, password):
         reprompt_kinds(rbw, quiet, protected)
         reprompt_attacks(rbw, quiet, password, protected_id, email)
         reprompt_older_copies(rbw, quiet, password, protected_id)
+        before = stale_reads(rbw, quiet, item_id)
+        untrusted_local_copies(rbw, quiet, password, before, item_id)
+        minted_values(rbw)
         rbw.run("purge")
         check("purge signs out", rbw.json("status", "--json")["status"] == "unauthenticated")
         check("purge removes the session",
@@ -1915,6 +2062,11 @@ def scenario_v2(server, password):
         v2_reprompt_attacks(rbw, quiet, password, user_key, ids["Bank"],
                             ids["Account key login"])
         reprompt_older_copies(rbw, quiet, password, ids["Bank"])
+        before = stale_reads(rbw, quiet, ids["Account key login"])
+        _, db = local_vault(rbw)
+        minted_values(rbw, local_entry(db, ids["Account key login"]))
+        v2_seal_over(rbw, before, ids["Account key login"], ids["Bank"])
+        untrusted_local_copies(rbw, quiet, password, before, ids["Account key login"])
 
         v2_signed_keys(rbw, quiet, password, user_key)
     finally:
@@ -2023,11 +2175,14 @@ def registering(server, password):
         rbw.run("login", "--password-stdin", stdin=password, env=quiet)
         check("login after register", rbw.json("status", "--json")["status"] == "unlocked")
         _, user_key, _ = vault_keys(server, email, password)
-        answer = agent(rbw, {"type": "Decrypt", "cipherstring": encrypt(
-            user_key[:32], user_key[32:], b"from elsewhere"), "entry_key": None, "org_id": None})
-        check("an account without entries that ask for the master password again decrypts "
-              "what isn't in the vault without asking",
-              answer.get("plaintext") == "from elsewhere", str(answer))
+        elsewhere = encrypt(user_key[:32], user_key[32:], b"from elsewhere")
+        for interactive in (False, True):
+            answer = agent(rbw, {"type": "Decrypt", "cipherstring": elsewhere,
+                                 "entry_key": None, "org_id": None}, interactive)
+            check("an account without entries that ask for the master password again "
+                  "doesn't decrypt what isn't in the vault either, and never asks"
+                  + (" (from a terminal)" if interactive else ""),
+                  answer.get("code") == STALE, str(answer))
     finally:
         rbw.stop()
         shutil.rmtree(home, ignore_errors=True)

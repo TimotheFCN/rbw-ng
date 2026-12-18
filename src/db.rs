@@ -126,6 +126,35 @@ impl Entry {
         values.into_iter().flatten().collect()
     }
 
+    // Every encrypted value of the entry, the ones that map_values maps,
+    // without making a copy of the entry.
+    pub fn values(&self) -> Vec<&str> {
+        let mut values = self.protected_values();
+        values.push(&self.name);
+        let listed = match &self.data {
+            EntryData::Login { username, uris, .. } => {
+                values.extend(uris.iter().map(|uri| uri.uri.as_str()));
+                vec![username]
+            }
+            EntryData::Card { brand, .. } => vec![brand],
+            EntryData::Identity {
+                title,
+                first_name,
+                middle_name,
+                last_name,
+                ..
+            } => vec![title, first_name, middle_name, last_name],
+            EntryData::SecureNote => vec![],
+            EntryData::SshKey {
+                public_key,
+                fingerprint,
+                ..
+            } => vec![public_key, fingerprint],
+        };
+        values.extend(listed.into_iter().filter_map(Option::as_deref));
+        values
+    }
+
     // Wipes the values that map_values maps, of an entry that holds them
     // in plaintext (see PlainEntry).
     pub fn wipe_values(&mut self) {

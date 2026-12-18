@@ -61,7 +61,8 @@ The message is for people and can change. Some codes carry more:
 | `security_key_not_registered` | the security key that was touched isn't one of the account's |
 | `security_key_timeout` | no security key was touched in time, or none that `rbw-agent` can open is plugged in |
 | `security_key_canceled` | the person declined on the security key |
-| `reprompt_required` | the entry asks for the master password again; open it with `rbw item unlock`. Also for a value the agent can't place in the vault, such as an older copy of an entry (see [Entries that ask for the master password again](#entries-that-ask-for-the-master-password-again)) |
+| `reprompt_required` | the entry asks for the master password again; open it with `rbw item unlock` (see [Entries that ask for the master password again](#entries-that-ask-for-the-master-password-again)) |
+| `stale_value` | the value isn't one of the vault as the agent last synced it, most often because it was read from the local copy of the vault just before a sync changed the entry: read the local copy again. No master password opens it (see [Values the agent can't place](#values-the-agent-cant-place)) |
 | `not_found` | no entry or folder with this id, or the entry has no such field |
 | `conflict` | the entry changed on the server since the last sync |
 | `missing_revision` | `rbw` has no revision date for the entry, so it can't tell whether the entry changed; run `rbw sync` and try again |
@@ -428,15 +429,9 @@ the server, and from a local copy of the vault that carries its MAC of it,
 which needs the vault key. A local copy that another program edited makes
 the agent sync before it decrypts anything.
 
-Once any entry of the account asks for the master password again, the agent
-also asks for it, the same way, before it decrypts a value it can't place in
-the vault as it last synced it: an older copy of an entry, such as one in a
-backup of the local copy, which can hold what the entry holds now, or
-anything else. Such a value fails with `reprompt_required` under
-`RBW_NONINTERACTIVE`, and `rbw item unlock` doesn't open it. Values that
-`rbw` read from the local copy just before a sync changed the entry can be
-such values: read the local copy again. Accounts without entries that ask
-for the master password again see no change.
+An older copy of such an entry, such as one in a backup of the local copy,
+can hold what the entry holds now. The agent doesn't decrypt it at all (see
+[Values the agent can't place](#values-the-agent-cant-place)).
 
 As in the official clients, the re-prompt is a safeguard against someone at
 an unlocked computer, not more encryption: such an entry is encrypted with
@@ -449,8 +444,56 @@ can still:
 * turn the re-prompt off on the server with the access token in the local
   copy of the vault, then have the agent sync. The change shows on the
   server and in the other clients;
+* bring an older copy of a value back into the vault through the server,
+  with the same access token: as the name of a new folder, or as a value of
+  a new entry without the re-prompt. The next sync places it, and the agent
+  then decrypts it; the program can delete the folder or entry afterwards.
+  This too shows on the server and in the other clients while it lasts;
+* stop the agent and put back an older local copy of the vault that the
+  agent wrote, with its MAC. The agent started next trusts it, older
+  secrets and re-prompt flags included, until it syncs. Neither the access
+  token in the local copy nor the server's address in the configuration is
+  covered by the MAC, so the program can also keep that agent from syncing,
+  for as long as it likes. It takes a new agent, which the person has to
+  unlock;
 * trick the person into typing the master password, for example with
   `rbw config set pinentry` or a prompt of its own.
+
+### Values the agent can't place
+
+The agent decrypts only the values of the vault as it last synced it, its
+sealed items and the names of its folders and collections, in every
+account. Anything else fails with `stale_value`, in a terminal too, and
+neither the master password nor `rbw item unlock` opens it:
+
+* most often, a value that a program read from the local copy of the vault
+  just before a sync changed the entry. Read the local copy again (`rbw`
+  commands read it each time they run) and try again. The agent writes the
+  local copy before it refuses the older values, so the copy read next has
+  the current ones;
+* an older copy of an entry, such as one in a backup of the local copy;
+* anything else that the vault key would decrypt.
+
+`rbw` handles the first case by itself for the commands that only read:
+`get`, `list`, `search`, `code`, `history`, `item get`, `item list`,
+`item code`, `folder list`, `collection list` and `organization list`. On
+`stale_value`, such a command has the agent sync, reads the local copy
+again and runs once more; it fails with `stale_value` only if that fails
+too. Other commands fail with `stale_value` before they change anything;
+run them again. An edit (`rbw edit`, `rbw item edit`) of an entry that a
+sync changed while it ran fails with `conflict`, as when the server
+refuses the edit: `rbw edit` in a terminal offers it again on top of the
+entry as it is now.
+
+The values that `rbw` has the agent encrypt for a new or edited entry
+aren't in the vault yet either. The agent seals them into the entry it
+writes, once and for five minutes at most, and decrypts them for no one.
+
+The local copy of the vault carries the agent's MAC of all it knows of the
+vault (`known_mac`), so that an agent started later knows without syncing
+first. A local copy written by rbw-ng 1.20 or earlier has none: the first
+agent after the upgrade syncs before it decrypts anything, and fails while
+the server can't be reached.
 
 ### Accounts with Bitwarden's newer encryption
 

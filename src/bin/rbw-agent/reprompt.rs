@@ -1,5 +1,5 @@
-// Which values the agent decrypts without asking, and which need the
-// master password again first.
+// Which values the agent decrypts without asking, which need the master
+// password again first, and which it doesn't decrypt at all.
 //
 // The agent decrypts single cipherstrings, and opens sealed items, without
 // knowing where the caller took them from, so it recognizes them by their
@@ -8,10 +8,12 @@
 // change with the text it comes as. It knows the fingerprint of each value
 // and sealed item of the vault it last synced, and of the names of its
 // folders and collections, with the entry whose reprompt keeps the value
-// closed, if any. A value it can't place there needs the master password,
-// as one of an entry with reprompt does: an older copy of an entry that was
-// saved again since, which can hold what the entry holds now, or anything
-// else. An account without any entry that has reprompt never asks.
+// closed, if any. A value it can't place there, in any account, it doesn't
+// decrypt at all, master password or not (see stale_value in actions.rs):
+// most often one that a program read from the local copy of the vault just
+// before a sync changed its entry, but it can also be an older copy of an
+// entry that was saved again since, which can hold what the entry holds
+// now, or anything else.
 //
 // The entries' reprompt flags are neither encrypted nor authenticated, and
 // the local copy of the vault is a file that any program of the user can
@@ -24,12 +26,14 @@
 
 use hmac::Mac as _;
 
-// What keeps a value closed until the master password is given again.
+// What keeps a value closed: until the master password is given again,
+// or for good.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Closed {
     // the reprompt of this entry, by id
     Entry(String),
-    // nothing the agent knows of the vault: the value isn't one of it
+    // nothing the agent knows of the vault: the value isn't one of it, and
+    // the agent doesn't decrypt it
     Unknown,
 }
 
@@ -63,15 +67,14 @@ impl Known {
             };
             // a sealed item has none: its views note their values (see
             // views.rs)
-            let _ = entry.map_values(|_, value| {
+            for value in entry.values() {
                 let closing = if protected.contains(value) {
                     closing.clone()
                 } else {
                     None
                 };
                 known.add(value, closing);
-                Ok::<_, std::convert::Infallible>(String::new())
-            });
+            }
             if let Some(folder) = &entry.folder {
                 known.add(folder, None);
             }
@@ -110,12 +113,6 @@ impl Known {
         }
     }
 
-    // Whether some entry of the account has reprompt; if none has, nothing
-    // asks for the master password again.
-    pub fn has_reprompt(&self) -> bool {
-        !self.reprompt.is_empty()
-    }
-
     // What keeps the value or sealed item with this fingerprint closed, or
     // None if it opens without asking. A value of a view goes by its sealed
     // item: by the item's reprompt if the item is one of the vault, and if
@@ -125,9 +122,6 @@ impl Known {
         fingerprint: &[u8; 32],
         views: Option<&crate::views::Views>,
     ) -> Option<Closed> {
-        if !self.has_reprompt() {
-            return None;
-        }
         if let Some(closing) = self.values.get(fingerprint) {
             return closing.clone().map(Closed::Entry);
         }
@@ -152,9 +146,6 @@ impl Known {
         &self,
         entry: &rbw::db::Entry,
     ) -> rbw::error::Result<Vec<Closed>> {
-        if !self.has_reprompt() {
-            return Ok(vec![]);
-        }
         let mut closed = vec![];
         if self.reprompt.contains(&entry.id) {
             closed.push(Closed::Entry(entry.id.clone()));
@@ -163,13 +154,12 @@ impl Known {
             let sealed = rbw::blob::Sealed::parse(blob)?;
             closed.extend(self.closing(&sealed.fingerprint(), None));
         } else {
-            entry.map_values(|_, value| {
+            for value in entry.values() {
                 let fingerprint =
                     rbw::cipherstring::CipherString::new(value)?
                         .fingerprint();
                 closed.extend(self.closing(&fingerprint, None));
-                Ok::<_, rbw::error::Error>(String::new())
-            })?;
+            }
         }
         closed.sort_unstable();
         closed.dedup();
@@ -547,7 +537,7 @@ mod test {
     }
 
     #[test]
-    fn what_the_agent_cant_place_needs_the_master_password() {
+    fn what_the_agent_cant_place_is_unknown() {
         let keys = keys(37);
         let entries = entries(&keys);
         let known = known(&entries);
@@ -587,7 +577,7 @@ mod test {
     }
 
     #[test]
-    fn an_account_without_reprompt_never_asks() {
+    fn an_account_without_reprompt_places_values_too() {
         let keys = keys(37);
         let mut entries = entries(&keys);
         for entry in &mut entries {
@@ -595,22 +585,46 @@ mod test {
                 rbw::api::CipherRepromptType::None;
         }
         let known = known(&entries);
-        assert!(!known.has_reprompt());
-        assert_eq!(closing(&known, &encrypt(&keys, "anything")), None);
-        assert_eq!(known.closing_entry(&entries[0]).unwrap(), []);
-        // an entry with reprompt and nothing it keeps closed still counts:
-        // older copies of it may have had something
-        entries[3].master_password_reprompt =
-            rbw::api::CipherRepromptType::Password;
-        entries[3].notes = None;
-        entries[3].fields = vec![];
-        entries[3].history = vec![];
-        let known = self::known(&entries);
-        assert!(known.has_reprompt());
+        // what the vault holds opens, all of it
+        for entry in &entries {
+            for value in entry.values() {
+                assert_eq!(closing(&known, value), None, "{}", entry.id);
+            }
+            assert_eq!(known.closing_entry(entry).unwrap(), []);
+        }
+        // nothing keeps a value from elsewhere closed but the agent can't
+        // place it, and it doesn't decrypt it either
         assert_eq!(
             closing(&known, &encrypt(&keys, "anything")),
             Some(Closed::Unknown)
         );
+        // nor an older copy of an entry, which writing over fails too
+        let mut older = entries[0].clone();
+        older.notes = Some(encrypt(&keys, "notes"));
+        assert_eq!(
+            closing(&known, older.notes.as_deref().unwrap()),
+            Some(Closed::Unknown)
+        );
+        assert_eq!(known.closing_entry(&older).unwrap(), [Closed::Unknown]);
+    }
+
+    #[test]
+    fn values_are_the_ones_map_values_maps() {
+        let keys = keys(37);
+        for entry in entries(&keys) {
+            let mut mapped = vec![];
+            entry
+                .map_values(|_, value| {
+                    mapped.push(value.to_string());
+                    Ok::<_, std::convert::Infallible>(String::new())
+                })
+                .unwrap();
+            let mut values: Vec<_> =
+                entry.values().into_iter().map(str::to_string).collect();
+            mapped.sort();
+            values.sort();
+            assert_eq!(values, mapped, "{}", entry.id);
+        }
     }
 
     // A sealed item of each kind of reprompt, with its view.
@@ -703,7 +717,7 @@ mod test {
         assert_eq!(known.closing_entry(&note).unwrap(), []);
 
         // the protected item sealed again: views of the older copy open
-        // nothing without the master password, not even what a list shows
+        // nothing, not even what a list shows
         let (bank_again, _) = sealed(
             &keys,
             &mut views,
