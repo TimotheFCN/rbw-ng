@@ -9,6 +9,13 @@
 // only this agent holds, until it locks. rbw then reads views like any other
 // entry, through Decrypt and DecryptMany.
 //
+// The key never leaves the agent, not even encrypted: a view has no key of
+// its own, and the agent tells its values by their fingerprints. A caller
+// names the key that a view's key would be encrypted with (the account's,
+// or an organization's by its id), and the organizations' keys come from
+// the local copy of the vault, where any program of the user can add one
+// it knows.
+//
 // The agent notes the sealed item of each value of a view, and whether the
 // item's reprompt would keep the value closed, so that decrypting the value
 // asks for the master password when the item has reprompt by what the
@@ -17,8 +24,6 @@
 // synced, such as an older copy (see reprompt.rs). A view encrypts the
 // same value of the same sealed item the same way each time, so that these
 // notes stay as many as the values of the vault.
-
-use anyhow::Context as _;
 
 // Where a value of a view comes from.
 pub struct Origin {
@@ -48,14 +53,25 @@ impl Views {
         self.origins.get(fingerprint)
     }
 
+    // Decrypts a value of a view, if `fingerprint` is that of one. The
+    // caller has checked that nothing keeps it closed (see Known::closing).
+    pub fn decrypt(
+        &self,
+        fingerprint: &[u8; 32],
+        value: &rbw::cipherstring::CipherString,
+    ) -> Option<rbw::error::Result<Vec<u8>>> {
+        self.origins
+            .contains_key(fingerprint)
+            .then(|| value.decrypt_symmetric(&self.key, None))
+    }
+
     // The view of a sealed item. `entry` is the item's entry with its
-    // values in plaintext (see rbw::blob::Content::to_entry), `sealed` its
-    // sealed item and `key` the account's or organization's key.
+    // values in plaintext (see rbw::blob::Content::to_entry) and `sealed`
+    // its sealed item.
     pub fn view(
         &mut self,
         entry: &rbw::db::Entry,
         sealed: &rbw::blob::Sealed,
-        key: &rbw::locked::Keys,
     ) -> anyhow::Result<rbw::db::Entry> {
         let item = sealed.fingerprint();
         let mut view = entry.map_values(|path, value| {
@@ -68,11 +84,8 @@ impl Views {
             )
             .map(|cipherstring| cipherstring.to_string())
         })?;
-        view.key = Some(
-            rbw::cipherstring::CipherString::encrypt_key(key, &self.key)
-                .context("failed to encrypt the key of the view")?
-                .to_string(),
-        );
+        // the item's key opens the sealed item, not the view
+        view.key = None;
         let protected: std::collections::HashSet<_> =
             view.protected_values().into_iter().collect();
         let mut values = vec![];

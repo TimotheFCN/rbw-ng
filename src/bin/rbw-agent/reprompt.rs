@@ -666,7 +666,7 @@ mod test {
             blob: Some(blob),
             ..plain.0.clone()
         };
-        let view = views.view(&plain, &sealed, keys).unwrap();
+        let view = views.view(&plain, &sealed).unwrap();
         (entry, view)
     }
 

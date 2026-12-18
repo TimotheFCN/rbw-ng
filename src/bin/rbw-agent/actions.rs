@@ -1215,32 +1215,40 @@ async fn decrypt_in_request<'a>(
         check_reprompt(state, environment, &closed, request).await?;
     }
 
-    let Some(keys) = state.key(org_id) else {
-        return Err(anyhow::anyhow!(
-            "failed to find decryption keys in in-memory state"
-        ));
-    };
-    let entry_key = if let Some(entry_key) = entry_key {
-        if let std::collections::hash_map::Entry::Vacant(vacant) =
-            request.entry_keys.entry((org_id, entry_key))
-        {
-            let key_cipherstring = rbw::cipherstring::CipherString::new(
-                entry_key,
-            )
-            .context("failed to parse individual item encryption key")?;
-            vacant.insert(key_cipherstring.decrypt_key(keys).context(
-                "failed to decrypt individual item encryption key",
-            )?);
-        }
-        request.entry_keys.get(&(org_id, entry_key))
+    // a value of a view is under the views' key, whatever key the caller
+    // names (see views.rs)
+    let view = state
+        .views
+        .as_ref()
+        .and_then(|views| views.decrypt(&fingerprint, &cipherstring));
+    let plaintext = if let Some(plaintext) = view {
+        plaintext
     } else {
-        None
+        let Some(keys) = state.key(org_id) else {
+            return Err(anyhow::anyhow!(
+                "failed to find decryption keys in in-memory state"
+            ));
+        };
+        let entry_key = if let Some(entry_key) = entry_key {
+            if let std::collections::hash_map::Entry::Vacant(vacant) =
+                request.entry_keys.entry((org_id, entry_key))
+            {
+                let key_cipherstring = rbw::cipherstring::CipherString::new(
+                    entry_key,
+                )
+                .context("failed to parse individual item encryption key")?;
+                vacant.insert(key_cipherstring.decrypt_key(keys).context(
+                    "failed to decrypt individual item encryption key",
+                )?);
+            }
+            request.entry_keys.get(&(org_id, entry_key))
+        } else {
+            None
+        };
+        cipherstring.decrypt_symmetric(keys, entry_key)
     };
-
     let plaintext = String::from_utf8(
-        cipherstring
-            .decrypt_symmetric(keys, entry_key)
-            .context("failed to decrypt encrypted secret")?,
+        plaintext.context("failed to decrypt encrypted secret")?,
     )
     .map_err(|e| {
         // the bytes are the secret, even if they aren't text
@@ -1706,7 +1714,7 @@ fn open_entry(
             "failed to find decryption keys in in-memory state"
         ));
     };
-    let mut view = views.view(&plain, &sealed, &key)?;
+    let mut view = views.view(&plain, &sealed)?;
     view.blob = Some(blob.clone());
     Ok(view)
 }
@@ -2623,6 +2631,79 @@ mod test {
             };
             assert_eq!(
                 code(seal(&other).await),
+                rbw::protocol::ErrorCode::RepromptRequired
+            );
+        }
+    }
+
+    // The organizations' keys come from the local copy of the vault, where
+    // a program can add one it knows. Had a view carried the views' key
+    // encrypted with the key its caller names, that program would read
+    // every view by itself.
+    #[tokio::test]
+    async fn a_view_carries_no_key() {
+        let keys = keys();
+        let bank = login(&keys, "bank", "bank password", true);
+        let sealed_bank = as_sealed(&bank, sealed(&keys, &bank));
+        let mut state = state(std::slice::from_ref(&sealed_bank));
+        let mut planted = rbw::locked::Vec::new();
+        planted.extend((0..64).map(|i: u8| i.wrapping_mul(11)));
+        let planted = rbw::locked::Keys::new(planted);
+        state
+            .org_keys
+            .as_mut()
+            .unwrap()
+            .insert("planted".to_string(), planted.clone());
+        let own = login(&planted, "own", "x", false);
+        let own = rbw::db::Entry {
+            org_id: Some("planted".to_string()),
+            key: Some(
+                rbw::cipherstring::CipherString::encrypt_key(
+                    &planted, &planted,
+                )
+                .unwrap()
+                .to_string(),
+            ),
+            ..as_sealed(&own, sealed(&planted, &own))
+        };
+        assert_eq!(open_entry(&mut state, &own).unwrap().key, None);
+
+        let view = open_entry(&mut state, &sealed_bank).unwrap();
+        assert_eq!(view.key, None);
+        let rbw::db::EntryData::Login {
+            password: Some(password),
+            ..
+        } = &view.data
+        else {
+            unreachable!()
+        };
+        // the agent reads the view whatever key the caller names, and
+        // keeps what reprompt closes closed
+        for org_id in [None, Some("planted")] {
+            let mut request = DecryptRequest::default();
+            let name = decrypt_in_request(
+                &mut state,
+                &noninteractive(),
+                &view.name,
+                None,
+                org_id,
+                &mut request,
+            )
+            .await
+            .unwrap();
+            assert_eq!(*name, "bank");
+            assert_eq!(
+                code(
+                    decrypt_in_request(
+                        &mut state,
+                        &noninteractive(),
+                        password,
+                        None,
+                        org_id,
+                        &mut request,
+                    )
+                    .await
+                ),
                 rbw::protocol::ErrorCode::RepromptRequired
             );
         }
