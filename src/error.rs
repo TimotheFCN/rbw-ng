@@ -120,10 +120,13 @@ pub enum Error {
     InvalidSignature { reason: String },
 
     // keys that verify, but older than those the account unlocked with here
-    // before: whoever served them went back to them
+    // before: whoever served them went back to them. Only the person can
+    // say that the account is another one, as the server says who it is.
     #[error(
         "the server sent the account's keys in an older form than it did \
-         before: they may have been tampered with on the server"
+         before: they may have been tampered with on the server. If the \
+         account was deleted and made again, run `rbw purge` and log in \
+         again"
     )]
     AccountKeysRolledBack,
 

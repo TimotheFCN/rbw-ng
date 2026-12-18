@@ -340,6 +340,15 @@ impl State {
         self.views = Some(crate::views::Views::new());
     }
 
+    // Goes on with what an unlock with the account key the agent holds
+    // gives now that a sync changed the account's other keys: those of its
+    // organizations, and its security version. The views and what else the
+    // agent keeps while unlocked stay.
+    pub fn refresh_keys(&mut self, unlocked: rbw::actions::Unlocked) {
+        self.org_keys = Some(unlocked.org_keys);
+        self.security_version = unlocked.security_version;
+    }
+
     pub fn set_timeout(&self) {
         self.timeout.set(self.timeout_duration);
     }

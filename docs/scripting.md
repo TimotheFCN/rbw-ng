@@ -643,8 +643,16 @@ and the error codes are the same, and so is every way of unlocking.
   with before on this computer, such as the keys it had before it moved
   over: signatures don't expire, so a server could otherwise serve them
   again. A sync that brings such keys fails the same way and keeps the
-  local copy as it was. Logging in to another account at the same address
-  starts again.
+  local copy as it was. Nothing the server sends lifts this, as the server
+  is what it guards against: for an account that was deleted and made
+  again under the same address, `rbw purge` forgets the local copy, and
+  logging in starts again. The version is kept in the local copy of the
+  vault, so a computer that never unlocked the account, or whose local
+  copy was removed, takes the keys the server sends first.
+* An agent that is unlocked when a sync brings other keys for the account
+  checks them the same way with the account key it holds. It goes on with
+  the organizations the account is in now, and locks when its key isn't
+  the account's any more, as after another client moved the account over.
 * The personal entries of such an account are sealed whole, rather than
   value by value. The agent opens them, and keeps the values of an entry
   that asks for the master password again closed as it does for the others.

@@ -1075,52 +1075,11 @@ async fn sync_once(
     // example to store tokens it refreshed, so apply the results to what is
     // on disk now rather than to the copy read before the request
     let mut db = load_db().await?;
-    #[cfg(target_os = "macos")]
-    let protected_key_changed = db
-        .protected_key
-        .as_deref()
-        .is_some_and(|old| old != synced.protected_key);
-    if db.user_id.as_deref() != Some(synced.user_id.as_str()) {
-        // another account under the same address, such as one deleted and
-        // made again
-        db.security_version = None;
-    } else if db.security_version.is_some() && synced.account_keys.is_none() {
-        // the keys of the account before it was V2, which unlocking would
-        // refuse; the local copy keeps those it has
-        return Err(rbw::error::Error::AccountKeysRolledBack)
-            .context("failed to sync database from server");
-    }
-    let macs = locked.macs_of(&known);
-    if let Some(tokens) = tokens {
-        tokens.store_in(&mut db);
-    }
-    db.protected_key = Some(synced.protected_key);
-    db.protected_private_key = Some(synced.protected_private_key);
-    db.protected_org_keys = synced.protected_org_keys;
-    db.account_keys = synced.account_keys;
-    db.user_id = Some(synced.user_id);
-    db.entries = synced.entries;
-    db.folders = synced.folders;
-    db.organizations = synced.organizations;
-    db.collections = synced.collections;
-    // a locked vault can't vouch for the new vault; the old MACs still do
-    // if it didn't change, as they are checked against it
-    if let Some(macs) = macs {
-        db.known_mac = Some(macs.known);
-        db.reprompt_mac = Some(macs.reprompt);
-    }
-    db.last_sync =
-        Some(rbw::api::format_rfc3339(std::time::SystemTime::now()));
+    let learned = learn_sync(&locked, &mut db, tokens, synced, &known)
+        .context("failed to sync database from server")?;
     save_db(&db).await?;
     locked.set_known(known);
-    #[cfg(target_os = "macos")]
-    if protected_key_changed {
-        // Changing the password wrapper does not necessarily rotate the live
-        // vault key. Revoke only the cached alternative unlock route; changing
-        // the cross-platform lock state here would be an unrelated behavior
-        // change. A later unlock also checks the digest before using a session.
-        locked.biometric_unlock = None;
-    }
+    learned.apply(&mut locked);
     drop(locked);
 
     if let Some(access_token) = db.access_token {
@@ -1132,6 +1091,137 @@ async fn sync_once(
     }
 
     Ok(())
+}
+
+// What a sync leaves the unlocked agent to do once the local copy of the
+// vault is written.
+#[must_use]
+struct Learned {
+    keys: KeysAfterSync,
+    #[cfg(target_os = "macos")]
+    protected_key_changed: bool,
+}
+
+enum KeysAfterSync {
+    // the vault is locked, or the account's keys are those it unlocked
+    // with
+    Same,
+    // the keys of the organizations and the security version to go on
+    // with
+    Refreshed(rbw::actions::Unlocked),
+    // the key the vault unlocked with isn't the account's any more
+    Gone,
+}
+
+impl Learned {
+    fn apply(self, state: &mut crate::state::State) {
+        match self.keys {
+            KeysAfterSync::Same => {}
+            KeysAfterSync::Refreshed(unlocked) => {
+                state.refresh_keys(unlocked);
+            }
+            KeysAfterSync::Gone => state.clear(),
+        }
+        #[cfg(target_os = "macos")]
+        if self.protected_key_changed {
+            // Changing the password wrapper does not necessarily rotate
+            // the live vault key, so the vault stays unlocked. Revoke only
+            // the cached alternative unlock route. A later unlock also
+            // checks the digest before using a session.
+            state.biometric_unlock = None;
+        }
+    }
+}
+
+// Puts what a sync brought in the local copy of the vault, `db`, which the
+// caller then writes, with the state locked.
+//
+// An unlocked agent holds the account's keys as they were when it unlocked.
+// When a sync changes them, it checks the new ones as an unlock does, with
+// the account key it holds: it goes on with the keys of the organizations
+// the account is in now and with the security version the account signed
+// now, or locks if its account key isn't the account's any more, as after
+// another client moved the account to V2. Otherwise it would go on writing
+// entries for the old key, and in the older format.
+fn learn_sync(
+    state: &crate::state::State,
+    db: &mut rbw::db::Db,
+    tokens: Option<rbw::actions::RefreshedTokens>,
+    synced: rbw::api::SyncData,
+    known: &crate::reprompt::Known,
+) -> rbw::error::Result<Learned> {
+    // The keys of the account before it was V2, which unlocking would
+    // refuse; the local copy keeps those it has. Nothing the server says
+    // lifts this, not even that the account is another one under the same
+    // address: only the person does, with rbw purge.
+    if db.security_version.is_some() && synced.account_keys.is_none() {
+        return Err(rbw::error::Error::AccountKeysRolledBack);
+    }
+    #[cfg(target_os = "macos")]
+    let protected_key_changed = db
+        .protected_key
+        .as_deref()
+        .is_some_and(|old| old != synced.protected_key);
+    let keys_changed = db.protected_private_key.as_deref()
+        != Some(synced.protected_private_key.as_str())
+        || db.protected_org_keys != synced.protected_org_keys
+        || db.account_keys != synced.account_keys;
+    let keys = match &state.priv_key {
+        Some(key) if !state.needs_unlock() && keys_changed => {
+            match rbw::actions::unlock_with_key(
+                key.clone(),
+                &synced.protected_private_key,
+                &synced.protected_org_keys,
+                synced.account_keys.as_ref(),
+                db.security_version,
+            ) {
+                Ok(unlocked) => {
+                    if unlocked.keys.kind()
+                        == rbw::locked::KeyKind::XAes256Gcm
+                    {
+                        raise_security_version(db, unlocked.security_version);
+                    }
+                    KeysAfterSync::Refreshed(unlocked)
+                }
+                Err(e) => {
+                    log::warn!(
+                        "the account's keys changed and the vault's key \
+                         doesn't open them, so the vault locks: {e}"
+                    );
+                    KeysAfterSync::Gone
+                }
+            }
+        }
+        _ => KeysAfterSync::Same,
+    };
+    if let Some(tokens) = tokens {
+        tokens.store_in(db);
+    }
+    db.protected_key = Some(synced.protected_key);
+    db.protected_private_key = Some(synced.protected_private_key);
+    db.protected_org_keys = synced.protected_org_keys;
+    db.account_keys = synced.account_keys;
+    db.user_id = Some(synced.user_id);
+    db.entries = synced.entries;
+    db.folders = synced.folders;
+    db.organizations = synced.organizations;
+    db.collections = synced.collections;
+    // a locked vault can't vouch for the new vault, nor can one that is
+    // about to lock; the old MACs still do if it didn't change, as they
+    // are checked against it
+    if !matches!(keys, KeysAfterSync::Gone) {
+        if let Some(macs) = state.macs_of(known) {
+            db.known_mac = Some(macs.known);
+            db.reprompt_mac = Some(macs.reprompt);
+        }
+    }
+    db.last_sync =
+        Some(rbw::api::format_rfc3339(std::time::SystemTime::now()));
+    Ok(Learned {
+        keys,
+        #[cfg(target_os = "macos")]
+        protected_key_changed,
+    })
 }
 
 async fn decrypt_cipher(
@@ -2792,5 +2882,100 @@ mod test {
         let mut db = rbw::db::Db::new();
         assert!(!note_unlock(&mut db, None, &v1));
         assert_eq!(db.security_version, None);
+    }
+
+    fn v1_sync(user_id: &str) -> rbw::api::SyncData {
+        rbw::api::SyncData {
+            account_keys: None,
+            protected_key: encrypt(&keys(), "key"),
+            protected_private_key: encrypt(&keys(), "private key"),
+            protected_org_keys: std::collections::HashMap::new(),
+            user_id: user_id.to_string(),
+            entries: vec![],
+            folders: vec![],
+            organizations: vec![],
+            collections: vec![],
+        }
+    }
+
+    fn no_known() -> crate::reprompt::Known {
+        crate::reprompt::Known::new(&[], &[], &[])
+    }
+
+    // The id comes with the keys, from the server that would roll them
+    // back.
+    #[tokio::test]
+    async fn no_sync_lifts_the_security_version_an_account_had() {
+        let state = crate::state::State::unlocked_for_test(keys());
+        for user_id in ["account", "another account"] {
+            let mut db = rbw::db::Db {
+                user_id: Some("account".to_string()),
+                security_version: Some(2),
+                ..rbw::db::Db::new()
+            };
+            let learned = learn_sync(
+                &state,
+                &mut db,
+                None,
+                v1_sync(user_id),
+                &no_known(),
+            );
+            assert!(matches!(
+                learned,
+                Err(rbw::error::Error::AccountKeysRolledBack)
+            ));
+            assert_eq!(db.security_version, Some(2));
+            assert_eq!(db.user_id.as_deref(), Some("account"));
+            assert_eq!(db.protected_key, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sync_that_brings_another_account_key_locks_the_vault() {
+        // unlocked before another client moved the account to V2
+        let mut state = crate::state::State::unlocked_for_test(keys());
+        let old = v1_sync("account");
+        let mut db = rbw::db::Db {
+            protected_private_key: Some(old.protected_private_key),
+            ..rbw::db::Db::new()
+        };
+        let (synced, _) = v2_account();
+        let learned =
+            learn_sync(&state, &mut db, None, synced, &no_known()).unwrap();
+        // the local copy holds the account as it is now, with no MAC from
+        // a key that isn't the account's
+        assert!(db.account_keys.is_some());
+        assert_eq!(db.known_mac, None);
+        learned.apply(&mut state);
+        assert!(state.needs_unlock());
+    }
+
+    #[tokio::test]
+    async fn a_sync_brings_an_unlocked_vault_the_keys_the_account_has_now() {
+        let (synced, unlocked) = v2_account();
+        let organizations: Vec<_> =
+            synced.protected_org_keys.keys().cloned().collect();
+        assert_ne!(organizations, Vec::<String>::new());
+        // unlocked before the account joined its organizations and moved
+        // its security version up
+        let mut state = crate::state::State::unlocked_for_test(unlocked.keys);
+        assert_eq!(state.security_version, 1);
+        let mut db = rbw::db::Db::new();
+        let learned =
+            learn_sync(&state, &mut db, None, synced, &no_known()).unwrap();
+        assert_eq!(db.security_version, Some(2));
+        assert!(db.known_mac.is_some());
+        learned.apply(&mut state);
+        assert!(!state.needs_unlock());
+        assert_eq!(state.security_version, 2);
+        for organization in &organizations {
+            assert!(state.key(Some(organization)).is_some());
+        }
+
+        // and a sync that changes none of the keys leaves them be
+        let (synced, _) = v2_account();
+        let learned =
+            learn_sync(&state, &mut db, None, synced, &no_known()).unwrap();
+        assert!(matches!(learned.keys, KeysAfterSync::Same));
     }
 }
