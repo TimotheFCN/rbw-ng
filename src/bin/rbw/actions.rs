@@ -290,7 +290,7 @@ pub fn ssh_approval() -> anyhow::Result<String> {
         rbw::protocol::Action::SshApproval,
     ))?;
     match sock.recv()? {
-        rbw::protocol::Response::SshApproval { fingerprint } => {
+        rbw::protocol::Response::SshApproval { fingerprint, .. } => {
             Ok(fingerprint)
         }
         rbw::protocol::Response::Error { error, code } => {

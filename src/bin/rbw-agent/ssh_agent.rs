@@ -130,7 +130,7 @@ impl SshSession {
     // when ssh_unlock_with_device is on, and the connection isn't one that
     // OpenSSH forwarded, or with the usual prompt.
     async fn unlock_if_needed(
-        &self,
+        &mut self,
     ) -> anyhow::Result<rbw::protocol::Environment> {
         let (locked, use_device, environment) = {
             let mut state = self.state.lock().await;
@@ -156,6 +156,7 @@ impl SshSession {
         };
         if locked {
             if use_device {
+                let program = self.ensure_chain().one_line();
                 let socket = self.socket.as_ref().map_err(|error| {
                     anyhow::anyhow!(
                         "could not monitor the SSH agent connection: {error}"
@@ -168,6 +169,7 @@ impl SshSession {
                 crate::device_approval::unlock_ssh(
                     socket,
                     terminal,
+                    &program,
                     &self.state,
                 )
                 .await?;
@@ -1001,7 +1003,7 @@ mod tests {
                 ssh_confirm: true,
                 ssh_confirm_ttl: std::time::Duration::from_secs(3600),
                 ssh_unlock_with_device: false,
-                ssh_approval: tokio::sync::watch::Sender::new(None),
+                ssh_waiters: crate::device_approval::SshWaiters::default(),
                 service_socket: None,
                 #[cfg(target_os = "macos")]
                 biometric_unlock: None,

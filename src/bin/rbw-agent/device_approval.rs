@@ -52,9 +52,11 @@ pub async fn unlock(
 
 // An SSH agent request that needs the vault unlocked: waits for the device
 // approval in flight, or starts one, while the client stays connected.
+// `program` names who asks, for the person approving.
 pub async fn unlock_ssh(
     socket: &OwnedFd,
     mut terminal: Option<std::fs::File>,
+    program: &str,
     state: &Arc<Mutex<State>>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -72,16 +74,21 @@ pub async fn unlock_ssh(
     let Some(phrase) = phrase else {
         return Ok(());
     };
-    let _published = PublishedApproval::new(
-        state.lock().await.ssh_approval.clone(),
-        phrase.clone(),
+    let _waiting = state.lock().await.ssh_waiters.add(&phrase, program);
+    log::info!(
+        "an SSH agent request waits for device approval to unlock the \
+         vault, with the fingerprint {phrase}, for {program}"
     );
     if let Some(terminal) = &mut terminal {
-        let _ = writeln!(
+        // the terminal may be in raw mode, as ssh puts it in for a session,
+        // where a line feed alone doesn't go back to the start of the line
+        let _ = write!(
             terminal,
-            "\nDevice approval fingerprint: {phrase}\n\
-             Approve only if this phrase matches the one on your other Bitwarden device.\n\
-             Waiting for approval (Ctrl-C to cancel)…"
+            "\r\nrbw-agent: an SSH agent request needs the vault unlocked.\r\n\
+             Asked by: {program}\r\n\
+             Device approval fingerprint: {phrase}\r\n\
+             Approve only if this phrase matches the one on your other Bitwarden device.\r\n\
+             Waiting for approval (Ctrl-C to cancel)…\r\n"
         );
     }
     tokio::select! {
@@ -95,35 +102,84 @@ pub async fn show_ssh_approval(
     sock: &mut Sock,
     state: &Arc<Mutex<State>>,
 ) -> anyhow::Result<()> {
-    let mut approval = state.lock().await.ssh_approval.subscribe();
+    let mut waiting = state.lock().await.ssh_waiters.subscribe();
     let pending = tokio::time::timeout(
         Duration::from_secs(60),
-        approval.wait_for(Option::is_some),
+        waiting.wait_for(|waiting| !waiting.is_empty()),
     );
-    let fingerprint = tokio::select! {
+    let first = tokio::select! {
         () = sock.closed() => return Err(canceled()),
         current = pending => current
             .context("no SSH agent device approval is pending")??
-            .as_ref()
-            .unwrap()
-            .clone(),
+            .first()
+            .cloned()
+            .unwrap(),
     };
-    sock.send(&Response::SshApproval { fingerprint }).await
+    sock.send(&Response::SshApproval {
+        fingerprint: first.fingerprint,
+        program: first.program,
+    })
+    .await
 }
 
-// Never leave a fingerprint visible for an approval that ended.
-struct PublishedApproval(watch::Sender<Option<String>>);
+// The SSH requests that wait for a device approval, oldest first, for
+// `rbw ssh-agent approval`. They all wait for the same approval, so they
+// have the same fingerprint, but each was made by its own program.
+pub struct SshWaiters {
+    next: u64,
+    waiting: watch::Sender<Vec<SshWaiter>>,
+}
 
-impl PublishedApproval {
-    fn new(sender: watch::Sender<Option<String>>, phrase: String) -> Self {
-        sender.send_replace(Some(phrase));
-        Self(sender)
+#[derive(Clone)]
+pub struct SshWaiter {
+    id: u64,
+    fingerprint: String,
+    program: String,
+}
+
+impl Default for SshWaiters {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            waiting: watch::Sender::new(Vec::new()),
+        }
     }
 }
 
-impl Drop for PublishedApproval {
+impl SshWaiters {
+    fn add(&mut self, fingerprint: &str, program: &str) -> Waiting {
+        let id = self.next;
+        self.next += 1;
+        self.waiting.send_modify(|waiting| {
+            waiting.push(SshWaiter {
+                id,
+                fingerprint: fingerprint.to_string(),
+                program: program.to_string(),
+            });
+        });
+        Waiting {
+            id,
+            waiting: self.waiting.clone(),
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Vec<SshWaiter>> {
+        self.waiting.subscribe()
+    }
+}
+
+// An SSH request that waits, until it stops: never leave a fingerprint
+// visible for a request that ended.
+struct Waiting {
+    id: u64,
+    waiting: watch::Sender<Vec<SshWaiter>>,
+}
+
+impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0.send_replace(None);
+        self.waiting.send_modify(|waiting| {
+            waiting.retain(|waiter| waiter.id != self.id);
+        });
     }
 }
 
@@ -794,6 +850,29 @@ mod tests {
         let error = approval.fingerprint().await.unwrap_err();
         assert_eq!(code(&error), ErrorCode::DeviceApprovalExpired);
         assert_eq!(error.to_string(), "device approval expired");
+    }
+
+    #[test]
+    fn every_waiting_ssh_request_is_listed_until_it_stops() {
+        let mut waiters = SshWaiters::default();
+        let listed = waiters.subscribe();
+        let programs = || {
+            listed
+                .borrow()
+                .iter()
+                .map(|waiter| waiter.program.clone())
+                .collect::<Vec<_>>()
+        };
+        let first = waiters.add("alpha bravo", "ssh (10)");
+        let second = waiters.add("alpha bravo", "ssh-keygen (11)");
+        assert_eq!(programs(), ["ssh (10)", "ssh-keygen (11)"]);
+        drop(first);
+        assert_eq!(programs(), ["ssh-keygen (11)"]);
+        let third = waiters.add("alpha bravo", "ssh-add (12)");
+        drop(second);
+        assert_eq!(programs(), ["ssh-add (12)"]);
+        drop(third);
+        assert!(listed.borrow().is_empty());
     }
 
     #[tokio::test]

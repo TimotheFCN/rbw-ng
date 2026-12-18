@@ -74,7 +74,7 @@ async fn tokio_main(
                 config.ssh_confirm_ttl,
             ),
             ssh_unlock_with_device: config.ssh_unlock_with_device,
-            ssh_approval: tokio::sync::watch::Sender::new(None),
+            ssh_waiters: crate::device_approval::SshWaiters::default(),
             service_socket: None,
             #[cfg(target_os = "macos")]
             biometric_unlock: None,

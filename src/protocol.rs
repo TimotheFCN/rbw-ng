@@ -397,8 +397,11 @@ pub enum ErrorCode {
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Response {
+    // a device approval that an SSH agent request waits for: its
+    // fingerprint, and who asked, for the person approving
     SshApproval {
         fingerprint: String,
+        program: String,
     },
     Ack,
     // a line for the person at the terminal while the request goes on, such
