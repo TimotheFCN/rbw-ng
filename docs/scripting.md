@@ -477,7 +477,8 @@ They print the entry as the server saved it, without secrets. They save:
 
 Other keys, such as `id` or `object`, are ignored, and so is
 `collectionIds`, except when `create` makes an entry in an organization
-(below). `edit` replaces each of the values above, so send the whole entry: a
+(below). `edit` does read `id`, to refuse (`invalid_input`) an item that
+isn't the one named on the command line. `edit` replaces each of the values above, so send the whole entry: a
 missing password removes it, except for `favorite`, which stays as it is when
 it is left out.
 An edit that changes the password moves the old one into the history, as the
