@@ -417,15 +417,23 @@ pub async fn unlock_session(
         db.account_keys.as_ref(),
         db.security_version,
     )
-    .map_err(|e| match e {
-        // the account's keys, not the session, are at fault
-        e @ rbw::error::Error::InvalidSignature { .. } => {
-            anyhow::Error::new(e).context("failed to unlock database")
-        }
-        _ => invalid(),
-    })?;
+    .map_err(session_unlock_error)?;
     crate::actions::unlock_success(state, unlocked, protected_key).await?;
     sock.send(&rbw::protocol::Response::Ack).await
+}
+
+// Why the key that a session held didn't unlock the vault. A session that
+// is at fault is one to drop, and the master password then unlocks; keys
+// of the account that don't check out fail with the master password too,
+// so a program must not take them for a bad session.
+fn session_unlock_error(e: rbw::error::Error) -> anyhow::Error {
+    match e {
+        e @ (rbw::error::Error::InvalidSignature { .. }
+        | rbw::error::Error::AccountKeysRolledBack) => {
+            anyhow::Error::new(e).context("failed to unlock database")
+        }
+        _ => coded(ErrorCode::SessionInvalid, "the session key is invalid"),
+    }
 }
 
 pub async fn forget_session(
@@ -433,4 +441,31 @@ pub async fn forget_session(
 ) -> anyhow::Result<()> {
     crate::session::delete();
     sock.send(&rbw::protocol::Response::Ack).await
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn keys_that_dont_check_out_arent_a_bad_session() {
+        for e in [
+            rbw::error::Error::AccountKeysRolledBack,
+            rbw::error::Error::InvalidSignature {
+                reason: "test".to_string(),
+            },
+        ] {
+            assert_ne!(
+                rbw::error::code(&session_unlock_error(e)),
+                ErrorCode::SessionInvalid
+            );
+        }
+        // a session made for another key
+        assert_eq!(
+            rbw::error::code(&session_unlock_error(
+                rbw::error::Error::InvalidMac
+            )),
+            ErrorCode::SessionInvalid
+        );
+    }
 }
