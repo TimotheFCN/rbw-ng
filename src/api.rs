@@ -2987,14 +2987,27 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
                     // a security key's answer that Vaultwarden refuses
                     | "Webauthn"
                     | "Credential not present"
-                    | "Can't recover login challenge" => {
+                    | "Can't recover login challenge"
+                    // an emailed code that is too old
+                    | "Token has expired" => {
                         return Error::IncorrectPassword { message };
                     }
                     "Incorrect client_secret" | "Invalid client_id" => {
                         return Error::IncorrectApiKey;
                     }
                     s => {
-                        if s.starts_with("Invalid TOTP code! Server time: ") {
+                        // Vaultwarden ends these with the client's address:
+                        // a wrong authenticator code, a wrong emailed code,
+                        // and an emailed code it has already taken or never
+                        // sent
+                        if [
+                            "Invalid TOTP code! Server time: ",
+                            "Token is invalid! IP: ",
+                            "No token available! IP: ",
+                        ]
+                        .iter()
+                        .any(|refusal| s.starts_with(refusal))
+                        {
                             return Error::IncorrectPassword { message };
                         }
                     }
@@ -4047,6 +4060,30 @@ mod tests {
             webauthn["challenge"],
             "Pf_UKhLrSTdIlWvFUIcATXd_p2d5CuZKYa2jJzE8M4c"
         );
+    }
+
+    #[test]
+    fn a_refused_emailed_code_is_an_incorrect_code() {
+        for message in [
+            "Token is invalid! IP: 203.0.113.7",
+            "No token available! IP: 203.0.113.7",
+            "Token has expired",
+        ] {
+            let response: ConnectErrorRes =
+                serde_json::from_value(serde_json::json!({
+                    "error": "",
+                    "error_description": "",
+                    "errorModel": { "message": message, "object": "error" },
+                }))
+                .unwrap();
+            assert!(
+                matches!(
+                    classify_login_error(&response, 400),
+                    Error::IncorrectPassword { .. }
+                ),
+                "{message}"
+            );
+        }
     }
 
     #[test]
