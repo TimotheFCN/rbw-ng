@@ -341,6 +341,26 @@ pub fn unlock_device() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::UnlockDevice)
 }
 
+// The fingerprint of the device approval an SSH agent request waits for,
+// and the program that made the request.
+pub fn ssh_approval() -> anyhow::Result<(String, String)> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::SshApproval,
+    ))?;
+    match sock.recv()? {
+        rbw::protocol::Response::SshApproval {
+            fingerprint,
+            program,
+        } => Ok((fingerprint, program)),
+        rbw::protocol::Response::Error { error, code } => {
+            Err(agent_error(error, code))
+        }
+        res => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
 // Whether the vault is unlocked, and whether Touch ID can unlock it.
 pub fn status() -> anyhow::Result<(bool, bool)> {
     status_from(connect()?)

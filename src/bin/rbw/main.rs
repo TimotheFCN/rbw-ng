@@ -10,6 +10,7 @@ mod orgs;
 mod scripting;
 mod service;
 mod sock;
+mod text;
 
 #[derive(Debug, Clone, clap::Args)]
 struct FindArgs {
@@ -771,6 +772,21 @@ enum SshAgent {
     },
     #[command(about = "Print the path of the agent's SSH socket")]
     Socket,
+    #[command(
+        about = "Print the fingerprint of the device approval an SSH agent \
+            request waits for",
+        long_about = "Print the fingerprint of the device approval an SSH \
+            agent request waits for (with ssh_unlock_with_device on), \
+            waiting up to a minute for one. It starts neither the agent nor \
+            a request."
+    )]
+    Approval {
+        #[arg(
+            long,
+            help = "Print the fingerprint and the program that asked as JSON"
+        )]
+        json: bool,
+    },
 }
 
 impl SshAgent {
@@ -780,6 +796,7 @@ impl SshAgent {
             Self::Uninstall => "uninstall",
             Self::Status { .. } => "status",
             Self::Socket => "socket",
+            Self::Approval { .. } => "approval",
         }
         .to_string()
     }
@@ -899,7 +916,13 @@ fn main() {
         if json_errors() {
             print_json_error(rbw::error::code(&e), &format!("{e:#}"));
         } else {
-            eprintln!("{e:#}");
+            // the message can quote something from the vault, such as an
+            // entry name, and a terminal acts on the control characters in
+            // it (see text.rs)
+            eprintln!(
+                "{}",
+                text::error_message(&e, text::stderr_is_terminal())
+            );
         }
         std::process::exit(status);
     }
@@ -1189,6 +1212,21 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             SshAgent::Status { json } => service::status(json),
             SshAgent::Socket => {
                 service::socket();
+                Ok(())
+            }
+            SshAgent::Approval { json } => {
+                let (fingerprint, program) = actions::ssh_approval()?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "fingerprint": fingerprint,
+                            "program": program,
+                        })
+                    );
+                } else {
+                    println!("{fingerprint}");
+                }
                 Ok(())
             }
         },

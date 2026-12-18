@@ -13,7 +13,9 @@ pub const HELPER_ARGUMENT: &str = "--confirm-presence";
 const EXIT_APPROVED: i32 = 0;
 const EXIT_DENIED: i32 = 1;
 const EXIT_UNAVAILABLE: i32 = 2;
-const MAX_REASON_LEN: u64 = 1024;
+// A reason can list the programs behind a request, so it is longer than a
+// sentence; the bound only keeps the child from reading an endless one.
+const MAX_REASON_LEN: u64 = 4096;
 
 // A prompt nobody answers should not hold the ssh client forever.
 const PROMPT_TIMEOUT: std::time::Duration =
