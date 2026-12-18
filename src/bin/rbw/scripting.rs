@@ -12,6 +12,9 @@ const NONINTERACTIVE: &str = "RBW_NONINTERACTIVE";
 // A session key from rbw unlock --session, which unlocks the vault again
 // without the master password.
 const SESSION: &str = "RBW_SESSION";
+// How a command unlocks a locked vault, for a program that can't show
+// pinentry: device, for approval on another Bitwarden device.
+const UNLOCK: &str = "RBW_UNLOCK";
 const CLIENT_ID: &str = "RBW_CLIENT_ID";
 const CLIENT_SECRET: &str = "RBW_CLIENT_SECRET";
 // The code of rbw login --code-env, which an argument would show to every
@@ -70,23 +73,56 @@ fn logged_in() -> bool {
         .is_some()
 }
 
+// How a command unlocks a locked vault, from RBW_UNLOCK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlockWith {
+    // unset or empty: pinentry, or the locked error with RBW_NONINTERACTIVE
+    Password,
+    // device approval, as rbw unlock --device
+    Device,
+}
+
+// RBW_UNLOCK. A value rbw doesn't know fails rather than falling back to
+// pinentry, so that a newer value doesn't quietly mean something else on
+// an older rbw.
+fn unlock_with(
+    value: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<UnlockWith> {
+    match value {
+        None => Ok(UnlockWith::Password),
+        Some(value) if value.is_empty() => Ok(UnlockWith::Password),
+        Some(value) if value == "device" => Ok(UnlockWith::Device),
+        Some(_) => Err(coded(
+            ErrorCode::InvalidInput,
+            format!("{UNLOCK} must be device, or unset"),
+        )),
+    }
+}
+
 // The unlock before a command, for a program: with RBW_SESSION, unlock with
-// the session; with RBW_NONINTERACTIVE, fail instead of asking. Returns
-// false when neither is set, for the usual unlock.
+// the session; else with RBW_UNLOCK=device, wait for approval on another
+// device, even with RBW_NONINTERACTIVE as the person answers there; else
+// with RBW_NONINTERACTIVE, fail instead of asking. Returns false when none
+// is set, for the usual unlock.
 pub fn unlock_for_program() -> anyhow::Result<bool> {
     let session = env_secret(SESSION);
-    if session.is_none() && !noninteractive() {
+    let with = unlock_with(std::env::var_os(UNLOCK).as_deref())?;
+    if session.is_none() && with == UnlockWith::Password && !noninteractive()
+    {
         return Ok(false);
     }
+    // device approval can't log in from scratch either
     if !logged_in() {
         return Err(coded(ErrorCode::NotLoggedIn, "not logged in"));
     }
     if crate::actions::unlocked().is_ok() {
         return Ok(true);
     }
-    match session {
-        Some(session) => crate::actions::unlock_session(session)?,
-        None => {
+    match (session, with) {
+        (Some(session), _) => crate::actions::unlock_session(session)?,
+        // the fingerprint and progress go to stderr
+        (None, UnlockWith::Device) => crate::actions::unlock_device()?,
+        (None, UnlockWith::Password) => {
             return Err(coded(ErrorCode::Locked, "the vault is locked"));
         }
     }
@@ -354,6 +390,24 @@ mod test {
             json(vault_status(db(), || Err(anyhow::anyhow!("refused")))),
             r#"{"status":"locked","lastSync":"2026-11-26T10:00:00Z","touchId":false}"#
         );
+    }
+
+    #[test]
+    fn rbw_unlock_takes_device_and_refuses_the_rest() {
+        let with = |value: Option<&str>| {
+            unlock_with(value.map(std::ffi::OsStr::new))
+        };
+        assert_eq!(with(None).unwrap(), UnlockWith::Password);
+        assert_eq!(with(Some("")).unwrap(), UnlockWith::Password);
+        assert_eq!(with(Some("device")).unwrap(), UnlockWith::Device);
+        for refused in ["Device", "device ", "password", "touch-id", "1"] {
+            let error = with(Some(refused)).unwrap_err();
+            assert_eq!(rbw::error::code(&error), ErrorCode::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "RBW_UNLOCK must be device, or unset"
+            );
+        }
     }
 
     #[test]

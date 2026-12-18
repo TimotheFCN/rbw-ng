@@ -17,8 +17,12 @@ opens pinentry, which a program can't answer.
 | When | Code |
 | --- | --- |
 | The account isn't logged in | `not_logged_in` |
-| The vault is locked and there is no session | `locked` |
+| The vault is locked, with no session and no `RBW_UNLOCK=device` | `locked` |
 | Anything else would ask | `input_required` |
+
+A program that can't show pinentry, but whose user can approve on another
+Bitwarden device, can set `RBW_UNLOCK=device` instead (see
+[Unlocking any command with device approval](#unlocking-any-command-with-device-approval)).
 
 ## Errors
 
@@ -268,6 +272,54 @@ onto the socket, a container's socket service) arrives unbound too, so
 whoever can reach a relayed socket can start a request: only enable this
 on an agent socket you trust. Run `rbw config unset ssh_unlock_with_device`
 to restore the default unlock prompt.
+
+### Unlocking any command with device approval
+
+```sh
+RBW_UNLOCK=device rbw get NAME
+```
+
+With `RBW_UNLOCK=device`, a command that finds the vault locked unlocks it
+with device approval, as `rbw unlock --device` does, then goes on: `get`,
+`code`, `list`, `search`, `item get` and every other command that needs an
+unlocked vault. This suits a program that runs one command for a password,
+with its stdin and stdout piped and no terminal for pinentry. The
+fingerprint and progress go to stderr; stdout holds only what the command
+prints, and nothing when it fails. A program must show stderr to the person
+as it comes, not once the command ends, so that they can compare the
+fingerprint before they approve. A program that only collects stderr can
+send it to the terminal instead, for example with `2>/dev/tty`.
+
+Before a command, `rbw` unlocks a locked vault with the first of these that
+applies:
+
+1. `RBW_SESSION`, which unlocks without asking anyone. If the session no
+   longer works, the command fails with `session_invalid` and doesn't fall
+   back to device approval.
+2. `RBW_UNLOCK=device`: device approval.
+3. `RBW_NONINTERACTIVE=1`: the command fails with `locked`.
+4. pinentry, for the master password.
+
+An unlocked vault needs none of them, and the command doesn't wait.
+`RBW_UNLOCK=device` waits for the approval even with
+`RBW_NONINTERACTIVE=1`, since the person answers on another device, not
+here: up to 15 minutes, until the request is approved, denied or canceled.
+Commands that wait at once share one request, and an unlock with the master
+password meanwhile lets them go on, as with `rbw unlock --device`.
+
+Device approval only unlocks; it can't log in. A profile that isn't logged
+in fails with `not_logged_in`, as without `RBW_UNLOCK`. Nor does it open
+[entries that ask for the master password again](#entries-that-ask-for-the-master-password-again):
+reading their closed values still asks through pinentry, or fails with
+`reprompt_required` under `RBW_NONINTERACTIVE`. The command fails
+with the codes of `rbw unlock --device`: `device_approval_denied`,
+`device_approval_expired`, `device_approval_canceled` (for example after
+`rbw lock`) and `device_approval_session_invalid`. Ending the command
+withdraws it from the request, which goes on while other commands wait for
+it. An empty `RBW_UNLOCK` is the same as none. Any other value makes every
+command that needs an unlocked vault fail with `invalid_input`, even when
+the vault is unlocked, so that a value a later release adds never quietly
+means pinentry.
 
 ### Session keys
 
