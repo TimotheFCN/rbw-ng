@@ -98,6 +98,7 @@ fn approved_keys_unlock_personal_and_organization_data() {
             &protected_private_key.to_string(),
             &org_keys,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(unlocked.keys.secret(), &[42; 64]);
@@ -115,6 +116,7 @@ fn approved_keys_unlock_personal_and_organization_data() {
         wrong_key,
         &protected_private_key.to_string(),
         &org_keys,
+        None,
         None,
     )
     .is_err());
@@ -180,6 +182,7 @@ fn approved_keys_unlock_v2_accounts() {
             &protected_private_key,
             &org_keys,
             Some(&account_keys),
+            None,
         )
         .unwrap();
         assert_eq!(unlocked.org_keys["org"].secret(), &[17; 64]);

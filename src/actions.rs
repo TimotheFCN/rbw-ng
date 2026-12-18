@@ -88,6 +88,7 @@ pub fn unlock<S: std::hash::BuildHasher>(
     protected_private_key: &str,
     protected_org_keys: &std::collections::HashMap<String, String, S>,
     account_keys: Option<&crate::db::AccountKeys>,
+    seen_security_version: Option<u64>,
 ) -> Result<Unlocked> {
     let key = vault_key(
         email,
@@ -103,6 +104,7 @@ pub fn unlock<S: std::hash::BuildHasher>(
         protected_private_key,
         protected_org_keys,
         account_keys,
+        seen_security_version,
     )
 }
 
@@ -155,11 +157,15 @@ pub fn vault_key(
     }
 }
 
+// `seen_security_version` is the highest security version the account
+// unlocked with here before (see Db::security_version): keys of a lower one,
+// or of a V1 account, are refused.
 pub fn unlock_with_key<S: std::hash::BuildHasher>(
     key: crate::locked::Keys,
     protected_private_key: &str,
     protected_org_keys: &std::collections::HashMap<String, String, S>,
     account_keys: Option<&crate::db::AccountKeys>,
+    seen_security_version: Option<u64>,
 ) -> Result<Unlocked> {
     let protected_private_key =
         crate::cipherstring::CipherString::new(protected_private_key)?;
@@ -184,6 +190,13 @@ pub fn unlock_with_key<S: std::hash::BuildHasher>(
         }
         (_, None) => 1,
     };
+    // signatures don't expire: a server could serve the keys and the signed
+    // state the account had before it moved up, or before it was V2
+    if seen_security_version
+        .is_some_and(|seen| account_keys.is_none() || security_version < seen)
+    {
+        return Err(Error::AccountKeysRolledBack);
+    }
 
     let mut org_keys = std::collections::HashMap::new();
     for (org_id, protected_org_key) in protected_org_keys {
@@ -878,6 +891,7 @@ pub(crate) mod tests {
                 &v2_private_key(key, b"a private key"),
                 &std::collections::HashMap::<String, String>::new(),
                 keys,
+                None,
             )
         };
         let key = Keys::generate(KeyKind::XAes256Gcm);
@@ -933,6 +947,7 @@ pub(crate) mod tests {
                 .to_string(),
                 &std::collections::HashMap::<String, String>::new(),
                 keys,
+                None,
             )
         };
         assert_eq!(unlock_v1(None).unwrap().security_version, 1);
@@ -946,6 +961,63 @@ pub(crate) mod tests {
             unlock(&key, Some(&v2_account_keys(&stranger, [1; 32], 2))),
             Err(Error::WrongKey)
         ));
+    }
+
+    #[test]
+    fn v2_accounts_refuse_keys_older_than_those_they_had() {
+        use crate::error::Error;
+        use crate::locked::{KeyKind, Keys};
+
+        let key = Keys::generate(KeyKind::XAes256Gcm);
+        let unlock = |version: Option<u64>, seen: Option<u64>| {
+            super::unlock_with_key(
+                key.clone(),
+                &v2_private_key(&key, b"a private key"),
+                &std::collections::HashMap::<String, String>::new(),
+                version
+                    .map(|version| v2_account_keys(&key, [1; 32], version))
+                    .as_ref(),
+                seen,
+            )
+        };
+        // the signed state of a security version, as high as or higher than
+        // the one the account had here
+        for (version, seen) in [(2, None), (2, Some(2)), (3, Some(2))] {
+            assert_eq!(
+                unlock(Some(version), seen).unwrap().security_version,
+                version
+            );
+        }
+        // an older signed state of the account, which still verifies
+        assert!(matches!(
+            unlock(Some(1), Some(2)),
+            Err(Error::AccountKeysRolledBack)
+        ));
+        // the keys of a V1 account, as the account had before it moved to
+        // V2: no signed keys
+        let mut v1 = crate::locked::Vec::new();
+        v1.extend(std::iter::repeat_n(5, 64));
+        let v1 = Keys::new(v1);
+        let unlock_v1 = |seen| {
+            super::unlock_with_key(
+                v1.clone(),
+                &crate::cipherstring::CipherString::encrypt_symmetric(
+                    &v1, b"key",
+                )
+                .unwrap()
+                .to_string(),
+                &std::collections::HashMap::<String, String>::new(),
+                None,
+                seen,
+            )
+        };
+        assert_eq!(unlock_v1(None).unwrap().security_version, 1);
+        for seen in [1, 2] {
+            assert!(matches!(
+                unlock_v1(Some(seen)),
+                Err(Error::AccountKeysRolledBack)
+            ));
+        }
     }
 
     fn db_with_tokens(refresh_token: &str) -> crate::db::Db {

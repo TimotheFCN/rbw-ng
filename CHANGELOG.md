@@ -63,7 +63,7 @@
   every way of logging in and unlocking. Their entries were unreadable
   ("unimplemented cipherstring type: 7", or a JSON error at sync). Unlocking
   checks the signatures over the account's keys and fails if they don't
-  hold. On such an account, `rbw` seals the personal entries it creates or
+  hold, or if they are older than those the account had before. On such an account, `rbw` seals the personal entries it creates or
   edits as the official clients do, so older versions of rbw-ng can't read
   them: update every copy of `rbw` that reads the account. Bank accounts,
   passports and driver's licences are still left out, as are other types

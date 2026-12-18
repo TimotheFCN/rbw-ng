@@ -451,6 +451,7 @@ pub async fn login_success(
         &protected_private_key,
         &db.protected_org_keys,
         db.account_keys.as_ref(),
+        db.security_version,
     );
 
     match res {
@@ -548,6 +549,7 @@ async fn unlock_state(
                 protected_private_key,
                 &db.protected_org_keys,
                 db.account_keys.as_ref(),
+                db.security_version,
             ) {
                 Ok(unlocked) => {
                     unlock_success(state, unlocked, protected_key).await?;
@@ -618,8 +620,10 @@ async fn unlock_with_touch_id(
             protected_private_key,
             &db.protected_org_keys,
             db.account_keys.as_ref(),
+            db.security_version,
         ) {
             Ok(unlocked) => {
+                let security_version = signed_security_version(&unlocked);
                 if set_biometric_unlocked(
                     state.clone(),
                     &biometric_unlock,
@@ -627,6 +631,9 @@ async fn unlock_with_touch_id(
                 )
                 .await
                 {
+                    if let Some(security_version) = security_version {
+                        store_security_version(security_version).await;
+                    }
                     Ok(true)
                 } else {
                     Err(rbw::error::coded(
@@ -870,6 +877,7 @@ pub async fn unlock_success(
         }
     };
 
+    let security_version = signed_security_version(&unlocked);
     let mut state = state.lock().await;
     state.set_unlocked(unlocked);
     #[cfg(target_os = "macos")]
@@ -881,7 +889,40 @@ pub async fn unlock_success(
     if let Some(reprompt_mac) = reprompt_mac {
         store_reprompt_mac(reprompt_mac).await;
     }
+    if let Some(security_version) = security_version {
+        store_security_version(security_version).await;
+    }
     Ok(())
+}
+
+// The security version that an unlock verified the signature of: that of
+// a V2 account.
+pub fn signed_security_version(
+    unlocked: &rbw::actions::Unlocked,
+) -> Option<u64> {
+    (unlocked.keys.kind() == rbw::locked::KeyKind::XAes256Gcm)
+        .then_some(unlocked.security_version)
+}
+
+// Raises the security version under which the account's keys are refused
+// from now on (see Db::security_version). Failing to store it leaves the
+// lower one, as before this unlock.
+pub async fn store_security_version(security_version: u64) {
+    let stored = async {
+        let mut db = load_db().await?;
+        if db
+            .security_version
+            .is_none_or(|seen| seen < security_version)
+        {
+            db.security_version = Some(security_version);
+            save_db(&db).await?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = stored {
+        log::warn!("failed to store the account's security version: {e:#}");
+    }
 }
 
 // After a sync while the vault was locked, which couldn't vouch for the
@@ -991,6 +1032,16 @@ async fn sync_once(
         .protected_key
         .as_deref()
         .is_some_and(|old| old != synced.protected_key);
+    if db.user_id.as_deref() != Some(synced.user_id.as_str()) {
+        // another account under the same address, such as one deleted and
+        // made again
+        db.security_version = None;
+    } else if db.security_version.is_some() && synced.account_keys.is_none() {
+        // the keys of the account before it was V2, which unlocking would
+        // refuse; the local copy keeps those it has
+        return Err(rbw::error::Error::AccountKeysRolledBack)
+            .context("failed to sync database from server");
+    }
     let reprompt_mac = {
         let mut state = state.lock().await;
         state.set_master_password_reprompt(&synced.entries);

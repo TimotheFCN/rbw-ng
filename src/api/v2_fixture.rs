@@ -101,6 +101,7 @@ fn a_v2_account_reads_as_its_clients_wrote_it() {
         &sync.profile.private_key,
         &org_keys,
         account_keys.as_ref(),
+        None,
     )
     .unwrap();
     assert_eq!(unlocked.keys.kind(), crate::locked::KeyKind::XAes256Gcm);

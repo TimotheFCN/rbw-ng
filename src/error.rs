@@ -119,6 +119,14 @@ pub enum Error {
     )]
     InvalidSignature { reason: String },
 
+    // keys that verify, but older than those the account unlocked with here
+    // before: whoever served them went back to them
+    #[error(
+        "the server sent the account's keys in an older form than it did \
+         before: they may have been tampered with on the server"
+    )]
+    AccountKeysRolledBack,
+
     #[error("the value is encrypted for another kind of key")]
     WrongKeyType,
 

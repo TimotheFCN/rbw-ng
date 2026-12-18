@@ -494,6 +494,13 @@ pub struct Db {
     // the signed keys of a V2 account; V1 accounts have none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_keys: Option<AccountKeys>,
+    // the highest security version that the account's signed security
+    // state had when it unlocked here. A server could serve older keys and
+    // an older signed state again, which still verify; rbw refuses them
+    // (see actions::unlock_with_key). Accounts that never unlocked here as
+    // V2 have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_version: Option<u64>,
 
     pub user_id: Option<String>,
 

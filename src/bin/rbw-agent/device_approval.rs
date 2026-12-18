@@ -164,8 +164,11 @@ pub async fn unlock(
                 .context("missing cached private key")?,
             &db.protected_org_keys,
             db.account_keys.as_ref(),
+            db.security_version,
         )
         .context("device approval key could not unlock the cached vault")?;
+        let security_version =
+            crate::actions::signed_security_version(&unlocked);
 
         let mut state = state.lock().await;
         // Cancellation may have arrived since select last polled the receiver.
@@ -181,6 +184,10 @@ pub async fn unlock(
         }
         state.set_unlocked(unlocked);
         state.set_timeout();
+        drop(state);
+        if let Some(security_version) = security_version {
+            crate::actions::store_security_version(security_version).await;
+        }
         Ok(())
     })
     .await?;

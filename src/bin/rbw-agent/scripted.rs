@@ -323,6 +323,7 @@ pub async fn unlock_with(
     let parallelism = db.parallelism;
     let org_keys = db.protected_org_keys.clone();
     let account_keys = db.account_keys.clone();
+    let security_version = db.security_version;
     let email = account.email.clone();
     let master_password = password(typed_password);
     let derive_key = protected_key.clone();
@@ -339,6 +340,7 @@ pub async fn unlock_with(
             &private_key,
             &org_keys,
             account_keys.as_ref(),
+            security_version,
         )
     })
     .await
@@ -413,6 +415,7 @@ pub async fn unlock_session(
         private_key,
         &db.protected_org_keys,
         db.account_keys.as_ref(),
+        db.security_version,
     )
     .map_err(|e| match e {
         // the account's keys, not the session, are at fault
