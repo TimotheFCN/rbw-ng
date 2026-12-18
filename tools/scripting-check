@@ -2246,8 +2246,10 @@ def approving_device(server, email, password):
                        call("/api/accounts/profile")["key"])
 
     def pending():
+        # an answer sets the response date; until then, Vaultwarden 1.37
+        # says requestApproved null and later versions false
         return [request for request in call("/api/auth-requests")["data"]
-                if request["requestApproved"] is None and not request["responseDate"]]
+                if not request["responseDate"]]
 
     def answer(request, approve):
         key = ""
