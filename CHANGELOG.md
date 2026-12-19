@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-19
+
 ### Added
 
 * The `ssh_confirm` prompt says what a signature is for, such as logging in
