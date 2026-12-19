@@ -76,18 +76,22 @@ fn connected_started(
             let started = process_started(pid)?;
             is_running(&pidfd).then_some(started)
         }
-        // the kernel doesn't have SO_PEERPIDFD
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::ENOPROTOOPT | libc::EINVAL)
-            ) =>
-        {
-            process_started(pid)
-        }
-        // ESRCH: the program that connected has exited
+        Err(e) if kernel_lacks_peer_pidfd(&e) => process_started(pid),
+        // the program that connected has exited
         Err(_) => None,
     }
+}
+
+// Whether the kernel has no SO_PEERPIDFD to ask for (before Linux 6.5),
+// which it says with ENOPROTOOPT like for any option it doesn't know. Any
+// other error comes from a kernel that has it and has no pidfd to give for
+// this connection, because the program that connected was reaped: EINVAL
+// from 6.5 on (later kernels give a pidfd of the exited process instead).
+// Taking that for a kernel without the option would read the start time of
+// whatever process has the pid now, in the very case the pidfd is for.
+#[cfg(target_os = "linux")]
+fn kernel_lacks_peer_pidfd(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ENOPROTOOPT)
 }
 
 #[cfg(target_os = "macos")]
@@ -305,17 +309,31 @@ impl Step {
     }
 }
 
-// The programs behind a sign request: the ones an approval covers, and
-// where the request came from when the kernel lets the agent name a program
-// above them, such as the terminal that started the session.
+// The programs behind a sign request: the ones a prompt lists, from the one
+// that asked up, how many of them an approval covers, and where the request
+// came from when the kernel lets the agent name a program above them, such
+// as the terminal that started the session.
+//
+// A prompt lists the programs an approval covers. When it covers none, as
+// for a program of another user (sudo ssh) or one that goes by a shell's
+// name, the prompt still names the program that asked, and never only the
+// one at the top, which is a terminal or the init system whatever asked.
 pub struct Chain {
-    covered: Vec<Step>,
+    shown: Vec<Step>,
+    // how many of `shown` an approval covers, from the first
+    covered: usize,
     started_from: Option<String>,
 }
 
 impl Chain {
+    // The programs a prompt lists.
+    pub fn shown(&self) -> &[Step] {
+        &self.shown
+    }
+
+    // Those of them that an approval covers.
     pub fn covered(&self) -> &[Step] {
-        &self.covered
+        &self.shown[..self.covered]
     }
 
     pub fn started_from(&self) -> Option<&str> {
@@ -325,18 +343,18 @@ impl Chain {
     // The kernel's name for the program that connected, when an approval
     // can cover it.
     pub fn asking_kernel_name(&self) -> Option<&str> {
-        self.covered.first().map(|step| step.kernel_name.as_str())
+        self.covered().first().map(|step| step.kernel_name.as_str())
     }
 
     // What an approval for this request covers.
     pub fn ids(&self) -> Vec<Id> {
-        self.covered.iter().filter_map(|step| step.id).collect()
+        self.covered().iter().filter_map(|step| step.id).collect()
     }
 
     // For the log: the same chain on one line.
     pub fn one_line(&self) -> String {
         let mut out = self
-            .covered
+            .shown
             .iter()
             .map(Step::log_label)
             .collect::<Vec<_>>()
@@ -356,6 +374,14 @@ impl Chain {
 
 #[cfg(test)]
 impl Chain {
+    // A program that asked and that no approval covers, inside another.
+    pub fn uncovered(name: &str, inside: &str) -> Self {
+        let mut chain = Self::of(&[name]);
+        chain.covered = 0;
+        chain.started_from = Some(inside.to_string());
+        chain
+    }
+
     // Programs of the agent's own user, from the one that asked up, each
     // covered by an approval.
     pub fn of(names: &[&str]) -> Self {
@@ -370,9 +396,10 @@ impl Chain {
                 interactive_shell: false,
                 id: Some(Id::new(pid, 1)),
             })
-            .collect();
+            .collect::<Vec<_>>();
         Self {
-            covered,
+            covered: covered.len(),
+            shown: covered,
             started_from: None,
         }
     }
@@ -397,12 +424,8 @@ impl Id {
 // and so names "an unknown program" and covers nothing, when the process
 // behind the peer's pid is no longer the one that connected.
 pub fn describe_chain(peer: Option<Peer>) -> Chain {
-    let unknown = Chain {
-        covered: Vec::new(),
-        started_from: None,
-    };
     let Some(peer) = peer else {
-        return unknown;
+        return chain_from(Vec::new());
     };
     let Some(started) = peer.started else {
         log::warn!(
@@ -410,34 +433,40 @@ pub fn describe_chain(peer: Option<Peer>) -> Chain {
              connection was accepted",
             peer.pid
         );
-        return unknown;
+        return chain_from(Vec::new());
     };
-    let mut steps = walk(peer.pid, started);
+    let steps = walk(peer.pid, started);
     if steps.is_empty() {
         log::warn!(
             "the program that connected (pid {}) has exited, or its pid now \
              belongs to another program",
             peer.pid
         );
-        return unknown;
     }
+    chain_from(steps)
+}
+
+// The chain of the programs behind a request, from the one that asked up.
+fn chain_from(mut steps: Vec<Step>) -> Chain {
     // what the agent can identify (owned by the same user, with a start
     // time) is what an approval can cover
     let identifiable =
         steps.iter().take_while(|step| step.id.is_some()).count();
-    let mut covered_len = covered_len(&steps, identifiable);
     // the prompt can only show so much, and what it can't show is not
     // covered either: what the person approves is what they see
-    covered_len = covered_len.min(MAX_COVERED_STEPS);
+    let covered = covered_len(&steps, identifiable).min(MAX_COVERED_STEPS);
+    // the program that asked is shown even when no approval covers it
+    let shown = covered.max(1).min(steps.len());
     // the programs above them started the line: name the one at the top,
     // which is the program the person started
     let started_from = steps
-        .get(covered_len..)
+        .get(shown..)
         .and_then(<[Step]>::last)
         .map(|step| step.name.clone());
-    steps.truncate(covered_len);
+    steps.truncate(shown);
     Chain {
-        covered: steps,
+        shown: steps,
+        covered,
         started_from,
     }
 }
@@ -1469,6 +1498,19 @@ mod tests {
         }
     }
 
+    // What kernels from 6.5 on say when the program that connected was
+    // reaped isn't what a kernel without peer pidfds says: only that one
+    // leaves the start time of whatever has the pid now to go by.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_kernel_without_peer_pidfds_goes_by_the_pid_alone() {
+        let errno = std::io::Error::from_raw_os_error;
+        assert!(super::kernel_lacks_peer_pidfd(&errno(libc::ENOPROTOOPT)));
+        for reaped in [libc::EINVAL, libc::ESRCH] {
+            assert!(!super::kernel_lacks_peer_pidfd(&errno(reaped)));
+        }
+    }
+
     // A program that connects and exits before the agent looks at it: its
     // pid can't be put down to whatever has it later.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1681,6 +1723,47 @@ mod tests {
         let steps = chain_of(cmdlines);
         let len = super::covered_len(&steps, steps.len());
         steps[..len].iter().map(|step| step.name.clone()).collect()
+    }
+
+    // Before, a prompt for a request that no approval covers named the
+    // program at the top alone: "Allow systemd to log in...".
+    #[test]
+    fn a_prompt_names_the_program_that_asked_when_nothing_is_covered() {
+        let with_ids = |mut steps: Vec<super::Step>, identifiable: usize| {
+            for step in steps.iter_mut().take(identifiable) {
+                step.id = Some(super::Id::new(step.pid, 1));
+            }
+            steps
+        };
+        // a program that goes by a shell's name, and one of another user
+        // (sudo ssh), which the agent can't identify
+        for (steps, asked) in [
+            (with_ids(chain_of(&["bash", "xterm", "systemd"]), 3), "bash"),
+            (with_ids(chain_of(&["ssh", "sudo", "fish"]), 0), "ssh"),
+        ] {
+            let top = steps.last().unwrap().name.clone();
+            let chain = super::chain_from(steps);
+            assert!(chain.covered().is_empty());
+            assert_eq!(chain.ids(), Vec::new());
+            assert_eq!(chain.asking_kernel_name(), None);
+            let shown: Vec<_> =
+                chain.shown().iter().map(|step| &step.name).collect();
+            assert_eq!(shown, [asked]);
+            assert_eq!(chain.started_from(), Some(top.as_str()));
+            assert!(chain.one_line().starts_with(asked));
+        }
+        // what an approval covers is what the prompt lists
+        let chain = super::chain_from(with_ids(
+            chain_of(&["ssh", "git", "fish", "xterm"]),
+            4,
+        ));
+        assert_eq!(chain.covered().len(), 2);
+        assert_eq!(chain.shown().len(), 2);
+        assert_eq!(chain.started_from(), Some("xterm"));
+        // and a program that is gone has no chain
+        let chain = super::chain_from(vec![]);
+        assert!(chain.shown().is_empty());
+        assert_eq!(chain.one_line(), "an unknown program");
     }
 
     #[test]

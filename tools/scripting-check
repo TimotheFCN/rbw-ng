@@ -516,6 +516,11 @@ def member(server, password):
                             "nor taken out of a read-only collection")):
             error = rbw.error(*args)
             check(f"{what}", error["code"] == "forbidden", str(error))
+        # by name too, without asking the server
+        error = rbw.error("edit", "Old note", stdin="new\n")
+        check("nor edited by name", error["code"] == "forbidden", str(error))
+        error = rbw.error("remove", "Old note")
+        check("nor removed by name", error["code"] == "forbidden", str(error))
 
         note = {"type": 2, "name": "Team note", "notes": "hello", "secureNote": {"type": 0},
                 "organizationId": org_id}
@@ -1560,6 +1565,8 @@ def scenario(server, password):
         rbw.fails("item", "list", env=quiet, needle="not logged in")
         check("errors have codes", rbw.error("item", "list") == {
             "code": "not_logged_in", "message": "rbw item list: not logged in"})
+        check("for sync too", rbw.error("sync") == {
+            "code": "not_logged_in", "message": "rbw sync: not logged in"})
         check("a wrong password has its code",
               rbw.error("login", "--password-stdin", stdin="wrong")["code"]
               == "incorrect_password")
@@ -2168,6 +2175,128 @@ def two_step(server, password):
         rbw.run("login", "--password-stdin", "--method", "0", "--code-env",
                 stdin=password, env={**quiet, "RBW_CODE": totp(secret)})
         check("login with the code in RBW_CODE",
+              rbw.json("status", "--json")["status"] == "unlocked")
+    finally:
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+class Mail:
+    """The mail a server sends, when the address it sends to (its SMTP_HOST
+    and SMTP_PORT, without TLS or a login) is one this computer has."""
+
+    def __init__(self, address):
+        import socket
+        import threading
+
+        host, _, port = address.rpartition(":")
+        self.mails = []
+        self.listener = socket.create_server((host, int(port)))
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        import threading
+
+        while True:
+            connection, _ = self.listener.accept()
+            threading.Thread(target=self.take, args=(connection,), daemon=True).start()
+
+    def take(self, connection):
+        """One SMTP conversation: every command is fine, and what DATA
+        brings is a mail for the recipients named before it."""
+        with connection, connection.makefile("rwb", buffering=0) as stream:
+            def say(line):
+                stream.write(line.encode() + b"\r\n")
+
+            say("220 scripting-check")
+            recipients, data = [], None
+            for line in stream:
+                if data is not None:
+                    if line.rstrip(b"\r\n") == b".":
+                        self.mails.append((recipients, b"".join(data)))
+                        recipients, data = [], None
+                        say("250 taken")
+                    else:
+                        data.append(line)
+                    continue
+                command = line.decode(errors="replace").strip()
+                if command.upper().startswith("RCPT TO:"):
+                    recipients.append(command[8:].strip().strip("<>").lower())
+                if command.upper().startswith("DATA"):
+                    data = []
+                    say("354 go on")
+                elif command.upper().startswith("QUIT"):
+                    say("221 bye")
+                    return
+                else:
+                    say("250 fine")
+
+    def codes(self, email):
+        """The six-digit codes mailed to the address so far, oldest first."""
+        import quopri
+        import re
+
+        codes = []
+        for recipients, data in list(self.mails):
+            if email.lower() in recipients:
+                body = quopri.decodestring(data.partition(b"\r\n\r\n")[2])
+                codes += re.findall(r"(?<![\d#&])\b(\d{6})\b", body.decode(errors="replace"))[:1]
+        return codes
+
+    def code(self, email, after):
+        """The code of the first mail to the address past its first
+        `after` ones, once it arrives."""
+        for _ in range(100):
+            codes = self.codes(email)
+            if len(codes) > after:
+                return codes[after]
+            time.sleep(0.1)
+        return None
+
+
+def enable_email(server, email, password, mail):
+    """Turns on two-step login with emailed codes."""
+    call, master_hash = api(server, email, password)
+    body = {"email": email, "masterPasswordHash": master_hash}
+    # newer servers add a token proving the password check
+    token = call("/api/two-factor/get-email",
+                 {"masterPasswordHash": master_hash}).get("userVerificationToken")
+    if token:
+        body["userVerificationToken"] = token
+    call("/api/two-factor/send-email", body)
+    code = mail.code(email, 0)
+    if not code:
+        raise AssertionError("the server mailed no code to turn on emailed two-step codes")
+    call("/api/two-factor/email", {**body, "token": code}, method="PUT")
+
+
+def emailed_two_step(server, password, mail):
+    """Two-step login with a code the server emails: it sends one only when
+    the client asks for it, as clients since 2025.5 do."""
+    email = f"scripting-mail-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    enable_email(server, email, password, mail)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, email)
+    try:
+        error = rbw.error("login", "--password-stdin", stdin=password)
+        check("login asks for the emailed code",
+              error["code"] == "two_step_required" and error["methods"] == [1], str(error))
+        sent = len(mail.codes(email))
+        check("and has mailed none before it is asked to", sent == 1, str(sent))
+        error = rbw.error("login", "--password-stdin", "--method", "1", "--code", "",
+                          stdin=password)
+        check("asking for the code says that it was sent",
+              error["code"] == "two_step_code_sent", str(error))
+        code = mail.code(email, sent)
+        check("and the server mails it", code is not None, str(mail.codes(email)))
+        wrong = f"{(int(code) + 1) % 1_000_000:06}"
+        error = rbw.error("login", "--password-stdin", "--method", "1", "--code", wrong,
+                          stdin=password)
+        check("a wrong emailed code is refused", error["code"] == "incorrect_code", str(error))
+        rbw.run("login", "--password-stdin", "--method", "1", "--code-env", stdin=password,
+                env={"RBW_NONINTERACTIVE": "1", "RBW_CODE": code})
+        check("login with the emailed code",
               rbw.json("status", "--json")["status"] == "unlocked")
     finally:
         rbw.stop()
@@ -2791,15 +2920,26 @@ def main():
     parser.add_argument("--bin", default=BIN,
                         help="directory of the rbw and rbw-agent to run "
                              "(default: target/debug)")
+    parser.add_argument("--mail", metavar="HOST:PORT",
+                        help="check two-step codes sent by email, and nothing "
+                             "else: the address the server sends its mail to "
+                             "(its SMTP_HOST and SMTP_PORT, with "
+                             "SMTP_SECURITY=off), on which the check listens. A "
+                             "server that sends mail has invitations accepted "
+                             "by mail, so the other checks need one that doesn't")
     parser.add_argument("--v2", action="store_true",
                         help="also check V2 accounts, which need a server that "
-                             "has them and cryptography with ML-DSA (46 or later)")
+                             "has them and cryptography with ML-DSA (51 or later)")
     args = parser.parse_args()
     BIN = os.path.abspath(args.bin)
     for name in ("rbw", "rbw-agent"):
         if not os.access(os.path.join(BIN, name), os.X_OK):
             parser.error(f"no {name} in {BIN}")
     try:
+        if args.mail:
+            emailed_two_step(args.server, args.password, Mail(args.mail))
+            print(f"{PASSED} checks passed")
+            return
         scenario(args.server, args.password)
         member(args.server, args.password)
         two_step(args.server, args.password)

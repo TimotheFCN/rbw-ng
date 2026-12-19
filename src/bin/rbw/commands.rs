@@ -11,9 +11,6 @@ use crate::text::{
     stdout_is_terminal,
 };
 
-// The default number of seconds the generated TOTP
-// code lasts for before a new one must be generated
-
 const MISSING_CONFIG_HELP: &str =
     "Before using rbw, you must configure the email address you would like to \
     use to log in to the server by running:\n\n    \
@@ -450,7 +447,7 @@ impl DecryptedCipher {
                                 out.line(&code);
                             }
                             Err(e) => {
-                                eprintln!("{e}");
+                                crate::text::warn(e);
                             }
                         }
                     }
@@ -1038,7 +1035,7 @@ impl<'a> Output<'a> {
             match clipboard_store(value) {
                 Ok(()) => true,
                 Err(e) => {
-                    eprintln!("{e}");
+                    crate::text::warn(e);
                     false
                 }
             }
@@ -1481,7 +1478,10 @@ pub fn sync() -> anyhow::Result<()> {
     if crate::scripting::noninteractive()
         && load_db_meta().map_or(true, |db| db.needs_login())
     {
-        anyhow::bail!("not logged in");
+        return Err(rbw::error::coded(
+            rbw::protocol::ErrorCode::NotLoggedIn,
+            "not logged in",
+        ));
     }
     crate::actions::login()?;
     crate::actions::sync()?;
@@ -2198,6 +2198,7 @@ pub fn edit(
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
     // before the editor opens, so that what the person types isn't lost
+    crate::items::check_writable(&entry)?;
     require_revision_date(entry.revision_date.as_deref())?;
 
     let (edited, typed) = if let Some(field) = field {
@@ -3150,6 +3151,7 @@ pub fn remove(
     let scope = scope(&db, org, collection, ignore_case)?;
     let (entry, _) =
         find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
+    crate::items::check_writable(&entry)?;
 
     let written =
         rbw::actions::remove(access_token, refresh_token, &entry.id)?;
@@ -3416,10 +3418,10 @@ fn editable_field_names(
                     == Some(rbw::protocol::ErrorCode::RepromptRequired) => {}
             // any other failure only removes that suggestion too
             Err(err) => {
-                eprintln!(
+                crate::text::warn(format_args!(
                     "failed to decrypt a field name: {}",
                     err.into_error()
-                );
+                ));
             }
         }
     }

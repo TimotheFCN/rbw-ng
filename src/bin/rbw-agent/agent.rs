@@ -107,7 +107,7 @@ impl Agent {
                     });
                 }
                 Event::Timeout(()) => {
-                    self.state.lock().await.clear();
+                    self.state.lock().await.timed_out();
                 }
                 Event::Logout(()) => {
                     self.state.lock().await.clear_all();

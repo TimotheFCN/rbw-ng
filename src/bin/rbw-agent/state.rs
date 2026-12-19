@@ -340,6 +340,15 @@ impl State {
         self.views = Some(crate::views::Views::new());
     }
 
+    // Goes on with what an unlock with the account key the agent holds
+    // gives now that a sync changed the account's other keys: those of its
+    // organizations, and its security version. The views and what else the
+    // agent keeps while unlocked stay.
+    pub fn refresh_keys(&mut self, unlocked: rbw::actions::Unlocked) {
+        self.org_keys = Some(unlocked.org_keys);
+        self.security_version = unlocked.security_version;
+    }
+
     pub fn set_timeout(&self) {
         self.timeout.set(self.timeout_duration);
     }
@@ -348,6 +357,18 @@ impl State {
     // check its deadline before serving a request.
     pub fn lock_if_expired(&mut self) {
         if self.timeout.expired() {
+            self.timed_out();
+        }
+    }
+
+    // The lock timer ran out. Requests on a locked vault set it too, as an
+    // SSH request that pinentry is to unlock does, and then it has nothing
+    // to lock: what waits to unlock the vault, such as a device approval,
+    // isn't the timer's to stop.
+    pub fn timed_out(&mut self) {
+        if self.needs_unlock() {
+            self.timeout.clear();
+        } else {
             self.clear();
         }
     }
@@ -425,13 +446,8 @@ impl State {
         }
     }
 
-    // The MACs that let a later agent trust the local copy of the vault,
-    // when the vault is unlocked and the agent knows the vault.
-    pub fn known_macs(&self) -> Option<crate::reprompt::Macs> {
-        self.macs_of(self.known.as_ref()?)
-    }
-
-    // The same for a vault the agent is about to learn, when the vault is
+    // The MACs that let a later agent trust the local copy of the vault
+    // once it holds a vault the agent is about to learn, when the vault is
     // unlocked.
     pub fn macs_of(
         &self,

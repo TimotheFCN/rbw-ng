@@ -19,6 +19,7 @@ mod session;
 mod signed;
 mod sock;
 mod ssh_agent;
+mod ssh_socket;
 mod state;
 mod timeout;
 mod views;

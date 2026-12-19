@@ -1,4 +1,4 @@
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::OwnedFd;
 
 use signature::{RandomizedSigner as _, SignatureEncoding as _, Signer as _};
 
@@ -42,26 +42,40 @@ impl SshAgent {
             listeners.push(tokio::net::UnixListener::bind(&path)?);
         }
 
-        futures::future::try_join_all(listeners.into_iter().map(
-            |listener| ssh_agent_lib::agent::listen(listener, self.clone()),
-        ))
+        futures::future::try_join_all(
+            listeners
+                .into_iter()
+                .map(|listener| self.clone().serve(listener)),
+        )
         .await?;
 
         Ok(())
     }
+
+    // Serves one socket (see ssh_socket.rs).
+    pub async fn serve(
+        self,
+        listener: tokio::net::UnixListener,
+    ) -> Result<(), ssh_agent_lib::error::AgentError> {
+        ssh_agent_lib::agent::listen(
+            crate::ssh_socket::Listener::new(listener),
+            self,
+        )
+        .await
+    }
 }
 
-impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
+impl ssh_agent_lib::agent::Agent<crate::ssh_socket::Listener> for SshAgent {
     fn new_session(
         &mut self,
-        socket: &tokio::net::UnixStream,
+        connection: &crate::ssh_socket::Connection,
     ) -> impl ssh_agent_lib::agent::Session {
         SshSession {
             state: self.state.clone(),
-            peer: crate::peer::peer(socket),
+            peer: crate::peer::peer(connection.stream()),
             chain: None,
             binding: SessionBinding::Unbound,
-            socket: socket.as_fd().try_clone_to_owned(),
+            socket: connection.socket(),
         }
     }
 }
@@ -269,9 +283,10 @@ impl SshSession {
     //   binds the connection as forwarded, and the program on this end of
     //   it is ssh, so that excludes a forwarded request, and a relay isn't
     //   ssh-keygen.
-    // Anything else is asked every time. A relay that runs as ssh itself,
-    // such as the `ssh -R` that forwards a socket, still looks like a local
-    // ssh.
+    // Anything else is asked every time, and so is a user or a namespace
+    // that the prompt can't show as it is (see shown_whole). A relay that
+    // runs as ssh itself, such as the `ssh -R` that forwards a socket,
+    // still looks like a local ssh.
     fn target(
         &self,
         data: &[u8],
@@ -297,7 +312,9 @@ impl SshSession {
                     }
                     _ => None,
                 };
-                let keep = server.is_some() && asking == Some("ssh");
+                let keep = server.is_some()
+                    && asking == Some("ssh")
+                    && shown_whole(&user);
                 (
                     Some(Target::Login {
                         user,
@@ -308,7 +325,8 @@ impl SshSession {
             }
             Signed::Sshsig { namespace } => {
                 let keep = self.binding == SessionBinding::Unbound
-                    && asking == Some("ssh-keygen");
+                    && asking == Some("ssh-keygen")
+                    && shown_whole(&namespace);
                 (Some(Target::Sshsig { namespace }), keep)
             }
             Signed::Other => (None, false),
@@ -351,9 +369,6 @@ impl SshSession {
         let for_what = target
             .as_ref()
             .map_or_else(String::new, |target| format!(" ({target})"));
-        let description =
-            crate::peer::printable(key_name, MAX_KEY_NAME_CHARS);
-
         if let Some(target) = kept_for.filter(|_| !ttl.is_zero()) {
             let mut state = self.state.lock().await;
             state.lock_if_expired();
@@ -411,7 +426,7 @@ impl SshSession {
         // name of the entry is for the person reading the prompt: the log
         // keeps the key's fingerprint and the programs.
         log::info!("asking to sign with {key}{for_what} for {one_line}");
-        let action = action_text(&description, target.as_ref());
+        let action = action_text(key_name, target.as_ref());
         let (text, shown) = {
             let chain = self.ensure_chain();
             prompt_text(
@@ -423,10 +438,12 @@ impl SshSession {
                 PROMPT_BUDGET,
             )
         };
-        self.ask(&text).await.map_err(|e| {
-            log::warn!("refused to sign with {key}: {e:#}");
-            ssh_agent_lib::error::AgentError::Other(e.into())
-        })?;
+        crate::ssh_socket::while_connected(&self.socket, self.ask(&text))
+            .await
+            .map_err(|e| {
+                log::warn!("refused to sign with {key}: {e:#}");
+                ssh_agent_lib::error::AgentError::Other(e.into())
+            })?;
 
         // the key was decrypted before the request waited for the prompt
         // and the ones queued ahead of it, so don't sign if the agent
@@ -488,20 +505,37 @@ fn fingerprint(blob: &[u8]) -> Option<String> {
     )
 }
 
+// A name as the prompt shows it between quotes: printable, and with no
+// quote of its own, which would end it early and let what follows pass for
+// the prompt's own words. The names of entries come from the vault, which
+// can be shared with others, and the program that asks chooses the user
+// and the namespace: `x" with the SSH key "prod` read as another key, and
+// a key named after a server's host key as another server.
+fn quoted(name: &str, max_chars: usize) -> String {
+    crate::peer::printable(name, max_chars).replace('"', "'")
+}
+
+// Whether the prompt shows a user or a namespace as it is. One that it
+// cuts or changes reads the same as others that aren't it, so an approval
+// that is kept for it is one for something the person didn't see.
+fn shown_whole(name: &str) -> bool {
+    quoted(name, MAX_PROMPT_NAME_CHARS) == name
+}
+
 // What the signature does, in the words of the prompt: "log in as "git"
 // with the SSH key "work" to the server whose host key is SHA256:...", or
 // "sign for "git" with the SSH key "work"". The user and the namespace are
-// in the data that gets signed, so they say what the signature is for, but
-// they are chosen by the program that asks, so they are made printable.
+// in the data that gets signed, so they say what the signature is for.
 fn action_text(
     key_name: &str,
     target: Option<&crate::signed::Target>,
 ) -> String {
     use crate::signed::Target;
 
+    let key_name = quoted(key_name, MAX_KEY_NAME_CHARS);
     match target {
         Some(Target::Login { user, host_key }) => {
-            let user = crate::peer::printable(user, MAX_PROMPT_NAME_CHARS);
+            let user = quoted(user, MAX_PROMPT_NAME_CHARS);
             let server = host_key.as_ref().map_or_else(String::new, |key| {
                 format!(" to the server whose host key is {key}")
             });
@@ -510,8 +544,7 @@ fn action_text(
             )
         }
         Some(Target::Sshsig { namespace }) => {
-            let namespace =
-                crate::peer::printable(namespace, MAX_PROMPT_NAME_CHARS);
+            let namespace = quoted(namespace, MAX_PROMPT_NAME_CHARS);
             format!(
                 "sign for \"{namespace}\" with the SSH key \"{key_name}\""
             )
@@ -616,39 +649,27 @@ fn prompt_text(
     forwarded: bool,
     budget: PromptBudget,
 ) -> (String, usize) {
-    let steps = chain.covered();
+    let steps = chain.shown();
     if steps.is_empty() {
-        let who = chain
-            .started_from()
-            .map(|name| crate::peer::printable(name, MAX_PROMPT_NAME_CHARS));
-        let text = match (style, forwarded, who) {
-            (PromptStyle::Macos, true, Some(who)) => {
-                format!("{action} for a forwarded SSH connection from {who}")
-            }
-            (PromptStyle::Macos, true, None) => {
+        let text = match (style, forwarded) {
+            (PromptStyle::Macos, true) => {
                 format!("{action} for a forwarded SSH connection")
             }
-            (PromptStyle::Macos, false, Some(who)) => {
-                format!("{action} for {who}")
-            }
-            (PromptStyle::Macos, false, None) => {
+            (PromptStyle::Macos, false) => {
                 format!("{action} for an unknown program")
             }
-            (PromptStyle::Pinentry, true, Some(who)) => format!(
-                "Allow a forwarded SSH connection from {who} to {action}?"
-            ),
-            (PromptStyle::Pinentry, true, None) => {
+            (PromptStyle::Pinentry, true) => {
                 format!("Allow a forwarded SSH connection to {action}?")
             }
-            (PromptStyle::Pinentry, false, Some(who)) => {
-                format!("Allow {who} to {action}?")
-            }
-            (PromptStyle::Pinentry, false, None) => {
+            (PromptStyle::Pinentry, false) => {
                 format!("Allow an unknown program to {action}?")
             }
         };
         return (not_rich_text(style, text), 0);
     }
+    // nothing to keep an approval for: the program that asked is listed,
+    // and asked about every time
+    let cache_ttl = cache_ttl.filter(|_| !chain.covered().is_empty());
 
     let mut lines = match (style, cache_ttl, forwarded) {
         (PromptStyle::Macos, Some(ttl), _) => vec![
@@ -1168,6 +1189,10 @@ mod tests {
             bound().target(&login(SESSION_ID, "git", None), Some("ssh")),
             (Some(to_server.clone()), true)
         );
+        // but not one for a user that the prompt can't show as it is
+        let (_, keep) =
+            bound().target(&login(SESSION_ID, "a\"b", None), Some("ssh"));
+        assert!(!keep);
         assert_eq!(
             bound().target(
                 &login(SESSION_ID, "git", Some(&host_key_blob())),
@@ -1334,6 +1359,21 @@ mod tests {
             dummy_session().target(&sshsig("git"), Some("ssh-keygen")),
             (git.clone(), true)
         );
+        // a namespace that the prompt cuts or changes reads like others,
+        // so it is asked about every time
+        let long = "n".repeat(MAX_PROMPT_NAME_CHARS + 1);
+        for namespace in [long.as_str(), "a\"b", "a\u{202e}b", "a  b"] {
+            assert_eq!(
+                dummy_session()
+                    .target(&sshsig(namespace), Some("ssh-keygen")),
+                (
+                    Some(Target::Sshsig {
+                        namespace: namespace.to_string(),
+                    }),
+                    false
+                )
+            );
+        }
         // not when another program asks: a relay, or an ssh that forwards
         // the agent
         for asking in [Some("ssh"), Some("socat"), Some("ssh-keygenx"), None]
@@ -1368,6 +1408,19 @@ mod tests {
     #[test]
     fn the_prompt_says_what_the_signature_is_for() {
         use crate::signed::Target;
+
+        // a name can't end its quotes and go on in the prompt's words
+        assert_eq!(
+            action_text(
+                "work\" to the server whose host key is \"SHA256:xyz",
+                Some(&Target::Login {
+                    user: "x\" with the SSH key \"prod".to_string(),
+                    host_key: None,
+                })
+            ),
+            "log in as \"x' with the SSH key 'prod\" with the SSH key \
+             \"work' to the server whose host key is 'SHA256:xyz\""
+        );
 
         assert_eq!(
             action_text("work", None),
@@ -1491,6 +1544,42 @@ mod tests {
 
     // The prompt is one line of text in the system dialog, so the chain has
     // to be one program per line.
+    #[test]
+    fn the_prompt_names_a_program_that_no_approval_covers() {
+        let chain = crate::peer::Chain::uncovered("bash", "xterm");
+        let ttl = std::time::Duration::from_secs(600);
+        for cache_ttl in [Some(ttl), None] {
+            let (text, kept) = prompt_text(
+                &chain,
+                &action_text("work", None),
+                PromptStyle::Pinentry,
+                cache_ttl,
+                false,
+                PINENTRY_BUDGET,
+            );
+            assert_eq!(
+                text,
+                "Allow this program to sign with the SSH key \"work\"?\n  \
+                 bash (pid 10)\n(inside xterm)"
+            );
+            assert_eq!(kept, 0);
+            let (text, kept) = prompt_text(
+                &chain,
+                &action_text("work", None),
+                PromptStyle::Macos,
+                cache_ttl,
+                false,
+                MACOS_BUDGET,
+            );
+            assert_eq!(
+                text,
+                "sign with the SSH key \"work\" for:\n  bash (pid 10)\n\
+                 (inside xterm)"
+            );
+            assert_eq!(kept, 0);
+        }
+    }
+
     #[tokio::test]
     async fn the_prompt_lists_the_programs_one_under_another() {
         let (a, _b) = tokio::net::UnixStream::pair().unwrap();

@@ -2,6 +2,9 @@ use zeroize::Zeroize as _;
 
 const LEN: usize = 4096;
 
+// How many bytes a `Vec` holds: `extend` panics past it.
+pub const CAPACITY: usize = LEN;
+
 static REGION_LOCK_WORKS: std::sync::OnceLock<bool> =
     std::sync::OnceLock::new();
 // whether a lock failed after the first ones worked, to say so only once

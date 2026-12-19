@@ -368,7 +368,12 @@ struct ConnectErrorRes {
     error_description: Option<String>,
     #[serde(rename = "ErrorModel", alias = "errorModel")]
     error_model: Option<ConnectErrorResErrorModel>,
-    #[serde(rename = "TwoFactorProviders", alias = "twoFactorProviders")]
+    #[serde(
+        default,
+        rename = "TwoFactorProviders",
+        alias = "twoFactorProviders",
+        deserialize_with = "known_two_factor_providers"
+    )]
     two_factor_providers: Option<Vec<TwoFactorProviderType>>,
     #[serde(rename = "TwoFactorProviders2", alias = "twoFactorProviders2")]
     two_factor_providers2:
@@ -378,6 +383,24 @@ struct ConnectErrorRes {
         alias = "ssoEmail2faSessionToken"
     )]
     sso_email_2fa_session_token: Option<String>,
+}
+
+// The providers of the list that rbw knows. A server may offer one it
+// doesn't, which is no reason to fail the login: the others still work.
+fn known_two_factor_providers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<TwoFactorProviderType>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let providers: Option<Vec<serde_json::Value>> =
+        serde::Deserialize::deserialize(deserializer)?;
+    Ok(providers.map(|providers| {
+        providers
+            .into_iter()
+            .filter_map(|provider| serde_json::from_value(provider).ok())
+            .collect()
+    }))
 }
 
 impl ConnectErrorRes {
@@ -419,16 +442,22 @@ struct ConnectRefreshTokenRes {
     refresh_token: Option<String>,
 }
 
-#[derive(serde::Serialize, Debug)]
+// Asks the server to email a two-step login code. Servers want proof that
+// the login got as far as its password: Bitwarden's takes the token it
+// gave with the failed login or the master password hash, and Vaultwarden
+// goes by the device, which it knows from that login.
+#[derive(serde::Serialize)]
 struct SendEmailLoginReq {
     email: String,
-    #[serde(rename = "DeviceIdentifier", alias = "deviceIdentifier")]
+    #[serde(rename = "masterPasswordHash")]
+    master_password_hash: String,
+    #[serde(rename = "deviceIdentifier")]
     device_identifier: String,
     #[serde(
-        rename = "SsoEmail2faSessionToken",
-        alias = "ssoEmail2faSessionToken"
+        rename = "ssoEmail2FaSessionToken",
+        skip_serializing_if = "Option::is_none"
     )]
-    sso_email_2fa_session_token: String,
+    sso_email_2fa_session_token: Option<String>,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -2080,13 +2109,15 @@ impl Client {
         &self,
         email: &str,
         device_id: &str,
-        sso_email_2fa_session_token: &str,
+        password_hash: &crate::locked::PasswordHash,
+        sso_email_2fa_session_token: Option<&str>,
     ) -> Result<()> {
         let send_email_login_req = SendEmailLoginReq {
             email: email.to_string(),
+            master_password_hash: crate::base64::encode(password_hash.hash()),
             device_identifier: device_id.to_string(),
             sso_email_2fa_session_token: sso_email_2fa_session_token
-                .to_string(),
+                .map(ToString::to_string),
         };
 
         let client = self.reqwest_client().await?;
@@ -2979,14 +3010,27 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
                     // a security key's answer that Vaultwarden refuses
                     | "Webauthn"
                     | "Credential not present"
-                    | "Can't recover login challenge" => {
+                    | "Can't recover login challenge"
+                    // an emailed code that is too old
+                    | "Token has expired" => {
                         return Error::IncorrectPassword { message };
                     }
                     "Incorrect client_secret" | "Invalid client_id" => {
                         return Error::IncorrectApiKey;
                     }
                     s => {
-                        if s.starts_with("Invalid TOTP code! Server time: ") {
+                        // Vaultwarden ends these with the client's address:
+                        // a wrong authenticator code, a wrong emailed code,
+                        // and an emailed code it has already taken or never
+                        // sent
+                        if [
+                            "Invalid TOTP code! Server time: ",
+                            "Token is invalid! IP: ",
+                            "No token available! IP: ",
+                        ]
+                        .iter()
+                        .any(|refusal| s.starts_with(refusal))
+                        {
                             return Error::IncorrectPassword { message };
                         }
                     }
@@ -4039,6 +4083,54 @@ mod tests {
             webauthn["challenge"],
             "Pf_UKhLrSTdIlWvFUIcATXd_p2d5CuZKYa2jJzE8M4c"
         );
+    }
+
+    #[test]
+    fn a_two_step_method_rbw_does_not_know_leaves_the_others() {
+        let response: ConnectErrorRes =
+            serde_json::from_value(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "Two factor required.",
+                "TwoFactorProviders": ["0", "42", 1],
+                "TwoFactorProviders2": { "0": null, "42": null, "1": null },
+            }))
+            .unwrap();
+        let Error::TwoFactorRequired { providers, .. } =
+            classify_login_error(&response, 400)
+        else {
+            panic!("not a two-step login")
+        };
+        assert_eq!(
+            providers,
+            [
+                TwoFactorProviderType::Authenticator,
+                TwoFactorProviderType::Email
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_emailed_code_is_an_incorrect_code() {
+        for message in [
+            "Token is invalid! IP: 203.0.113.7",
+            "No token available! IP: 203.0.113.7",
+            "Token has expired",
+        ] {
+            let response: ConnectErrorRes =
+                serde_json::from_value(serde_json::json!({
+                    "error": "",
+                    "error_description": "",
+                    "errorModel": { "message": message, "object": "error" },
+                }))
+                .unwrap();
+            assert!(
+                matches!(
+                    classify_login_error(&response, 400),
+                    Error::IncorrectPassword { .. }
+                ),
+                "{message}"
+            );
+        }
     }
 
     #[test]

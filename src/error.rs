@@ -120,10 +120,13 @@ pub enum Error {
     InvalidSignature { reason: String },
 
     // keys that verify, but older than those the account unlocked with here
-    // before: whoever served them went back to them
+    // before: whoever served them went back to them. Only the person can
+    // say that the account is another one, as the server says who it is.
     #[error(
         "the server sent the account's keys in an older form than it did \
-         before: they may have been tampered with on the server"
+         before: they may have been tampered with on the server. If the \
+         account was deleted and made again, run `rbw purge` and log in \
+         again"
     )]
     AccountKeysRolledBack,
 
@@ -380,7 +383,10 @@ impl Error {
                 ErrorCode::Server { status: None }
             }
             Self::IconRead { .. } => ErrorCode::Network,
-            Self::UnsupportedEncryption { .. } => ErrorCode::Unsupported,
+            // a value encrypted in a way rbw doesn't decrypt
+            Self::UnsupportedEncryption { .. }
+            | Self::UnimplementedCipherStringType { .. }
+            | Self::TooOldCipherStringType { .. } => ErrorCode::Unsupported,
             Self::RequestFailed { status: 403 } => ErrorCode::Forbidden,
             Self::RequestFailed { status: 404 } => ErrorCode::NotFound,
             Self::RequestFailed { status } => ErrorCode::Server {
@@ -441,6 +447,24 @@ pub fn code(error: &anyhow::Error) -> crate::protocol::ErrorCode {
 mod test {
     use super::*;
     use crate::protocol::ErrorCode;
+
+    // docs/scripting.md: `unsupported` is, for one, a value encrypted with
+    // an algorithm rbw doesn't support
+    #[test]
+    fn a_cipherstring_of_a_type_rbw_cannot_decrypt_is_unsupported() {
+        for cipherstring in ["9.AAAA", "0.AAAA|AAAA"] {
+            let Err(error) =
+                crate::cipherstring::CipherString::new(cipherstring)
+            else {
+                panic!("{cipherstring} was read")
+            };
+            assert_eq!(
+                code(&anyhow::Error::new(error).context("failed to decrypt")),
+                ErrorCode::Unsupported,
+                "{cipherstring}"
+            );
+        }
+    }
 
     #[test]
     fn codes_come_from_the_first_cause_that_has_one() {
