@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-19
+
 ### Added
 
 * The `ssh_confirm` prompt says what a signature is for, such as logging in
@@ -46,7 +48,7 @@
   separate scripting errors for denied, expired, and canceled requests.
   Commands that wait at once share one request, and unlocking with the
   master password while they wait lets them succeed. The approval polling
-  interval is configurable (20 seconds by default).
+  interval is configurable (20 seconds by default) (Bjørn Polat-Snoen, #27).
 * `RBW_UNLOCK=device` makes any command that finds the vault locked, such
   as `rbw get`, unlock it with device approval first, for programs that run
   one command and can't show pinentry. The fingerprint and progress go to
@@ -187,7 +189,7 @@
   own. The agent's socket was under `TMPDIR`, so `rbw` started a second agent
   there, which asked for the master password again and kept running after
   the shell closed. The socket is now under the per-user temporary folder
-  that launchd gives the login.
+  that launchd gives the login (mulatta, #25).
 * An older copy of an entry, such as one in a backup of the local copy of
   the vault, no longer opens through the agent. The agent recognized only
   the values of entries with master password re-prompt, as they were at the
