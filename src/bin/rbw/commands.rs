@@ -1239,12 +1239,12 @@ impl std::convert::TryFrom<&String> for ListField {
 const HELP_PW: &str = r"
 # The first line of this file will be the password, and the remainder of the
 # file (after any blank lines after the password) will be stored as a note.
-# Lines with leading # will be ignored.
+# Only these help lines are removed before saving.
 ";
 
 const HELP_NOTES: &str = r"
 # The content of this file will be stored as a note.
-# Lines with leading # will be ignored.
+# Only these help lines are removed before saving.
 ";
 
 pub fn config_show() -> anyhow::Result<()> {
@@ -1871,11 +1871,13 @@ pub fn add(
 
     let (password, notes) = if secure_note {
         let contents = rbw::edit::edit("", HELP_NOTES)?;
-        // prepend blank line to be parsed as pw by `parse_editor`
-        let (_, notes) = parse_editor(&format!("\n{contents}\n"));
-        (None, notes)
+        (
+            None,
+            parse_notes_editor(&without_help(&contents, HELP_NOTES)),
+        )
     } else {
-        parse_editor(&rbw::edit::edit("", HELP_PW)?)
+        let contents = rbw::edit::edit("", HELP_PW)?;
+        parse_editor(&without_help(&contents, HELP_PW))
     };
 
     // encrypted once the editor is closed, right before the agent seals
@@ -2204,12 +2206,11 @@ pub fn edit(
     let (edited, typed) = if let Some(field) = field {
         edit_field(&entry, &decrypted, field, create, FieldInput::Read)?
     } else {
-        let (edited, typed) = edit_default(&entry, &decrypted)?;
-        (Some(edited), typed)
+        edit_default(&entry, &decrypted)?
     };
     let Some(edited) = edited else {
-        let field = printable(field.unwrap_or(""), stderr_is_terminal());
-        eprintln!("'{field}' is unchanged, nothing to save");
+        let what = printable(field.unwrap_or(&desc), stderr_is_terminal());
+        eprintln!("'{what}' is unchanged, nothing to save");
         return Ok(());
     };
 
@@ -2358,23 +2359,52 @@ fn overwrite_confirmed(replayed: &str) -> bool {
         .any(|line| line.trim() == KEEP_SERVER_VERSION)
 }
 
-// Removes the lines of the given help text, wherever they are, and blank
-// lines at the end, and ends the text with a line break. Only exact help
-// lines go: a value can start with '#', like a password or a markdown
-// heading in the notes.
+// Removes the help text that rbw put in the editor buffer, and nothing else:
+// a line of the person's own can start with '#', like a password or a
+// markdown heading in the notes, and can even be the same as a help line.
+// The help block goes where rbw put it, the last place where all of its
+// lines follow each other, with the blank line rbw put before it. If the
+// person changed the block, what is left of it goes: each line that is still
+// one of its lines, and the blank line before the last of these.
 fn without_help(contents: &str, help: &str) -> String {
     let help_lines: Vec<&str> =
-        help.lines().filter(|line| line.starts_with('#')).collect();
-    let mut lines: Vec<&str> = contents
-        .lines()
-        .filter(|line| !help_lines.contains(line))
-        .collect();
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
+        help.lines().filter(|line| !line.is_empty()).collect();
+    // with their line breaks, to give back the rest as it was
+    let lines: Vec<&str> = contents.split_inclusive('\n').collect();
+    let bare_lines: Vec<&str> = contents.lines().collect();
+    let mut keep = vec![true; lines.len()];
+
+    let n = help_lines.len();
+    let block = (0..=lines.len().saturating_sub(n)).rev().find(|&i| {
+        i + n <= lines.len() && bare_lines[i..i + n] == help_lines
+    });
+    let start = if let Some(start) = block {
+        keep[start..start + n].fill(false);
+        Some(start)
+    } else {
+        for (keep, line) in keep.iter_mut().zip(&bare_lines) {
+            if help_lines.contains(line) {
+                *keep = false;
+            }
+        }
+        keep.iter().rposition(|keep| !keep).map(|end| {
+            keep[..end]
+                .iter()
+                .rposition(|keep| *keep)
+                .map_or(0, |i| i + 1)
+        })
+    };
+    if let Some(start) = start.filter(|&start| start > 0) {
+        if bare_lines[start - 1].is_empty() {
+            keep[start - 1] = false;
+        }
     }
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text
+
+    lines
+        .iter()
+        .zip(keep)
+        .filter_map(|(line, keep)| keep.then_some(*line))
+        .collect()
 }
 
 // After the server refused an edit because the entry changed, shows the
@@ -2407,7 +2437,7 @@ fn retry_after_conflict(
     // the person doesn't confirm an edit that then can't be made
     let build = |typed: &Typed| match (typed, field) {
         (Typed::Entry(contents), _) => {
-            build_edit_default(&entry, &decrypted, contents).map(Some)
+            build_edit_default(&entry, &decrypted, contents)
         }
         (Typed::Field(value), Some(field)) => edit_field(
             &entry,
@@ -2421,16 +2451,25 @@ fn retry_after_conflict(
     };
     if build(typed)?.is_none() {
         // the other change saved the same value
-        let field = printable(field.unwrap_or(""), stderr_is_terminal());
-        eprintln!(
-            "'{field}' already has this value on the server, nothing to save"
-        );
+        match field {
+            Some(field) => eprintln!(
+                "'{}' already has this value on the server, nothing to save",
+                printable(field, stderr_is_terminal())
+            ),
+            None => eprintln!(
+                "the entry already has this content on the server, nothing \
+                 to save"
+            ),
+        }
         return Ok(());
     }
 
     let help = conflict_help(typed);
     let text = match typed {
-        Typed::Entry(contents) => contents.clone(),
+        Typed::Entry(contents) if contents.ends_with('\n') => {
+            contents.clone()
+        }
+        Typed::Entry(contents) => format!("{contents}\n"),
         Typed::Field(value) => {
             format!("{}\n", value.as_deref().unwrap_or(""))
         }
@@ -2447,8 +2486,13 @@ fn retry_after_conflict(
     };
 
     let Some(edited) = build(&replayed)? else {
-        let field = printable(field.unwrap_or(""), stderr_is_terminal());
-        eprintln!("'{field}' is unchanged, nothing to save");
+        match field {
+            Some(field) => eprintln!(
+                "'{}' is unchanged, nothing to save",
+                printable(field, stderr_is_terminal())
+            ),
+            None => eprintln!("the entry is unchanged, nothing to save"),
+        }
         return Ok(());
     };
     match write_edit(&db, user_id, &entry, &edited) {
@@ -2533,115 +2577,181 @@ fn check_piped_edit(
     Ok(())
 }
 
-fn edit_default(
-    entry: &rbw::db::Entry,
+// The text `rbw edit` shows for a login or a secure note, before its help
+// text, and that help text.
+fn edit_template(
     decrypted: &DecryptedCipher,
-) -> anyhow::Result<(EditedEntry, Option<Typed>)> {
-    ensure_edit_decrypted(entry, decrypted)?;
-    let (template, help) = match &decrypted.data {
+) -> anyhow::Result<(String, &'static str)> {
+    match &decrypted.data {
         DecryptedData::Login { password, .. } => {
             let mut contents =
                 format!("{}\n", password.as_deref().unwrap_or(""));
             if let Some(notes) = decrypted.notes.clone() {
                 write!(contents, "\n{notes}\n").unwrap();
             }
-            (contents, HELP_PW)
+            Ok((contents, HELP_PW))
         }
         DecryptedData::SecureNote => {
             let contents = decrypted.notes.clone().map_or_else(
                 || "\n".to_string(),
                 |notes| format!("{notes}\n"),
             );
-            (contents, HELP_NOTES)
+            Ok((contents, HELP_NOTES))
         }
-        _ => {
-            return Err(anyhow::anyhow!(
-                "modifications are only supported for login and note entries"
-            ));
-        }
-    };
+        _ => Err(anyhow::anyhow!(
+            "modifications are only supported for login and note entries"
+        )),
+    }
+}
 
+// The edit to send, none when the person changed nothing, and what they
+// typed, if it was typed in the editor.
+fn edit_default(
+    entry: &rbw::db::Entry,
+    decrypted: &DecryptedCipher,
+) -> anyhow::Result<(Option<EditedEntry>, Option<Typed>)> {
+    ensure_edit_decrypted(entry, decrypted)?;
+    let (template, help) = edit_template(decrypted)?;
     let (contents, source) = rbw::edit::edit_from(&template, help)?;
     check_piped_edit(&contents, source)?;
+    let contents = without_help(&contents, help);
     let edited = build_edit_default(entry, decrypted, &contents)?;
     let typed = (source == rbw::edit::Source::Editor)
-        .then(|| Typed::Entry(without_help(&contents, help)));
+        .then_some(Typed::Entry(contents));
     Ok((edited, typed))
 }
 
-// Parses an editor buffer and encrypts what it changes. Kept apart from
-// reading the editor, so that after a conflict the buffer can be applied to
-// the entry the server has now.
+// What the text of `rbw edit`, without its help text, changes.
+#[derive(Debug, PartialEq, Eq)]
+struct EditorChange {
+    password: ValueChange,
+    notes: ValueChange,
+}
+
+const UNCHANGED: EditorChange = EditorChange {
+    password: ValueChange::Unchanged,
+    notes: ValueChange::Unchanged,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+enum ValueChange {
+    Unchanged,
+    // the new value, or none to remove it
+    To(Option<String>),
+}
+
+impl ValueChange {
+    fn new(before: Option<&str>, after: Option<String>) -> Self {
+        if before == after.as_deref() {
+            Self::Unchanged
+        } else {
+            Self::To(after)
+        }
+    }
+}
+
+// The password and the notes are compared as the editor showed them, parsed
+// the same way, not with what the server has: the parser trims blank lines
+// around the notes, and a value the editor doesn't show as it is (a password
+// of several lines) must not change by being saved as shown.
+fn editor_change(
+    decrypted: &DecryptedCipher,
+    contents: &str,
+) -> anyhow::Result<EditorChange> {
+    let (template, _) = edit_template(decrypted)?;
+    let (password, notes_before, notes_after) = match &decrypted.data {
+        DecryptedData::Login { .. } => {
+            let (password_before, notes_before) = parse_editor(&template);
+            let (password_after, notes_after) = parse_editor(contents);
+            // like the official clients, an empty password is none
+            let non_empty = |password: Option<String>| {
+                password.filter(|password| !password.is_empty())
+            };
+            let password = ValueChange::new(
+                non_empty(password_before).as_deref(),
+                non_empty(password_after),
+            );
+            (password, notes_before, notes_after)
+        }
+        _ => (
+            ValueChange::Unchanged,
+            parse_notes_editor(&template),
+            parse_notes_editor(contents),
+        ),
+    };
+    Ok(EditorChange {
+        password,
+        notes: ValueChange::new(notes_before.as_deref(), notes_after),
+    })
+}
+
+// Parses an editor buffer, without its help text, and encrypts what it
+// changes. Returns none when it changes nothing, so that nothing is sent.
+// Kept apart from reading the editor, so that after a conflict the buffer
+// can be applied to the entry the server has now. A value that didn't
+// change keeps its ciphertext, so it stays exactly what the server had.
 fn build_edit_default(
     entry: &rbw::db::Entry,
     decrypted: &DecryptedCipher,
     contents: &str,
-) -> anyhow::Result<EditedEntry> {
+) -> anyhow::Result<Option<EditedEntry>> {
     ensure_edit_decrypted(entry, decrypted)?;
-    let (data, fields, notes, history) = match &decrypted.data {
-        DecryptedData::Login { password, .. } => {
-            let (new_password, notes) = parse_editor(contents);
-            let notes = notes
-                .map(|notes| {
-                    crate::actions::encrypt(
-                        &notes,
-                        entry.key.as_deref(),
-                        entry.org_id.as_deref(),
-                    )
-                })
-                .transpose()?;
-            let mut history = entry.history.clone();
-            let rbw::db::EntryData::Login {
-                username: entry_username,
+    let change = editor_change(decrypted, contents)?;
+    if change == UNCHANGED {
+        return Ok(None);
+    }
+    let mut history = entry.history.clone();
+    let data = match (&decrypted.data, &entry.data) {
+        (
+            DecryptedData::Login { password, .. },
+            rbw::db::EntryData::Login {
+                username,
                 password: entry_password,
-                uris: entry_uris,
-                totp: entry_totp,
-            } = &entry.data
-            else {
-                unreachable!();
+                uris,
+                totp,
+            },
+        ) => {
+            let password = match change.password {
+                ValueChange::Unchanged => entry_password.clone(),
+                ValueChange::To(new_password) => edit_password(
+                    entry,
+                    entry_password.as_deref(),
+                    password.as_deref(),
+                    new_password.as_deref(),
+                    &mut history,
+                )?,
             };
-
-            let password = edit_password(
-                entry,
-                entry_password.as_deref(),
-                password.as_deref(),
-                new_password.as_deref(),
-                &mut history,
-            )?;
-
-            let data = rbw::db::EntryData::Login {
-                username: entry_username.clone(),
+            rbw::db::EntryData::Login {
+                username: username.clone(),
                 password,
-                uris: entry_uris.clone(),
-                totp: entry_totp.clone(),
-            };
-            (data, entry.fields.clone(), notes, history)
+                uris: uris.clone(),
+                totp: totp.clone(),
+            }
         }
-        DecryptedData::SecureNote => {
-            let data = rbw::db::EntryData::SecureNote {};
-
-            // prepend blank line to be parsed as pw by `parse_editor`
-            let (_, notes) = parse_editor(&format!("\n{contents}\n"));
-
-            let notes = notes
-                .map(|notes| {
-                    crate::actions::encrypt(
-                        &notes,
-                        entry.key.as_deref(),
-                        entry.org_id.as_deref(),
-                    )
-                })
-                .transpose()?;
-
-            (data, entry.fields.clone(), notes, entry.history.clone())
+        (DecryptedData::SecureNote, rbw::db::EntryData::SecureNote) => {
+            rbw::db::EntryData::SecureNote {}
         }
-        _ => {
-            return Err(anyhow::anyhow!(
-                "modifications are only supported for login and note entries"
-            ));
-        }
+        _ => unreachable!("edit_template accepted the entry"),
     };
-    Ok((entry.name.clone(), data, fields, notes, history))
+    let notes = match change.notes {
+        ValueChange::Unchanged => entry.notes.clone(),
+        ValueChange::To(notes) => notes
+            .map(|notes| {
+                crate::actions::encrypt(
+                    &notes,
+                    entry.key.as_deref(),
+                    entry.org_id.as_deref(),
+                )
+            })
+            .transpose()?,
+    };
+    Ok(Some((
+        entry.name.clone(),
+        data,
+        entry.fields.clone(),
+        notes,
+        history,
+    )))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4491,25 +4601,30 @@ fn decrypt_cipher(
     })
 }
 
+// The password and the notes of a login, from the text of `rbw edit` or
+// `rbw add` without its help text (see without_help): the first line is the
+// password, and the rest, after the blank lines that follow the password, the
+// notes. Every other line is kept as it is, '#' or not; only blank lines at
+// the end of the notes go.
 fn parse_editor(contents: &str) -> (Option<String>, Option<String>) {
     let mut lines = contents.lines();
-
     let password = lines.next().map(std::string::ToString::to_string);
+    (password, notes_from_lines(lines))
+}
 
-    let mut notes: String = lines
-        .skip_while(|line| line.is_empty())
-        .filter(|line| !line.starts_with('#'))
-        .fold(String::new(), |mut notes, line| {
-            notes.push_str(line);
-            notes.push('\n');
-            notes
-        });
-    while notes.ends_with('\n') {
-        notes.pop();
-    }
-    let notes = if notes.is_empty() { None } else { Some(notes) };
+// The notes of a secure note, from the text of `rbw edit` or `rbw add`
+// without its help text: blank lines at its start and end go, as in a
+// login.
+fn parse_notes_editor(contents: &str) -> Option<String> {
+    notes_from_lines(contents.lines())
+}
 
-    (password, notes)
+fn notes_from_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let lines: Vec<&str> = lines.skip_while(|line| line.is_empty()).collect();
+    let end = lines.iter().rposition(|line| !line.is_empty())? + 1;
+    Some(lines[..end].join("\n"))
 }
 
 pub fn user_id(db: &rbw::db::Db) -> anyhow::Result<&str> {
@@ -7005,9 +7120,270 @@ mod test {
         let saved = format!("\n\nnotes\n{HELP_PW}");
         assert_eq!(without_help(&saved, HELP_PW), "\n\nnotes\n");
         assert_eq!(without_help(&format!("\n{HELP_PW}"), HELP_PW), "\n");
-        // a line that only starts like the help text is kept
+        // lines starting with '#' are the person's
         let saved = format!("# heading\n{HELP_NOTES}");
         assert_eq!(without_help(&saved, HELP_NOTES), "# heading\n");
+        let saved = format!("#pw\n\n# Recovery\n\n## Codes\n{HELP_PW}");
+        assert_eq!(
+            without_help(&saved, HELP_PW),
+            "#pw\n\n# Recovery\n\n## Codes\n"
+        );
+        // blank lines at the end of the notes are kept: only the one rbw
+        // put before the help goes
+        let saved = format!("notes\n\n\n{HELP_NOTES}");
+        assert_eq!(without_help(&saved, HELP_NOTES), "notes\n\n\n");
+        // as are line breaks and trailing spaces
+        let saved = format!("a\r\nb  \n{HELP_NOTES}");
+        assert_eq!(without_help(&saved, HELP_NOTES), "a\r\nb  \n");
+        // the editor dropped the last line break
+        let saved = format!("notes\n{HELP_NOTES}");
+        let saved = saved.strip_suffix('\n').unwrap();
+        assert_eq!(without_help(saved, HELP_NOTES), "notes\n");
+        // text typed after the help block
+        let saved = format!("notes\n{HELP_NOTES}more\n");
+        assert_eq!(without_help(&saved, HELP_NOTES), "notes\nmore\n");
+        // piped input has no help to remove
+        assert_eq!(without_help("pw\n\n# a\n", HELP_PW), "pw\n\n# a\n");
+        assert_eq!(without_help("pw", HELP_PW), "pw");
+        assert_eq!(without_help("", HELP_PW), "");
+    }
+
+    #[test]
+    fn test_without_help_keeps_copies_of_help_lines() {
+        // a line of the person's that is the same as a help line stays,
+        // when rbw's help block is still whole
+        let line = HELP_NOTES.lines().nth(1).unwrap();
+        let saved = format!("{line}\nnotes\n{HELP_NOTES}");
+        assert_eq!(
+            without_help(&saved, HELP_NOTES),
+            format!("{line}\nnotes\n")
+        );
+        // even a whole copy of the block: rbw's is the last one
+        let saved = format!("{}\n{HELP_NOTES}", HELP_NOTES.trim());
+        assert_eq!(
+            without_help(&saved, HELP_NOTES),
+            format!("{}\n", HELP_NOTES.trim())
+        );
+    }
+
+    #[test]
+    fn test_without_help_of_a_changed_block() {
+        // the person removed a line of the help: the rest of it goes, with
+        // the blank line before it
+        let saved = format!("# Recovery\n{HELP_PW}");
+        let first = HELP_PW.lines().nth(1).unwrap();
+        let saved = saved.replace(&format!("{first}\n"), "");
+        assert_eq!(without_help(&saved, HELP_PW), "# Recovery\n");
+        // or the whole help, leaving the blank line
+        let saved = "pw\n\n# Recovery\n\n";
+        assert_eq!(without_help(saved, HELP_PW), saved);
+    }
+
+    #[test]
+    fn test_parse_editor() {
+        let parsed = |text: &str| {
+            let (password, notes) = parse_editor(text);
+            (password.unwrap(), notes)
+        };
+        // notes that are only a '#' line
+        assert_eq!(
+            parsed("pw\n\n# Recovery\n"),
+            ("pw".to_string(), Some("# Recovery".to_string()))
+        );
+        // '#' lines among others, and blank lines inside the notes
+        assert_eq!(
+            parsed("pw\n\n# Recovery\nfirst\n\n\n## Codes\n  indented  \n"),
+            (
+                "pw".to_string(),
+                Some(
+                    "# Recovery\nfirst\n\n\n## Codes\n  indented  "
+                        .to_string()
+                )
+            )
+        );
+        // a password that starts with '#'
+        assert_eq!(parsed("#pw\n"), ("#pw".to_string(), None));
+        assert_eq!(
+            parsed("# pw\n\n#notes"),
+            ("# pw".to_string(), Some("#notes".to_string()))
+        );
+        // blank lines after the password and at the end go
+        assert_eq!(
+            parsed("pw\n\n\n\nnotes\n\n\n"),
+            ("pw".to_string(), Some("notes".to_string()))
+        );
+        assert_eq!(
+            parsed("pw\nnotes"),
+            ("pw".to_string(), Some("notes".to_string()))
+        );
+        assert_eq!(parsed("pw\n\n\n"), ("pw".to_string(), None));
+        assert_eq!(parse_editor(""), (None, None));
+        assert_eq!(parse_editor("\n"), (Some(String::new()), None));
+
+        assert_eq!(
+            parse_notes_editor("# Recovery\n"),
+            Some("# Recovery".into())
+        );
+        assert_eq!(
+            parse_notes_editor("# Recovery\nSecond line\n"),
+            Some("# Recovery\nSecond line".into())
+        );
+        assert_eq!(
+            parse_notes_editor("\n\na\n\nb\n\n"),
+            Some("a\n\nb".into())
+        );
+        assert_eq!(parse_notes_editor("\n"), None);
+        assert_eq!(parse_notes_editor(""), None);
+    }
+
+    fn login(password: Option<&str>, notes: Option<&str>) -> DecryptedCipher {
+        DecryptedCipher {
+            id: "id".to_string(),
+            folder: None,
+            name: "name".to_string(),
+            data: DecryptedData::Login {
+                username: None,
+                password: password.map(str::to_string),
+                totp: None,
+                uris: None,
+            },
+            fields: vec![],
+            notes: notes.map(str::to_string),
+            history: vec![],
+        }
+    }
+
+    fn secure_note(notes: Option<&str>) -> DecryptedCipher {
+        DecryptedCipher {
+            data: DecryptedData::SecureNote,
+            ..login(None, notes)
+        }
+    }
+
+    // the text an editor that changes nothing saves, help removed
+    fn opened(decrypted: &DecryptedCipher) -> String {
+        let (template, help) = edit_template(decrypted).unwrap();
+        without_help(&format!("{template}{help}"), help)
+    }
+
+    #[test]
+    fn test_editor_change_unchanged() {
+        let entries = [
+            login(Some("pw"), Some("# Recovery")),
+            login(Some("pw"), Some("# Recovery\nSecond line")),
+            login(Some("#pw"), Some("\n\n  # a\n\n\nb  \n\n")),
+            login(Some("pw"), Some("a\r\nb\r\n")),
+            login(Some("pw"), Some("")),
+            login(Some("pw"), None),
+            login(None, Some("notes")),
+            login(Some(""), None),
+            login(None, None),
+            // shown as two lines, and kept when saved as shown
+            login(Some("two\nlines"), Some("notes")),
+            secure_note(Some("# Recovery")),
+            secure_note(Some("# Recovery\nSecond line")),
+            secure_note(Some("\n# a\n\n")),
+            secure_note(None),
+        ];
+        for decrypted in &entries {
+            let text = opened(decrypted);
+            assert_eq!(editor_change(decrypted, &text).unwrap(), UNCHANGED);
+            // with the last line break taken away by the editor, or one
+            // more added
+            let text = text.strip_suffix('\n').unwrap();
+            assert_eq!(editor_change(decrypted, text).unwrap(), UNCHANGED);
+            let text = format!("{text}\n\n");
+            assert_eq!(editor_change(decrypted, &text).unwrap(), UNCHANGED);
+        }
+    }
+
+    #[test]
+    fn test_editor_change_password_only() {
+        let decrypted = login(Some("old"), Some("# Recovery\n\ncodes"));
+        let text = opened(&decrypted).replacen("old", "new", 1);
+        assert_eq!(
+            editor_change(&decrypted, &text).unwrap(),
+            EditorChange {
+                password: ValueChange::To(Some("new".to_string())),
+                // the notes keep their ciphertext
+                notes: ValueChange::Unchanged,
+            }
+        );
+        // a password starting with '#'
+        let text = opened(&decrypted).replacen("old", "#new", 1);
+        assert_eq!(
+            editor_change(&decrypted, &text).unwrap().password,
+            ValueChange::To(Some("#new".to_string()))
+        );
+        // emptied
+        let text = opened(&decrypted).replacen("old", "", 1);
+        assert_eq!(
+            editor_change(&decrypted, &text).unwrap(),
+            EditorChange {
+                password: ValueChange::To(None),
+                notes: ValueChange::Unchanged,
+            }
+        );
+    }
+
+    #[test]
+    fn test_editor_change_notes_only() {
+        let decrypted = login(Some("pw"), Some("# Recovery\n\ncodes"));
+        let text = format!("{}more\n", opened(&decrypted));
+        assert_eq!(
+            editor_change(&decrypted, &text).unwrap(),
+            EditorChange {
+                password: ValueChange::Unchanged,
+                notes: ValueChange::To(Some(
+                    "# Recovery\n\ncodes\nmore".to_string()
+                )),
+            }
+        );
+        let text = "pw\n";
+        assert_eq!(
+            editor_change(&decrypted, text).unwrap(),
+            EditorChange {
+                password: ValueChange::Unchanged,
+                notes: ValueChange::To(None),
+            }
+        );
+        let decrypted = secure_note(Some("# Recovery"));
+        assert_eq!(
+            editor_change(&decrypted, "# Recovery\nSecond line\n").unwrap(),
+            EditorChange {
+                password: ValueChange::Unchanged,
+                notes: ValueChange::To(Some(
+                    "# Recovery\nSecond line".to_string()
+                )),
+            }
+        );
+    }
+
+    #[test]
+    fn test_editor_change_piped() {
+        // piped input goes through without_help like an editor buffer
+        let decrypted = login(Some("pw"), Some("# Recovery"));
+        for piped in
+            ["pw\n\n# Recovery\n", "pw\n\n# Recovery", "pw\n# Recovery"]
+        {
+            let text = without_help(piped, HELP_PW);
+            assert_eq!(editor_change(&decrypted, &text).unwrap(), UNCHANGED);
+        }
+        let text = without_help("new\n\n# Recovery\n", HELP_PW);
+        assert_eq!(
+            editor_change(&decrypted, &text).unwrap(),
+            EditorChange {
+                password: ValueChange::To(Some("new".to_string())),
+                notes: ValueChange::Unchanged,
+            }
+        );
+        // the whole entry is replaced: piping only a password removes the
+        // notes, as before
+        let text = without_help("pw\n", HELP_PW);
+        assert_eq!(
+            editor_change(&decrypted, &text).unwrap().notes,
+            ValueChange::To(None)
+        );
     }
 
     // the editor file after a conflict, with the KEEP_SERVER_VERSION line
@@ -7039,6 +7415,16 @@ mod test {
             parse_editor(&contents),
             (Some("password".to_string()), Some("notes".to_string()))
         );
+
+        // '#' lines and blank lines of the notes survive the replay, and
+        // replayed unchanged, it changes nothing
+        let decrypted = login(Some("pw"), Some("# Recovery\n\n\ncodes\n"));
+        let text = opened(&decrypted);
+        let typed = Typed::Entry(text.clone());
+        let help = conflict_help(&typed);
+        let contents = without_help(&confirmed(&text, &help), &help);
+        assert_eq!(contents, text);
+        assert_eq!(editor_change(&decrypted, &contents).unwrap(), UNCHANGED);
 
         // an emptied entry, where the person also removed the blank first
         // line: a help line must not become the password
