@@ -388,6 +388,27 @@ seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
 `ssh_confirm_ttl` or `ssh_unlock_with_device` applies to a running agent at
 once, without locking the vault; any other change stops the agent.
 
+### Proxies
+
+`rbw` and the agent send their requests through the proxy that
+`HTTPS_PROXY` (for an `https` server), `HTTP_PROXY` (for an `http` server)
+or `ALL_PROXY` names, in upper or lower case, except to the hosts that
+`NO_PROXY` lists. The proxy must be an HTTP proxy: a SOCKS proxy
+(`socks5://`) makes every request fail.
+
+The agent logs in and syncs, with the variables it had when it started,
+while `rbw` makes the changes to entries and folders with its own. After a
+change of proxy, run `rbw stop-agent`, which locks the vault, so that the
+next command starts an agent with the new variables. An agent that runs as
+a service (`rbw ssh-agent install`) takes them from the service manager
+instead: set them with `systemctl --user set-environment` (and in
+`~/.config/environment.d` for the next login) or `launchctl setenv`, then
+run `rbw stop-agent`.
+
+The agent connects to the server's notifications without a proxy. Where
+the server can only be reached through one, the agent doesn't hear of
+changes made elsewhere and syncs every `sync_interval` seconds instead.
+
 ## Status
 
 ```sh
