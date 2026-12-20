@@ -4,6 +4,11 @@
 
 ### Added
 
+* Man pages: `man rbw`, a page for each command (`man rbw-get`,
+  `man rbw-item-get`) and `man rbw-agent`, made from the same definitions
+  as `--help`. The release archives, the `.deb` packages, Homebrew and the
+  AUR package install them. `rbw gen-man DIR` writes them, for an install
+  with `cargo install` or `cargo binstall`.
 * `--has-totp` on `rbw list` and `rbw search` keeps only the logins that
   have an authenticator (TOTP) key, the ones `rbw item list` marks with
   `login.hasTotp`, without decrypting the keys. It combines with the other
@@ -46,15 +51,18 @@
   identities, as it did for logins and SSH keys. A linked field says which
   value of the entry it shows, as `(linked to password)`, instead of an
   empty value, and a boolean field without a value shows `false`.
-* Man pages: `man rbw`, a page for each command (`man rbw-get`,
-  `man rbw-item-get`) and `man rbw-agent`, made from the same definitions
-  as `--help`. The release archives, the `.deb` packages, Homebrew and the
-  AUR package install them. `rbw gen-man DIR` writes them, for an install
-  with `cargo install` or `cargo binstall`.
-
-### Fixed
-
 * `rbw add --help` no longer breaks a line of its description in two.
+* `rbw edit` lost every line of a login's or secure note's notes that
+  started with `#`, as Markdown headings written in another Bitwarden
+  client do, even when the person changed only the password or changed
+  nothing: notes that were only `# Recovery` came back empty. It also saved
+  the entry when nothing had changed, giving it a new revision. Now only
+  the help text that `rbw` puts in the editor is removed. When the password
+  and the notes are unchanged, nothing is sent and `rbw edit` says so and
+  exits with status 0, and a value that didn't change is kept exactly as
+  the server had it, blank lines, trailing spaces and all. `rbw add` keeps
+  `#` lines in a new entry's notes too, and input piped to either command
+  follows the same rules.
 
 ## [1.21.0] - 2026-12-19
 
