@@ -80,8 +80,10 @@ struct Authentication {
 impl Pin<'_> {
     // The PIN to try, also after a wrong one, with how many tries the key
     // has left if it said.
+    // `client` is the client that asked, whose hang-up ends the prompt.
     async fn next(
         &mut self,
+        client: &crate::sock::Sock,
         wrong: bool,
         retries: Option<u8>,
     ) -> anyhow::Result<authenticator::Pin> {
@@ -96,13 +98,14 @@ impl Pin<'_> {
                         |retries| format!("Wrong PIN ({retries} tries left)"),
                     )
                 });
-                let pin = rbw::pinentry::getpin(
+                let pin = rbw::pinentry::getpin_until(
                     pinentry,
                     "Security Key PIN",
                     "Enter the PIN of your security key.",
                     error.as_deref(),
                     environment,
                     true,
+                    client.closed(),
                 )
                 .await
                 .map_err(|e| match e {
@@ -370,7 +373,8 @@ pub async fn login(
     })?;
     let ui_url = rbw::config::Config::load_async().await?.ui_url();
     let assertion = sign(sock, &ui_url, challenge, pin).await?;
-    rbw::actions::login(
+    crate::actions::server_login(
+        sock,
         email,
         password,
         Some(rbw::api::LoginCode::TwoFactor {
@@ -533,7 +537,7 @@ async fn handle_status(
         }
         StatusUpdate::PinUvError(StatusPinUv::PinRequired(sender)) => {
             sender
-                .send(pin.next(false, None).await?)
+                .send(pin.next(sock, false, None).await?)
                 .context("the security key stopped waiting for its PIN")?;
             touch.asked = false;
         }
@@ -542,7 +546,7 @@ async fn handle_status(
             retries,
         )) => {
             sender
-                .send(pin.next(true, retries).await?)
+                .send(pin.next(sock, true, retries).await?)
                 .context("the security key stopped waiting for its PIN")?;
             touch.asked = false;
         }
@@ -841,20 +845,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_given_pin_is_tried_once() {
+        let (_client, agent) = tokio::net::UnixStream::pair().unwrap();
+        let sock = crate::sock::Sock::new(agent);
         let mut pin = Pin::Given(Some("123456"));
         assert!(!pin.interactive());
-        assert!(pin.next(false, None).await.is_ok());
+        assert!(pin.next(&sock, false, None).await.is_ok());
         assert_eq!(
-            code(&pin.next(true, Some(5)).await.unwrap_err()),
+            code(&pin.next(&sock, true, Some(5)).await.unwrap_err()),
             ErrorCode::SecurityKeyPinIncorrect { retries: Some(5) }
         );
         assert_eq!(
-            code(&pin.next(false, None).await.unwrap_err()),
+            code(&pin.next(&sock, false, None).await.unwrap_err()),
             ErrorCode::SecurityKeyPinRequired
         );
         let mut pin = Pin::Given(None);
         assert_eq!(
-            code(&pin.next(false, None).await.unwrap_err()),
+            code(&pin.next(&sock, false, None).await.unwrap_err()),
             ErrorCode::SecurityKeyPinRequired
         );
     }

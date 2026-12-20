@@ -118,7 +118,8 @@ pub async fn login_with(
     };
 
     let master_password = password(typed_password);
-    let result = match rbw::actions::login(
+    let result = match crate::actions::server_login(
+        sock,
         &email,
         master_password.clone(),
         login_code,

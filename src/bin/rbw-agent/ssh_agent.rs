@@ -184,9 +184,11 @@ impl SshSession {
                 )
                 .await?;
             } else {
+                // asked on another socket, whose hang-up stops the request
                 crate::actions::unlock_state(
                     self.state.clone(),
                     &environment,
+                    None,
                 )
                 .await?;
             }

@@ -1379,10 +1379,13 @@ mod tests {
     #[test]
     fn the_chain_of_a_process_starts_with_it_and_walks_up() {
         // a child of this test, so that there is a parent to walk to
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = {
+            let _guard = crate::SPAWN_LOCK.blocking_lock();
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        };
         let child_pid = libc::pid_t::try_from(child.id()).unwrap();
         let own_pid = libc::pid_t::try_from(std::process::id()).unwrap();
         let child_started = super::process_started(child_pid).unwrap();

@@ -47,6 +47,14 @@ impl Sock {
     pub async fn closed(&self) {
         let Self(sock) = self;
         let mut byte = [0; 1];
+        // asks the socket itself first: tokio may not have heard yet of a
+        // client that left, and a first poll should see it
+        if matches!(
+            rustix::net::recv(sock, &mut byte, rustix::net::RecvFlags::PEEK),
+            Ok((0, _))
+        ) {
+            return;
+        }
         loop {
             if sock.readable().await.is_err() {
                 return;
@@ -59,6 +67,15 @@ impl Sock {
                 _ => {}
             }
         }
+    }
+}
+
+// Returns once `client`, if any, hangs up: a prompt for it ends then.
+// Without a client, never.
+pub async fn hung_up(client: Option<&Sock>) {
+    match client {
+        Some(sock) => sock.closed().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -209,6 +226,92 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_left_is_seen_at_the_first_look() {
+        use std::future::Future as _;
+
+        let (client, agent) = tokio::net::UnixStream::pair().unwrap();
+        let sock = super::Sock::new(agent);
+        drop(client);
+        let first_look = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(
+                std::pin::pin!(sock.closed()).poll(cx).is_ready(),
+            )
+        });
+        assert!(first_look.await);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_for_a_client_that_hangs_up_ends() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = crate::SPAWN_LOCK.lock().await;
+
+        let dir = std::env::temp_dir()
+            .join(format!("rbw-agent-sock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // answers the setup commands, then never the question
+        let program = dir.join("pinentry");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n\
+             echo OK\n\
+             while IFS= read -r line; do\n\
+             case \"$line\" in\n\
+             GETPIN) exec sleep 600;;\n\
+             *) echo OK;;\n\
+             esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let pinentry = rbw::pinentry::Pinentry {
+            program: program.to_string_lossy().into_owned(),
+            timeout: 0,
+        };
+        let environment = rbw::protocol::Environment::default();
+        let (client, agent) = tokio::net::UnixStream::pair().unwrap();
+        let sock = super::Sock::new(agent);
+        let hang_up = async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(client);
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                rbw::pinentry::getpin_until(
+                    &pinentry,
+                    "Master Password",
+                    "Unlock",
+                    None,
+                    &environment,
+                    false,
+                    super::hung_up(Some(&sock)),
+                )
+            ),
+            hang_up
+        );
+        assert!(matches!(
+            result.expect("the prompt ends when its client hangs up"),
+            Err(rbw::error::Error::ClientHungUp)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // a prompt for no client, such as one for the SSH agent, which
+        // watches its own socket
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            super::hung_up(None)
+        )
+        .await
+        .is_err());
     }
 
     fn error(line: &str) -> String {

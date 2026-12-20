@@ -60,7 +60,13 @@ enum Opt {
         api_key_env: bool,
     },
 
-    #[command(about = "Log in to the Bitwarden server")]
+    #[command(
+        about = "Log in to the Bitwarden server",
+        long_about = "Log in to the Bitwarden server\n\n\
+            With sso_id set, the login goes on in a browser, on the server's \
+            SSO page, whose address this prints too. The browser has to come \
+            back to http://localhost:PORT on this computer within 10 minutes."
+    )]
     Login {
         #[arg(
             long,

@@ -20,6 +20,10 @@ opens pinentry, which a program can't answer.
 | The vault is locked, with no session and no `RBW_UNLOCK=device` | `locked` |
 | Anything else would ask | `input_required` |
 
+Without `RBW_NONINTERACTIVE`, a command that asks waits for the answer.
+Ending the `rbw` process closes the prompt it opened, and the agent goes on
+with the next command.
+
 A program that can't show pinentry, but whose user can approve on another
 Bitwarden device, can set `RBW_UNLOCK=device` instead (see
 [Unlocking any command with device approval](#unlocking-any-command-with-device-approval)).
@@ -127,6 +131,25 @@ The method ids are Bitwarden's: `0` authenticator app, `1` email, `3` YubiKey
 OTP, `7` security key (see below). A login that succeeds also unlocks.
 `--code CODE` works too, but every user of the computer can see a program's
 arguments, and only the same user its environment.
+
+### SSO
+
+An account with `sso_id` set logs in through its organization's single
+sign-on, in a browser: `rbw-agent` opens the server's SSO page and waits for
+the browser to come back to `http://localhost:PORT`, a port from 8065 to
+8069 on the computer the agent runs on. `rbw login` prints the page's
+address, to open by hand when no browser opens or one opens on another
+computer; that browser has to reach the port (over SSH, forward it with
+`ssh -L`). The login fails after 10 minutes without the browser, and stops
+waiting when the `rbw` process ends.
+
+`RBW_NONINTERACTIVE` doesn't prevent the browser: the person answers there,
+not at a prompt, as with a security key. `rbw login --password-stdin` opens
+it as `rbw login` does, and prints the address on stderr, before its result.
+A program that can't wait that long ends the `rbw` process; the agent then
+stops waiting and frees the port. (`rbw login` without `--password-stdin`
+fails first, with `input_required`, as it would ask for the master
+password.)
 
 ### Security keys
 
