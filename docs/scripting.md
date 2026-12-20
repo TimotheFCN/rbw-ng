@@ -20,6 +20,10 @@ opens pinentry, which a program can't answer.
 | The vault is locked, with no session and no `RBW_UNLOCK=device` | `locked` |
 | Anything else would ask | `input_required` |
 
+Without `RBW_NONINTERACTIVE`, a command that asks waits for the answer.
+Ending the `rbw` process closes the prompt it opened, and the agent goes on
+with the next command.
+
 A program that can't show pinentry, but whose user can approve on another
 Bitwarden device, can set `RBW_UNLOCK=device` instead (see
 [Unlocking any command with device approval](#unlocking-any-command-with-device-approval)).

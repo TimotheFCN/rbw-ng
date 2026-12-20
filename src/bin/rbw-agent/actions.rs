@@ -27,23 +27,25 @@ pub async fn register(
             } else {
                 None
             };
-            let client_id = rbw::pinentry::getpin(
+            let client_id = rbw::pinentry::getpin_until(
                 &config_pinentry().await?,
                 "API key client__id",
                 &format!("Log in to {host}"),
                 err.as_deref(),
                 environment,
                 false,
+                sock.closed(),
             )
             .await
             .context("failed to read client_id from pinentry")?;
-            let client_secret = rbw::pinentry::getpin(
+            let client_secret = rbw::pinentry::getpin_until(
                 &config_pinentry().await?,
                 "API key client__secret",
                 &format!("Log in to {host}"),
                 err.as_deref(),
                 environment,
                 false,
+                sock.closed(),
             )
             .await
             .context("failed to read client_secret from pinentry")?;
@@ -102,13 +104,14 @@ pub async fn login(
             } else {
                 None
             };
-            let password = rbw::pinentry::getpin(
+            let password = rbw::pinentry::getpin_until(
                 &config_pinentry().await?,
                 "Master Password",
                 &format!("Log in to {host}"),
                 err.as_deref(),
                 environment,
                 true,
+                sock.closed(),
             )
             .await
             .context("failed to read password from pinentry")?;
@@ -341,13 +344,14 @@ async fn login_with_code(
         let err = err_msg
             .as_deref()
             .map(|message| format!("{message} (attempt {i}/3)"));
-        let input = rbw::pinentry::getpin(
+        let input = rbw::pinentry::getpin_until(
             &pinentry,
             header,
             &description,
             err.as_deref(),
             environment,
             grab,
+            sock.closed(),
         )
         .await
         .context("failed to read code from pinentry")?;
@@ -514,9 +518,11 @@ pub async fn login_success(
     Ok(())
 }
 
+// `client` is the client that asked, if any, whose hang-up ends the prompt.
 pub async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
+    client: Option<&crate::sock::Sock>,
 ) -> anyhow::Result<()> {
     let unlock_lock = state.lock().await.unlock_lock.clone();
     let _unlock_guard = unlock_lock.lock().await;
@@ -575,7 +581,7 @@ pub async fn unlock_state(
             } else {
                 None
             };
-            let password = rbw::pinentry::getpin(
+            let password = rbw::pinentry::getpin_until(
                 &config_pinentry().await?,
                 "Master Password",
                 &format!(
@@ -585,6 +591,7 @@ pub async fn unlock_state(
                 err.as_deref(),
                 environment,
                 true,
+                crate::sock::hung_up(client),
             )
             .await
             .context("failed to read password from pinentry")?;
@@ -627,7 +634,7 @@ pub async fn unlock(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
-    unlock_state(state, environment).await?;
+    unlock_state(state, environment, Some(sock)).await?;
 
     respond_ack(sock).await?;
 
@@ -1311,6 +1318,8 @@ struct DecryptRequest<'a> {
         (Option<&'a str>, &'a str),
         rbw::locked::Keys,
     >,
+    // the client that asked, whose hang-up ends a reprompt
+    client: Option<&'a crate::sock::Sock>,
 }
 
 // Decrypts one cipherstring as part of a request that may decrypt several,
@@ -1436,7 +1445,9 @@ async fn check_reprompt(
     // other requests wait for the state until pinentry is answered
     request.prompted = true;
     let account = PasswordCheck::load(state).await?;
-    if let Err(e) = confirm_master_password(environment, &account).await {
+    if let Err(e) =
+        confirm_master_password(environment, request.client, &account).await
+    {
         request.reprompt_declined = true;
         return Err(e);
     }
@@ -1592,7 +1603,10 @@ pub async fn unlock_entry(
             bytes.extend(password.as_bytes().iter().copied());
             account.check(&rbw::locked::Password::new(bytes)).await?;
         }
-        None => confirm_master_password(environment, &account).await?,
+        None => {
+            confirm_master_password(environment, Some(sock), &account)
+                .await?;
+        }
     }
     let mut state = state.lock().await;
     // locking meanwhile closes every entry
@@ -1614,17 +1628,19 @@ pub async fn unlock_entry(
 // Asks pinentry for the master password, three times at most.
 async fn confirm_master_password(
     environment: &rbw::protocol::Environment,
+    client: Option<&crate::sock::Sock>,
     account: &PasswordCheck,
 ) -> anyhow::Result<()> {
     let mut err = None;
     for i in 1_u8..=3 {
-        let password = rbw::pinentry::getpin(
+        let password = rbw::pinentry::getpin_until(
             &config_pinentry().await?,
             "Master Password",
             "Accessing this entry requires the master password",
             err.as_deref(),
             environment,
             true,
+            crate::sock::hung_up(client),
         )
         .await
         .context("failed to read password from pinentry")?;
@@ -1651,9 +1667,19 @@ pub async fn decrypt(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let plaintext =
-        decrypt_cipher(state, environment, cipherstring, entry_key, org_id)
-            .await?;
+    learn_known(&state).await?;
+    let plaintext = decrypt_in_request(
+        &mut *state.lock().await,
+        environment,
+        cipherstring,
+        entry_key,
+        org_id,
+        &mut DecryptRequest {
+            client: Some(sock),
+            ..DecryptRequest::default()
+        },
+    )
+    .await?;
     respond_decrypt(sock, plaintext).await?;
 
     Ok(())
@@ -1674,7 +1700,10 @@ pub async fn decrypt_many(
     // the state stays locked for the whole request, as it does while
     // pinentry asks for the master password
     let mut state = state.lock().await;
-    let mut request = DecryptRequest::default();
+    let mut request = DecryptRequest {
+        client: Some(sock),
+        ..DecryptRequest::default()
+    };
     let mut plaintexts = Vec::with_capacity(items.len());
     for item in items {
         if let Err(error) = &learned {
@@ -1870,7 +1899,7 @@ pub async fn seal_entry(
     environment: &rbw::protocol::Environment,
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<()> {
-    let sealed = seal(state, environment, entry).await?;
+    let sealed = seal(state, environment, Some(sock), entry).await?;
     sock.send(&rbw::protocol::Response::Sealed { sealed })
         .await?;
 
@@ -1880,6 +1909,7 @@ pub async fn seal_entry(
 async fn seal(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
+    client: Option<&crate::sock::Sock>,
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<Option<rbw::api::SealedCipher>> {
     learn_known(&state).await?;
@@ -1950,9 +1980,14 @@ async fn seal(
             "failed to find encryption keys in in-memory state"
         ));
     };
-    let plaintexts =
-        seal_plaintexts(&mut state, environment, base.as_ref(), entry)
-            .await?;
+    let plaintexts = seal_plaintexts(
+        &mut state,
+        environment,
+        client,
+        base.as_ref(),
+        entry,
+    )
+    .await?;
     let plain = rbw::db::PlainEntry(entry.map_values(|path, _| {
         plaintexts
             .get(path)
@@ -2058,6 +2093,7 @@ async fn seal(
 async fn seal_plaintexts(
     state: &mut crate::state::State,
     environment: &rbw::protocol::Environment,
+    client: Option<&crate::sock::Sock>,
     base: Option<&rbw::db::Entry>,
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<std::collections::HashMap<String, rbw::protocol::Secret>>
@@ -2065,6 +2101,7 @@ async fn seal_plaintexts(
     // the values of the entry being written were encrypted just before
     let mut request = DecryptRequest {
         minted: Some(vec![]),
+        client,
         ..DecryptRequest::default()
     };
     // a sealed item carries over what the entry doesn't show, so writing
@@ -2710,14 +2747,20 @@ mod test {
             ..entry
         };
         let plaintexts =
-            seal_plaintexts(&mut state, &noninteractive(), None, &new)
+            seal_plaintexts(&mut state, &noninteractive(), None, None, &new)
                 .await
                 .unwrap();
         assert_eq!(*plaintexts["data.password"], "new password");
         assert_eq!(
             code(
-                seal_plaintexts(&mut state, &noninteractive(), None, &new)
-                    .await
+                seal_plaintexts(
+                    &mut state,
+                    &noninteractive(),
+                    None,
+                    None,
+                    &new
+                )
+                .await
             ),
             rbw::protocol::ErrorCode::StaleValue
         );
@@ -2757,6 +2800,7 @@ mod test {
                 seal_plaintexts(
                     &mut state,
                     &noninteractive(),
+                    None,
                     Some(base),
                     &edit,
                 )

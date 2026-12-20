@@ -11,6 +11,15 @@
   SSO page, so that the login can be finished when no browser opens, as on
   a computer without one, or when one opens on another computer, as under
   WSL; failing to open a browser no longer fails the login.
+* Ctrl-C at a pinentry prompt that `rbw` opened, as for `rbw unlock`, `rbw
+  login`, a two-step code, a security key's PIN or an entry that asks for
+  the master password again, closes the prompt. A terminal pinentry such
+  as pinentry-tty used to stay, reading what was typed in the terminal,
+  and the agent waited for its answer, so the next command that needed
+  the master password hung. The agent interrupts the prompt as Ctrl-C
+  typed at it would, so that it puts the terminal back, and kills it if
+  it is still there 5 seconds later. The same goes for a program that
+  ends the `rbw` process it started.
 
 ## [1.21.0] - 2026-12-19
 

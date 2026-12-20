@@ -26,6 +26,13 @@ mod views;
 #[cfg(feature = "fido2")]
 mod webauthn;
 
+// Writing an executable while another test forks can make running it fail
+// with "text file busy": the forked child holds the file open for writing
+// until it execs. Tests that write a program to run, or start one, take
+// turns.
+#[cfg(test)]
+static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn tokio_main(
     startup_ack: Option<crate::daemon::StartupAck>,
     sockets: crate::activation::Sockets,
