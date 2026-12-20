@@ -293,6 +293,12 @@ jobs:
   # keeps the assets it has.
   draft-release:
     needs: [build-linux, build-macos]
+    # said in full: without a condition, a job is skipped when any job
+    # before it was, and `tests` is when it had already passed
+    if: >-
+      !cancelled() &&
+      needs.build-linux.result == 'success' &&
+      needs.build-macos.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -345,6 +351,10 @@ jobs:
   # already done is skipped.
   publish:
     needs: draft-release
+    # as for draft-release
+    if: >-
+      !cancelled() &&
+      needs.draft-release.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
