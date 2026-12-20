@@ -206,6 +206,85 @@ def kinds(rbw, quiet):
     check("a broken SSH key is refused", error["code"] == "invalid_input", str(error))
 
 
+def security_key_file():
+    """The OpenSSH private key file of a security key (sk-ssh-ed25519), whose
+    key handle only its authenticator could use."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    kind = b"sk-ssh-ed25519@openssh.com"
+    raw = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    public = ssh_string(kind) + ssh_string(raw) + ssh_string(b"ssh:")
+    check_int = secrets.token_bytes(4)
+    private = (check_int + check_int + public + bytes([1])
+               + ssh_string(secrets.token_bytes(64)) + ssh_string(b"")
+               + ssh_string(b"security key"))
+    private += bytes(range(1, 8 - len(private) % 8 + 1)) if len(private) % 8 else b""
+    body = (b"openssh-key-v1\0" + ssh_string(b"none") + ssh_string(b"none")
+            + ssh_string(b"") + (1).to_bytes(4, "big") + ssh_string(public)
+            + ssh_string(private))
+    text = base64.b64encode(body).decode()
+    lines = "\n".join(text[i:i + 70] for i in range(0, len(text), 70))
+    return ("-----BEGIN OPENSSH PRIVATE KEY-----\n" + lines
+            + "\n-----END OPENSSH PRIVATE KEY-----\n")
+
+
+def ssh_key_types(rbw, quiet):
+    """The SSH agent signs with ECDSA keys, leaves security keys out, and
+    refuses RSA with SHA-1 without failing the other keys."""
+    if not shutil.which("ssh-add") or not shutil.which("ssh-keygen"):
+        return
+    folder = tempfile.mkdtemp(dir=rbw.env["TMPDIR"])
+    socket_path = os.path.join(
+        rbw.env["XDG_RUNTIME_DIR"], "rbw-scripting-check", "ssh-agent-socket")
+    env = {**rbw.env, "SSH_AUTH_SOCK": socket_path}
+    public_keys = {}
+    for kind, bits in (("ecdsa", "256"), ("ecdsa", "384"), ("rsa", "3072")):
+        path = os.path.join(folder, f"{kind}{bits}")
+        subprocess.run(["ssh-keygen", "-q", "-t", kind, "-b", bits, "-N", "",
+                        "-C", f"{kind}{bits}", "-f", path], check=True, timeout=60)
+        with open(path) as file:
+            rbw.run("item", "create", env=quiet, stdin=json.dumps({
+                "type": 5, "name": f"{kind}{bits}", "sshKey": {"privateKey": file.read()}}))
+        with open(path + ".pub") as file:
+            public_keys[f"{kind}{bits}"] = file.read().split()[1]
+    security = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+        "type": 5, "name": "Security key", "sshKey": {"privateKey": security_key_file()}}))
+    listed = subprocess.run(["ssh-add", "-L"], capture_output=True, text=True, env=env,
+                            timeout=60).stdout
+    check("the SSH agent lists ECDSA and RSA keys",
+          all(key in listed for key in public_keys.values()), listed)
+    check("and leaves security keys out",
+          security["sshKey"]["publicKey"].split()[1] not in listed, listed)
+    message = os.path.join(folder, "message")
+    with open(message, "w") as file:
+        file.write("signed by the SSH agent\n")
+    for name in ("ecdsa256", "ecdsa384", "rsa3072"):
+        public = os.path.join(folder, name + ".pub")
+        signed = subprocess.run(["ssh-keygen", "-Y", "sign", "-n", "file", "-f", public,
+                                 message], capture_output=True, text=True, env=env,
+                                timeout=60)
+        allowed = os.path.join(folder, "allowed")
+        with open(public) as key, open(allowed, "w") as file:
+            file.write("me@example.com " + key.read())
+        with open(message) as stdin:
+            verified = subprocess.run(
+                ["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", "me@example.com",
+                 "-n", "file", "-s", message + ".sig"], stdin=stdin,
+                capture_output=True, text=True, timeout=60)
+        check(f"the SSH agent signs with {name}", signed.returncode == 0
+              and verified.returncode == 0, signed.stderr + verified.stdout + verified.stderr)
+        os.remove(message + ".sig")
+    rsa_blob = base64.b64decode(public_keys["rsa3072"])
+    sign = lambda flags: (bytes([13]) + ssh_string(rsa_blob) + ssh_string(b"data")
+                          + flags.to_bytes(4, "big"))
+    # SSH_AGENT_FAILURE (5) for SHA-1, SSH_AGENT_SIGN_RESPONSE (14) for SHA-2
+    check("an RSA signature with SHA-1 is refused, and the agent goes on",
+          ssh_agent_answers(socket_path, sign(0), sign(2), sign(4)) == [5, 14, 14])
+    shutil.rmtree(folder)
+
+
 def folders(rbw, quiet):
     """Folders, also empty ones, and entries in them."""
     folder = rbw.json("folder", "create", "Travel", env=quiet)
@@ -1733,6 +1812,7 @@ def scenario(server, password):
         check("create takes base64 JSON", mail["login"]["uris"][0]["match"] == 3)
 
         kinds(rbw, quiet)
+        ssh_key_types(rbw, quiet)
         editor(rbw, quiet)
         organizations(rbw, quiet, shared_id, server, email, password)
         folders(rbw, quiet)

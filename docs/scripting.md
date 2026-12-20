@@ -832,7 +832,12 @@ its service, so the vault locks.
   `agent` is `rbw` (this profile), `other`, `none` or `unknown`, with its
   `socket`.
 
-The keys the agent serves are the vault's SSH key entries.
+The keys the agent serves are the vault's SSH key entries: Ed25519, ECDSA
+(P-256, P-384, P-521) and RSA keys. It signs with RSA keys with
+`rsa-sha2-256` or `rsa-sha2-512`, not with SHA-1 (`ssh-rsa`), which only
+servers older than OpenSSH 7.2 ask for. It leaves security keys
+(`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`) out,
+since they sign on their authenticator: `ssh` uses them from their key file.
 
 With `ssh_confirm` on, the agent asks before each signature (Touch ID on
 macOS, a graphical pinentry elsewhere), and refuses the signature when the

@@ -36,6 +36,18 @@
   the server had it, blank lines, trailing spaces and all. `rbw add` keeps
   `#` lines in a new entry's notes too, and input piped to either command
   follows the same rules.
+* The SSH agent signs with ECDSA keys (P-256, P-384 and P-521). It listed
+  them, but every signature failed, so `ssh` said "agent refused operation".
+* The SSH agent no longer lists security keys (`sk-ssh-ed25519@openssh.com`,
+  `sk-ecdsa-sha2-nistp256@openssh.com`) kept in the vault. It can't sign
+  with them, and listing them made `ssh` ask it instead of the security key:
+  now `ssh` uses the key from its key file. The agent's log says which
+  entries it leaves out, and why.
+* The SSH agent says in its log why it refuses an RSA signature with SHA-1
+  (`ssh-rsa`), which a server too old for `rsa-sha2-256` asks for, instead
+  of `Encoding(Length)`, and refuses it before unlocking the vault or asking
+  for confirmation. An entry whose private key can't be read no longer
+  stops the agent from signing with another entry that has the same key.
 
 ## [1.21.0] - 2026-12-19
 
