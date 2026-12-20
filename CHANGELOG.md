@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### Fixed
+
+* A lookup by name or address (`rbw get`, `rbw code`, `rbw history`, `rbw
+  edit`, `rbw remove`) could find an entry that another member of an
+  organization shared instead of your own. When several entries matched, rbw
+  took the only one without a username, or the only one in no folder, if
+  none was asked for, and it took an entry with the exact name over one
+  whose name only held what was typed. Anyone who can write to a collection
+  you can read could share an entry with the name or address of one of yours
+  and no username, or with the shorter name you type for yours; and a shared
+  entry is in no folder until you file it, so it won over one of yours in a
+  folder even with your username. `rbw get NAME` then printed a password
+  they chose, which a script would log in with, and `rbw edit NAME` saved
+  the password you typed into their entry, where they could read it. Now, as
+  soon as an organization's entry is among several matches, or is the only
+  exact match while a personal entry matches what was typed (name or
+  username) in part, the lookup fails as ambiguous (`multiple entries
+  found`, code `other`), with `--org` and `--collection` too. The error
+  gives each match on a line of its own: its id, `personal` or its
+  organization, and its name quoted. Scripts that relied on rbw choosing
+  between a personal and a shared entry have to give the whole name, the
+  username, `--folder`, `--org`, `--collection` or the id. Among personal
+  entries only, a lookup chooses as before; in a vault whose entries are all
+  in organizations, it no longer chooses. `git-credential-rbw` now tries a
+  looser form of the address only when no entry that rbw can read matched,
+  not when several did, rbw can't tell which is meant, or an archived entry
+  has the address; on a terminal, it shows rbw's errors with control
+  characters replaced, as rbw does.
+
 ## [1.22.0] - 2026-12-20
 
 ### Added

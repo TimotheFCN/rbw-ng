@@ -4233,6 +4233,7 @@ fn find_db_entry_with(
             username,
             folder,
             ignore_case,
+            &db.organizations,
         )
     });
     warn_left_out(
@@ -4272,7 +4273,7 @@ struct Found {
 // * When nothing matches, the error is that no entry was found, and says
 //   which entries rbw couldn't read.
 // The hidden entries are decrypted only when no discoverable entry matches
-// exactly.
+// exactly. `orgs` names the organizations in errors.
 fn find_discoverable_entry(
     found: &Found,
     hidden: impl FnOnce() -> anyhow::Result<Found>,
@@ -4280,6 +4281,7 @@ fn find_discoverable_entry(
     username: Option<&str>,
     folder: Option<&str>,
     ignore_case: bool,
+    orgs: &[rbw::db::Organization],
 ) -> anyhow::Result<(rbw::db::Entry, DecryptedSearchCipher)> {
     let by_address = matches!(needle, Needle::Uri(_));
     let matching = |found: &Found, exact| {
@@ -4338,14 +4340,36 @@ fn find_discoverable_entry(
                 here.extend(stricter);
                 return Err(cant_tell(&here, exact_name));
             }
-            return settle(
+            let settled = settle(
                 &candidates,
                 needle,
                 username,
                 folder,
                 ignore_case,
                 exact,
-            );
+                orgs,
+            )?;
+            // an organization's entry that alone has the exact name (or
+            // username, which is matched exactly at this tier for an
+            // address too) isn't taken over one of this account's own
+            // whose name or username only holds what was typed: another
+            // member can name an entry after what one types (see settle)
+            if exact && settled.0.org_id.is_some() {
+                let personal = matching(found, false)
+                    .into_iter()
+                    .filter(|(entry, _)| entry.org_id.is_none())
+                    .collect::<Vec<_>>();
+                if !personal.is_empty() {
+                    let mut all = vec![settled];
+                    all.extend(personal);
+                    return Err(multiple_entries(
+                        &all,
+                        orgs,
+                        crate::text::errors_to_terminal(),
+                    ));
+                }
+            }
+            return Ok(settled);
         }
         if let Some(hidden) = hidden.take() {
             hidden_found = hidden()?;
@@ -4452,9 +4476,19 @@ fn nothing_found(
     }
 }
 
-// The entry that the matches of a tier settle on: the only one, or the only
-// one without a username (or folder) when none was asked for. Otherwise the
-// lookup fails with all of them.
+// The entry that the matches of a tier settle on: the only one, or, when
+// all of them are personal entries, the only one without a username (or
+// folder) when none was asked for. Otherwise the lookup fails with all of
+// them.
+//
+// Among an organization's entries, the tie-break is off: another member who
+// can write to one of its collections chooses the name, the username and
+// the address of an entry there, and it is in no folder for this account
+// until it is filed. Such an entry would otherwise win over this account's
+// own, and `rbw edit` save a new password in it, so the lookup fails
+// instead, whether --org or --collection were given or not: another member
+// can add an entry to any collection they can write to, which may be the
+// one given.
 fn settle(
     candidates: &[(rbw::db::Entry, DecryptedSearchCipher)],
     needle: &Needle,
@@ -4462,7 +4496,18 @@ fn settle(
     folder: Option<&str>,
     ignore_case: bool,
     exact: bool,
+    orgs: &[rbw::db::Organization],
 ) -> anyhow::Result<(rbw::db::Entry, DecryptedSearchCipher)> {
+    if let [only] = candidates {
+        return Ok(only.clone());
+    }
+    if candidates.iter().any(|(entry, _)| entry.org_id.is_some()) {
+        return Err(multiple_entries(
+            candidates,
+            orgs,
+            crate::text::errors_to_terminal(),
+        ));
+    }
     let strict = |strict_username, strict_folder| {
         candidates
             .iter()
@@ -4488,11 +4533,9 @@ fn settle(
         }
         _ => {}
     }
-    if let [only] = candidates {
-        return Ok(only.clone());
-    }
     Err(multiple_entries(
         candidates,
+        orgs,
         crate::text::errors_to_terminal(),
     ))
 }
@@ -4535,25 +4578,64 @@ fn find_entry_raw(
         username,
         folder,
         ignore_case,
+        &[],
     )
 }
 
 // The error for a search that finds several entries. It names them, and the
 // names come from the vault, so when the error is printed as text to a
 // terminal each is kept to one line (see text.rs); the JSON error format and
-// a pipe get them as they are.
+// a pipe get them as they are. When one of them is an organization's (see
+// settle), each is on a line of its own, which starts with its id and where
+// it is, then its name and username quoted and escaped, as the entries may
+// have one name and one username, and another member chooses theirs: what
+// they choose can't start a line, so it can't pass for another entry.
 fn multiple_entries(
     matches: &[(rbw::db::Entry, DecryptedSearchCipher)],
+    orgs: &[rbw::db::Organization],
     to_terminal: bool,
 ) -> anyhow::Error {
+    let shared = matches.iter().any(|(entry, _)| entry.org_id.is_some());
     let entries = matches
         .iter()
-        .map(|(_, decrypted)| {
-            printable(&decrypted.display_name(), to_terminal).into_owned()
+        .map(|(entry, decrypted)| {
+            if !shared {
+                return printable(&decrypted.display_name(), to_terminal)
+                    .into_owned();
+            }
+            let place = entry.org_id.as_deref().map_or_else(
+                || "personal".to_string(),
+                |id| {
+                    let org = orgs
+                        .iter()
+                        .find(|org| org.id == id)
+                        .map_or(id, |org| org.name.as_str());
+                    format!(
+                        "organization {}",
+                        printable(&format!("{org:?}"), to_terminal)
+                    )
+                },
+            );
+            let name = format!("{:?}", decrypted.display_name());
+            format!(
+                "\n  {} ({place}): {}",
+                entry.id,
+                printable(&name, to_terminal)
+            )
         })
-        .collect::<Vec<_>>()
-        .join(", ");
-    anyhow::anyhow!("multiple entries found: {entries}")
+        .collect::<Vec<_>>();
+    if shared {
+        anyhow::anyhow!(
+            "multiple entries found, and rbw doesn't choose among them as \
+             one is in an organization, where others can add entries: give \
+             the entry's whole name, the username, --folder, --org or \
+             --collection, or the id of the one you mean:{}",
+            entries.concat()
+        )
+    } else {
+        let entries = entries.join(", ");
+        anyhow::anyhow!("multiple entries found: {entries}")
+    }
 }
 
 // decrypting an entry takes one agent round trip per field, which adds up
@@ -6088,17 +6170,93 @@ mod test {
             make_entry("two\u{1b}[2K", None, None, &[]),
         ];
         // printed as text to a terminal, as main does
-        let error = multiple_entries(&entries, true).context("rbw get");
+        let error = multiple_entries(&entries, &[], true).context("rbw get");
         assert_eq!(
             crate::text::error_message(&error, true),
             "rbw get: multiple entries found: me@one?FAKE: line, two?[2K"
         );
         // as JSON or in a pipe, the names are as the vault has them
-        let error = multiple_entries(&entries, false).context("rbw get");
+        let error = multiple_entries(&entries, &[], false).context("rbw get");
         assert_eq!(
             crate::text::error_message(&error, false),
             "rbw get: multiple entries found: me@one\nFAKE: line, two\u{1b}[2K"
         );
+    }
+
+    #[test]
+    fn an_ambiguity_with_a_shared_entry_says_where_each_is() {
+        let mine = make_entry("GitHub", Some("alice"), None, &[]);
+        let mut theirs = make_entry("GitHub", Some("alice"), None, &[]);
+        theirs.0.org_id = Some("o1".to_string());
+        let mut unknown = make_entry("GitHub", None, None, &[]);
+        unknown.0.org_id = Some("o9".to_string());
+        let orgs = [rbw::db::Organization {
+            id: "o1".to_string(),
+            name: "Fam\u{1b}[2Kily".to_string(),
+        }];
+        let entries = [mine.clone(), theirs.clone(), unknown.clone()];
+        let expected = format!(
+            "multiple entries found, and rbw doesn't choose among them as \
+             one is in an organization, where others can add entries: give \
+             the entry's whole name, the username, --folder, --org or \
+             --collection, or the id of the one you mean:\n  {} \
+             (personal): \"alice@GitHub\"\n  {} (organization \
+             \"Fam\\u{{1b}}[2Kily\"): \"alice@GitHub\"\n  {} (organization \
+             \"o9\"): \"GitHub\"",
+            mine.0.id, theirs.0.id, unknown.0.id
+        );
+        for to_terminal in [true, false] {
+            let error = multiple_entries(&entries, &orgs, to_terminal);
+            assert_eq!(
+                crate::text::error_message(&error, to_terminal),
+                expected
+            );
+        }
+        // a name or username another member chose can't make their entry
+        // pass for another one, with quotes or lookalikes of them, or line
+        // breaks: each entry is on a line that starts with its id and
+        // where it is
+        for forgery in [
+            "bob\", {id} (personal): \"alice",
+            "bob\u{ff02}, {id} (personal): \u{ff02}alice",
+            "bob\n  {id} (personal): \"alice",
+            "bob\r\n  {id} (personal): \"alice",
+            "bob\u{2028}  {id} (personal): \"alice",
+        ] {
+            let mut forged = make_entry(
+                "GitHub",
+                Some(&forgery.replace("{id}", &theirs.0.id)),
+                None,
+                &[],
+            );
+            forged.0.org_id = Some("o1".to_string());
+            for to_terminal in [true, false] {
+                let message = crate::text::error_message(
+                    &multiple_entries(
+                        &[mine.clone(), forged.clone()],
+                        &orgs,
+                        to_terminal,
+                    ),
+                    to_terminal,
+                );
+                let lines: Vec<_> = message.lines().skip(1).collect();
+                assert_eq!(lines.len(), 2, "{message}");
+                assert!(
+                    lines[0].starts_with(&format!(
+                        "  {} (personal): ",
+                        mine.0.id
+                    )),
+                    "{message}"
+                );
+                assert!(
+                    lines[1].starts_with(&format!(
+                        "  {} (organization ",
+                        forged.0.id
+                    )),
+                    "{message}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6622,6 +6780,7 @@ mod test {
                 None,
                 None,
                 false,
+                &[],
             )
             .unwrap();
             assert!(entries_eq(&found, &live[0]), "{needle}");
@@ -6659,6 +6818,7 @@ mod test {
             None,
             None,
             false,
+            &[],
         )
         .map(|(_, found)| found.name)
     }
@@ -6701,6 +6861,7 @@ mod test {
             Some("me"),
             None,
             false,
+            &[],
         )
         .unwrap_err();
         let message = format!("{error:#}");
@@ -6721,6 +6882,7 @@ mod test {
             None,
             None,
             false,
+            &[],
         )
         .unwrap_err();
         assert_eq!(format!("{error:#}"), "no entry found");
@@ -6733,6 +6895,7 @@ mod test {
             None,
             None,
             false,
+            &[],
         )
         .unwrap();
     }
@@ -6824,11 +6987,24 @@ mod test {
         username: Option<&str>,
         folder: Option<&str>,
     ) -> anyhow::Result<rbw::db::Entry> {
+        find_stored_in(entries, needle, username, folder, None, None)
+    }
+
+    // with --org and --collection
+    fn find_stored_in(
+        entries: &[rbw::db::Entry],
+        needle: &str,
+        username: Option<&str>,
+        folder: Option<&str>,
+        org: Option<&str>,
+        collection: Option<&str>,
+    ) -> anyhow::Result<rbw::db::Entry> {
         let mut db = crate::orgs::test::db();
         db.entries = entries.to_vec();
         let names = crate::orgs::test::names(&db);
         let scope =
-            crate::orgs::Scope::new(&db, &names, None, None, false).unwrap();
+            crate::orgs::Scope::new(&db, &names, org, collection, false)
+                .unwrap();
         find_db_entry_with(
             &db,
             parse_needle(needle).unwrap(),
@@ -6934,6 +7110,246 @@ mod test {
             find_stored_as(&entries, "Git", Some("alice"), None).unwrap(),
             alice
         );
+    }
+
+    // An entry of the organization o1 (Family), in its collection c1, as
+    // another member could share it: it is in no folder for this account.
+    fn org_login(name: &str, username: Option<&str>) -> rbw::db::Entry {
+        let mut entry = stored_login(name, username, None, &[]);
+        entry.org_id = Some("o1".to_string());
+        entry.collection_ids = vec!["c1".to_string()];
+        entry
+    }
+
+    #[track_caller]
+    fn ambiguous(result: anyhow::Result<rbw::db::Entry>, ids: &[&str]) {
+        let error = result.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("multiple entries found"), "{message}");
+        assert_eq!(
+            rbw::error::code(&error),
+            rbw::error::code(&anyhow::anyhow!("no entry found"))
+        );
+        for id in ids {
+            assert!(message.contains(id), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_shared_entry_never_wins_a_tie_break() {
+        // another member of an organization shares an entry with the name
+        // of one of this account's and no username: rbw edit GitHub must
+        // not save a new password in it
+        let mine = stored_login("GitHub", Some("alice"), None, &[]);
+        let theirs = org_login("GitHub", None);
+        ambiguous(
+            find_stored(&[mine.clone(), theirs.clone()], "GitHub", None),
+            &[&mine.id, &theirs.id],
+        );
+        // or with this account's username: a shared entry is in no folder
+        // for this account, and its own is in one
+        let mut filed = stored_login("GitHub", Some("alice"), None, &[]);
+        filed.folder = Some("Work".to_string());
+        filed.folder_id = Some("f1".to_string());
+        let theirs = org_login("GitHub", Some("alice"));
+        let entries = [filed.clone(), theirs.clone()];
+        ambiguous(find_stored(&entries, "GitHub", None), &[]);
+        ambiguous(
+            find_stored_as(&entries, "GitHub", Some("alice"), None),
+            &[&filed.id, &theirs.id],
+        );
+        // what tells them apart still finds each
+        assert_eq!(
+            find_stored_as(&entries, "GitHub", Some("alice"), Some("Work"))
+                .unwrap(),
+            filed
+        );
+        assert_eq!(
+            find_stored_in(&entries, "GitHub", None, None, Some("o1"), None)
+                .unwrap(),
+            theirs
+        );
+        assert_eq!(find_stored(&entries, &theirs.id, None).unwrap(), theirs);
+        // and so does a username, when it is the shared entry's only
+        let mine = stored_login("GitHub", Some("alice"), None, &[]);
+        let theirs = org_login("GitHub", None);
+        let bob = org_login("GitHub", Some("bob"));
+        let entries = [mine.clone(), theirs, bob.clone()];
+        assert_eq!(
+            find_stored_as(&entries, "GitHub", Some("alice"), None).unwrap(),
+            mine
+        );
+        assert_eq!(
+            find_stored_as(&entries, "GitHub", Some("bob"), None).unwrap(),
+            bob
+        );
+        // by address too
+        let mine = stored_login(
+            "GitHub",
+            Some("alice"),
+            Some("Work"),
+            &["https://github.com"],
+        );
+        let mut theirs = stored_login(
+            "Code",
+            Some("alice"),
+            None,
+            &["https://github.com"],
+        );
+        theirs.org_id = Some("o1".to_string());
+        theirs.collection_ids = vec!["c1".to_string()];
+        ambiguous(
+            find_stored_as(
+                &[mine.clone(), theirs.clone()],
+                "https://github.com/login",
+                Some("alice"),
+                None,
+            ),
+            &[&mine.id, &theirs.id],
+        );
+    }
+
+    #[test]
+    fn a_tie_break_among_shared_entries_is_off_in_an_organization_too() {
+        // another member of the organization can add an entry with the
+        // name in another of its collections, which --org and
+        // --collection don't tell apart from the one meant
+        let root = org_login("AWS", None);
+        let admin = org_login("AWS", Some("admin"));
+        let entries = [root.clone(), admin.clone()];
+        ambiguous(find_stored(&entries, "AWS", None), &[]);
+        ambiguous(
+            find_stored_in(&entries, "AWS", None, None, Some("o1"), None),
+            &[&root.id, &admin.id],
+        );
+        ambiguous(
+            find_stored_in(&entries, "AWS", None, None, None, Some("c1")),
+            &[],
+        );
+        // a collection that only one of them is in settles it
+        let mut theirs = org_login("AWS", None);
+        theirs.collection_ids = vec!["c5".to_string()];
+        assert_eq!(
+            find_stored_in(
+                &[root.clone(), theirs],
+                "AWS",
+                None,
+                None,
+                None,
+                Some("c1"),
+            )
+            .unwrap(),
+            root
+        );
+        // personal entries alone still settle on the one without a
+        // username, or in no folder, as before
+        let bare = stored_login("AWS", None, None, &[]);
+        let alice = stored_login("AWS", Some("alice"), None, &[]);
+        assert_eq!(
+            find_stored(&[bare.clone(), alice.clone()], "AWS", None).unwrap(),
+            bare
+        );
+        let filed = stored_login("AWS", Some("alice"), Some("Work"), &[]);
+        assert_eq!(
+            find_stored_as(
+                &[alice.clone(), filed],
+                "AWS",
+                Some("alice"),
+                None
+            )
+            .unwrap(),
+            alice
+        );
+    }
+
+    #[test]
+    fn a_shared_exact_name_isnt_taken_over_ones_own_partial_match() {
+        // another member names an entry after what one types for one's own
+        let mine = stored_login("GitHub Work", Some("alice"), None, &[]);
+        let theirs = org_login("GitHub", None);
+        let entries = [mine.clone(), theirs.clone()];
+        ambiguous(
+            find_stored(&entries, "GitHub", None),
+            &[&mine.id, &theirs.id],
+        );
+        // the whole name, --org or the id tell them apart
+        assert_eq!(find_stored(&entries, "GitHub Work", None).unwrap(), mine);
+        assert_eq!(
+            find_stored_in(&entries, "GitHub", None, None, Some("o1"), None)
+                .unwrap(),
+            theirs
+        );
+        assert_eq!(find_stored(&entries, &theirs.id, None).unwrap(), theirs);
+        // or after a username that only holds what was typed
+        let mine = stored_login("GitHub", Some("alice@corp"), None, &[]);
+        let theirs = org_login("GitHub", Some("alice"));
+        ambiguous(
+            find_stored_as(
+                &[mine.clone(), theirs.clone()],
+                "GitHub",
+                Some("alice"),
+                None,
+            ),
+            &[&mine.id, &theirs.id],
+        );
+        // and by address, after a username that only holds what was typed
+        let mine = stored_login(
+            "GitHub",
+            Some("alice@corp"),
+            None,
+            &["https://github.com"],
+        );
+        let mut code = stored_login(
+            "Code",
+            Some("alice"),
+            None,
+            &["https://github.com"],
+        );
+        code.org_id = Some("o1".to_string());
+        code.collection_ids = vec!["c1".to_string()];
+        ambiguous(
+            find_stored_as(
+                &[mine.clone(), code.clone()],
+                "https://github.com",
+                Some("alice"),
+                None,
+            ),
+            &[&mine.id, &code.id],
+        );
+        // one's own exact name still wins over a shared partial match, and
+        // a shared exact name over other shared ones
+        let mine = stored_login("GitHub", Some("alice"), None, &[]);
+        let team = org_login("GitHub Team", None);
+        assert_eq!(
+            find_stored(&[mine.clone(), team.clone()], "GitHub", None)
+                .unwrap(),
+            mine
+        );
+        assert_eq!(
+            find_stored(&[theirs.clone(), team], "GitHub", None).unwrap(),
+            theirs
+        );
+        // which makes a personal note named after a shared entry
+        // ambiguous with it
+        let note = stored_note("GitHub recovery codes");
+        ambiguous(
+            find_stored(&[theirs.clone(), note.clone()], "GitHub", None),
+            &[&theirs.id, &note.id],
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_shared_entry_stops_a_partial_lookup() {
+        // the exact tier can't settle, so the partial match is never
+        // reached
+        let mine = stored_login("GitHub", Some("alice"), None, &[]);
+        let theirs = org_login("GitHub", None);
+        let note = stored_note("GitHub recovery codes");
+        let error =
+            find_stored(&[mine, theirs, note], "GitHub", None).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("multiple entries found"), "{message}");
+        assert!(!message.contains("recovery"), "{message}");
     }
 
     #[test]
