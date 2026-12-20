@@ -6,6 +6,7 @@ use clap::{CommandFactory as _, Parser as _};
 mod actions;
 mod commands;
 mod items;
+mod man;
 mod orgs;
 mod scripting;
 mod service;
@@ -567,6 +568,21 @@ enum Opt {
         about = "Generate completion script for the given shell"
     )]
     GenCompletions { shell: CompletionShell },
+
+    #[command(
+        name = "gen-man",
+        about = "Write the man pages of rbw and rbw-agent to a directory",
+        long_about = "Write the man pages of rbw and rbw-agent to a \
+            directory\n\n\
+            Writes rbw.1, a page for each command, such as rbw-get.1 and \
+            rbw-item-get.1, and rbw-agent.1. Put them in the man1 folder \
+            of a directory in the man path, such as \
+            /usr/local/share/man/man1."
+    )]
+    GenMan {
+        #[arg(help = "Directory to write the pages to, created if missing")]
+        dir: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -728,6 +744,7 @@ impl Opt {
                 format!("ssh-agent {}", cmd.subcommand_name())
             }
             Self::GenCompletions { .. } => "gen-completions".to_string(),
+            Self::GenMan { .. } => "gen-man".to_string(),
         }
     }
 
@@ -1295,6 +1312,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Opt::GenMan { dir } => man::write(Opt::command(), &dir),
     }
 }
 
