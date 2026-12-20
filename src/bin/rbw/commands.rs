@@ -1489,7 +1489,28 @@ pub fn sync() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn list(fields: &[String], raw: bool) -> anyhow::Result<()> {
+// Which entries `rbw list` and `rbw search` show.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ListFilter {
+    // only the archived entries, which are otherwise left out
+    pub archived: bool,
+}
+
+impl ListFilter {
+    fn keeps(self, entry: &rbw::db::Entry) -> bool {
+        if self.archived {
+            entry.archived
+        } else {
+            entry.discoverable()
+        }
+    }
+}
+
+pub fn list(
+    fields: &[String],
+    raw: bool,
+    filter: ListFilter,
+) -> anyhow::Result<()> {
     let fields: Vec<ListField> = if raw {
         ListField::all()
     } else {
@@ -1502,15 +1523,21 @@ pub fn list(fields: &[String], raw: bool) -> anyhow::Result<()> {
     unlock()?;
 
     let db = load_db()?;
+    let kept: Vec<rbw::db::Entry> = db
+        .entries
+        .iter()
+        .filter(|entry| filter.keeps(entry))
+        .cloned()
+        .collect();
     let mut entries: Vec<DecryptedListCipher> =
-        batch_decrypt(&db.entries, |entry, decryptor| {
+        batch_decrypt(&kept, |entry, decryptor| {
             decrypt_list_cipher(entry, &fields, decryptor)
         })?;
     let names = crate::orgs::Names::load(
         &db,
         fields.contains(&ListField::Collections),
     )?;
-    for (entry, listed) in db.entries.iter().zip(&mut entries) {
+    for (entry, listed) in kept.iter().zip(&mut entries) {
         add_org_names(&names, entry, listed, &fields);
     }
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -1687,6 +1714,7 @@ pub fn search(
     org: Option<&str>,
     collection: Option<&str>,
     raw: bool,
+    filter: ListFilter,
 ) -> anyhow::Result<()> {
     let fields: Vec<ListField> = if raw {
         ListField::all()
@@ -1708,7 +1736,7 @@ pub fn search(
     let in_scope: Vec<rbw::db::Entry> = db
         .entries
         .iter()
-        .filter(|entry| scope.contains(entry))
+        .filter(|entry| scope.contains(entry) && filter.keeps(entry))
         .cloned()
         .collect();
 
@@ -3526,20 +3554,86 @@ fn find_db_entry(
         needle = Needle::Name(s);
     }
 
-    let entries: Vec<rbw::db::Entry> = db
-        .entries
-        .iter()
-        .filter(|entry| scope.contains(entry))
-        .cloned()
-        .collect();
-    let decrypted = batch_decrypt(&entries, |entry, decryptor| {
-        decrypt_search_cipher(entry, decryptor)
-    })?;
-    let ciphers: Vec<(rbw::db::Entry, DecryptedSearchCipher)> =
-        entries.into_iter().zip(decrypted).collect();
-    let (entry, _) =
-        find_entry_raw(&ciphers, &needle, username, folder, ignore_case)?;
+    // a name or an address finds only the entries that are discoverable;
+    // the others are decrypted only to say why none was found
+    let decrypt = |discoverable: bool| {
+        let entries: Vec<rbw::db::Entry> = db
+            .entries
+            .iter()
+            .filter(|entry| {
+                scope.contains(entry) && entry.discoverable() == discoverable
+            })
+            .cloned()
+            .collect();
+        let decrypted = batch_decrypt(&entries, |entry, decryptor| {
+            decrypt_search_cipher(entry, decryptor)
+        })?;
+        anyhow::Ok(entries.into_iter().zip(decrypted).collect::<Vec<_>>())
+    };
+    let ciphers = decrypt(true)?;
+    let (entry, _) = find_discoverable_entry(
+        &ciphers,
+        || decrypt(false),
+        &needle,
+        username,
+        folder,
+        ignore_case,
+    )?;
     Ok(entry)
+}
+
+// Finds an entry among the discoverable ones, tier by tier as
+// find_entry_raw does: exact names first, then names that hold the needle.
+// At each tier, the discoverable entries that match decide; when none does
+// but one that isn't discoverable (an archived entry) does, the lookup stops
+// there with an error that says so, as only its id finds it, rather than
+// going on to a looser tier and a different entry. The error code stays that
+// of no entry found. The hidden entries are decrypted only when no
+// discoverable entry matches exactly.
+fn find_discoverable_entry(
+    entries: &[(rbw::db::Entry, DecryptedSearchCipher)],
+    hidden: impl FnOnce() -> anyhow::Result<
+        Vec<(rbw::db::Entry, DecryptedSearchCipher)>,
+    >,
+    needle: &Needle,
+    username: Option<&str>,
+    folder: Option<&str>,
+    ignore_case: bool,
+) -> anyhow::Result<(rbw::db::Entry, DecryptedSearchCipher)> {
+    // the loosest match of a tier of find_entry_raw: the tier finds no
+    // entry exactly when no entry matches this way
+    let any_match =
+        |entries: &[(rbw::db::Entry, DecryptedSearchCipher)], exact| {
+            entries.iter().any(|(_, decrypted)| {
+                decrypted.matches(
+                    needle,
+                    username,
+                    folder,
+                    ignore_case,
+                    false,
+                    false,
+                    exact,
+                )
+            })
+        };
+    let mut hidden = Some(hidden);
+    let mut hidden_entries = vec![];
+    for exact in [true, false] {
+        if any_match(entries, exact) {
+            break;
+        }
+        if let Some(hidden) = hidden.take() {
+            hidden_entries = hidden()?;
+        }
+        if any_match(&hidden_entries, exact) {
+            return Err(anyhow::anyhow!(
+                "no entry found, but an archived entry matches; archived \
+                 entries are found by their id only (`rbw list --archived \
+                 --fields id,name` lists them)"
+            ));
+        }
+    }
+    find_entry_raw(entries, needle, username, folder, ignore_case)
 }
 
 // Finds an entry and decrypts all of it (see decrypt_cipher_batched).
@@ -5319,6 +5413,193 @@ mod test {
             5,
             false
         ));
+    }
+
+    // An archived login with the name and the address of a live one, as
+    // after replacing an account.
+    fn live_and_archived() -> (
+        Vec<(rbw::db::Entry, DecryptedSearchCipher)>,
+        Vec<(rbw::db::Entry, DecryptedSearchCipher)>,
+    ) {
+        let site = [("https://example.com", None)];
+        let live = make_entry("example", Some("me"), None, &site);
+        let mut archived = make_entry("example", Some("me"), None, &site);
+        archived.0.archived = true;
+        let mut retired = make_entry("retired", Some("me"), None, &[]);
+        retired.0.archived = true;
+        (vec![live], vec![archived, retired])
+    }
+
+    #[test]
+    fn a_lookup_by_name_or_address_leaves_archived_entries_out() {
+        let (live, archived) = live_and_archived();
+        for needle in ["example", "https://example.com/login"] {
+            let found = find_discoverable_entry(
+                &live,
+                || Ok(archived.clone()),
+                &parse_needle(needle).unwrap(),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            assert!(entries_eq(&found, &live[0]), "{needle}");
+            // both together are what made the lookup ambiguous
+            let all: Vec<_> = live.iter().chain(&archived).cloned().collect();
+            assert!(
+                many_matches(&all, needle, None, None, false),
+                "{needle}"
+            );
+        }
+    }
+
+    // Looks `needle` up among live entries named `live` and archived ones
+    // named `archived`.
+    fn lookup(
+        live: &[&str],
+        archived: &[&str],
+        needle: &str,
+    ) -> anyhow::Result<String> {
+        let entries = |names: &[&str], archived| {
+            names
+                .iter()
+                .map(|name| {
+                    let mut entry = make_entry(name, None, None, &[]);
+                    entry.0.archived = archived;
+                    entry
+                })
+                .collect::<Vec<_>>()
+        };
+        let hidden = entries(archived, true);
+        find_discoverable_entry(
+            &entries(live, false),
+            || Ok(hidden),
+            &parse_needle(needle).unwrap(),
+            None,
+            None,
+            false,
+        )
+        .map(|(_, found)| found.name)
+    }
+
+    #[track_caller]
+    fn archived_error(result: anyhow::Result<String>) {
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("an archived entry matches"), "{message}");
+    }
+
+    #[test]
+    fn an_archived_exact_match_stops_the_lookup_before_live_partial_ones() {
+        // rbw get, edit or remove foo must not act on foobar instead
+        archived_error(lookup(&["foobar"], &["foo"], "foo"));
+        // nor make it an ambiguity between live entries
+        archived_error(lookup(&["foobar", "foobaz"], &["foo"], "foo"));
+        // a live exact match wins over an archived one, without an error
+        assert_eq!(lookup(&["foo"], &["foo"], "foo").unwrap(), "foo");
+        assert_eq!(
+            lookup(&["foo", "foobar"], &["foo"], "foo").unwrap(),
+            "foo"
+        );
+        // when neither matches exactly, the live partial match decides
+        assert_eq!(
+            lookup(&["foobar"], &["foobaz"], "foo").unwrap(),
+            "foobar"
+        );
+        archived_error(lookup(&["bar"], &["foobaz"], "foo"));
+        let error = lookup(&["bar"], &["baz"], "foo").unwrap_err();
+        assert_eq!(format!("{error:#}"), "no entry found");
+    }
+
+    #[test]
+    fn a_lookup_that_only_an_archived_entry_matches_says_so() {
+        let (live, archived) = live_and_archived();
+        let error = find_discoverable_entry(
+            &live,
+            || Ok(archived.clone()),
+            &parse_needle("retired").unwrap(),
+            Some("me"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("no entry found"), "{message}");
+        assert!(message.contains("archived"), "{message}");
+        assert!(message.contains("rbw list --archived"), "{message}");
+        // the code of no entry found
+        assert_eq!(
+            rbw::error::code(&error),
+            rbw::error::code(&anyhow::anyhow!("no entry found"))
+        );
+
+        // nothing matches at all: the archived entries change nothing
+        let error = find_discoverable_entry(
+            &live,
+            || Ok(archived.clone()),
+            &parse_needle("nothing").unwrap(),
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), "no entry found");
+
+        // and they aren't decrypted when a discoverable entry matches
+        find_discoverable_entry(
+            &live,
+            || panic!("decrypted the archived entries"),
+            &parse_needle("example").unwrap(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_archived_entry_is_found_by_its_id() {
+        let mut db = crate::orgs::test::db();
+        let names = crate::orgs::test::names(&db);
+        let (_, archived) = live_and_archived();
+        db.entries
+            .extend(archived.iter().map(|(entry, _)| entry.clone()));
+        let scope =
+            crate::orgs::Scope::new(&db, &names, None, None, false).unwrap();
+        for (entry, _) in &archived {
+            let id = uuid::Uuid::parse_str(&entry.id).unwrap();
+            let found = find_db_entry(
+                &db,
+                Needle::Uuid(id, entry.id.clone()),
+                None,
+                None,
+                &scope,
+                false,
+            )
+            .unwrap();
+            assert_eq!(&found, entry);
+        }
+    }
+
+    #[test]
+    fn list_and_search_show_archived_entries_only_when_asked() {
+        let (live, archived) = live_and_archived();
+        let entries: Vec<_> =
+            live.iter().chain(&archived).map(|(e, _)| e).collect();
+        let kept = |filter: ListFilter| {
+            entries
+                .iter()
+                .filter(|entry| filter.keeps(entry))
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(ListFilter::default()), vec![live[0].0.id.clone()]);
+        assert_eq!(
+            kept(ListFilter { archived: true }),
+            archived
+                .iter()
+                .map(|(e, _)| e.id.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

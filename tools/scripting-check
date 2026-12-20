@@ -959,6 +959,71 @@ def reprompt(rbw, quiet, password, protected_id):
           rbw.error("item", "get", protected_id)["code"] == "reprompt_required")
 
 
+def read_commands(rbw, quiet, server, email, password):
+    """rbw get, list and search, the commands for people, on entries that
+    the server holds as another client wrote them; removes them after."""
+    call, user_key, _ = vault_keys(server, email, password)
+    seal = lambda text: encrypt(user_key[:32], user_key[32:], text.encode())
+    user_id = call("/api/accounts/profile")["id"]
+
+    def create(name, **item):
+        return call("/api/ciphers", {"type": 1, "name": seal(name),
+                                     "encryptedFor": user_id, **item})["id"]
+
+    created = archived_entries(rbw, quiet, call, seal, create)
+    for cipher in created:
+        rbw.run("item", "delete", cipher, env=quiet)
+
+
+def archived_entries(rbw, quiet, call, seal, create):
+    """Archived entries stay out of everything but a lookup by id."""
+    site = "https://rbw-read-check.net"
+    login = lambda name, password: create(name, login={
+        "username": seal("reader"), "password": seal(password),
+        "uris": [{"uri": seal(site), "match": None}]})
+    live = login("Read check", "live-password")
+    retired = login("Read check", "retired-password")
+    gone = login("Read check retired", "gone-password")
+    for cipher in (retired, gone):
+        call(f"/api/ciphers/{cipher}/archive", method="PUT")
+    rbw.run("sync", env=quiet)
+    get = lambda *args: rbw.run("get", *args, env=quiet).stdout
+    check("get NAME leaves out an archived entry of the same name",
+          get("Read check") == "live-password\n")
+    check("and of the same address", get(site + "/login") == "live-password\n")
+    unknown = rbw.error("get", "No such entry")
+    error = rbw.error("get", "Read check retired")
+    check("a name that only an archived entry has fails, and says so",
+          error["code"] == unknown["code"] and "archived" in error["message"]
+          and "rbw list --archived" in error["message"], str(error))
+    check("an id finds an archived entry", get(retired) == "retired-password\n"
+          and get(gone) == "gone-password\n")
+    listed = rbw.run("list", "--fields", "id,name", env=quiet).stdout.splitlines()
+    check("list leaves archived entries out",
+          f"{live}\tRead check" in listed
+          and not any(cipher in line for line in listed for cipher in (retired, gone)))
+    listed = rbw.run("list", "--archived", "--fields", "id,name", env=quiet).stdout
+    check("list --archived lists them, and only them",
+          sorted(listed.splitlines())
+          == sorted([f"{retired}\tRead check", f"{gone}\tRead check retired"]), listed)
+    check("search leaves them out",
+          rbw.run("search", "Read check", env=quiet).stdout == "Read check\n")
+    found = rbw.run("search", "--archived", "--fields", "id", "Read check", env=quiet).stdout
+    check("search --archived searches them only",
+          sorted(found.splitlines()) == sorted([retired, gone]), found)
+    longer = login("Read tier foobar", "foobar-password")
+    shorter = login("Read tier foo", "foo-password")
+    call(f"/api/ciphers/{shorter}/archive", method="PUT")
+    rbw.run("sync", env=quiet)
+    for command in ("get", "remove"):
+        error = rbw.error(command, "Read tier foo")
+        check(f"{command} of an archived exact name stops there, not at a live longer one",
+              error["code"] == unknown["code"] and "archived" in error["message"], str(error))
+    check("which is still there", get(longer) == "foobar-password\n"
+          and get("Read tier foobar") == "foobar-password\n")
+    return [live, retired, gone, longer, shorter]
+
+
 def icons(rbw):
     """Websites' icons from the server, without logging in."""
     result = subprocess.run([os.path.join(BIN, "rbw"), "icon", "example.com"],
@@ -1735,6 +1800,7 @@ def scenario(server, password):
         before = stale_reads(rbw, quiet, item_id)
         untrusted_local_copies(rbw, quiet, password, before, item_id)
         minted_values(rbw)
+        read_commands(rbw, quiet, server, email, password)
         rbw.run("purge")
         check("purge signs out", rbw.json("status", "--json")["status"] == "unauthenticated")
         check("purge removes the session",

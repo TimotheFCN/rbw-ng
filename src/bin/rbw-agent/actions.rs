@@ -2280,7 +2280,7 @@ pub async fn get_ssh_public_keys(
             continue;
         };
         // archived entries stay out of use, as in the official clients
-        if entry.archived {
+        if !entry.discoverable() {
             continue;
         }
         // one broken entry should not hide every other key
@@ -2360,7 +2360,7 @@ pub async fn find_ssh_private_key(
             let Some(public_key_enc) = public_key else {
                 continue;
             };
-            if entry.archived {
+            if !entry.discoverable() {
                 continue;
             }
             // one broken entry, for example of an organization whose key is

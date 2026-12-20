@@ -526,6 +526,28 @@ These aren't supported yet:
 * moving an entry into or out of an organization;
 * saving passkeys (`login.fido2Credentials`).
 
+### Finding entries by name
+
+The commands meant for people find entries by name, by address or by id:
+`rbw get`, `rbw code`, `rbw history`, `rbw edit` and `rbw remove` take a
+name, a URI or an id, and `rbw list` and `rbw search` list entries.
+
+Archived entries are left out of these, as they are of `rbw item list`, of
+the SSH agent and of the official clients. A name or an address never finds
+one, so an archived entry with the name or the address of a live one
+doesn't make `rbw get NAME` ambiguous, and its retired password isn't
+handed out. Its id still finds it, in every command that takes one.
+`rbw list --archived` and `rbw search --archived` list the archived entries,
+and only them: `rbw list --archived --fields id,name` gives their ids.
+
+A lookup by name tries exact names first, then names that hold what was
+typed. When an archived entry matches at a step where no live one does, the
+lookup stops there and fails with an error that says an archived entry
+matches, rather than going on to a live entry that matches less closely:
+with an archived `foo` and a live `foobar`, `rbw get foo`, `rbw edit foo`
+and `rbw remove foo` fail instead of acting on `foobar`. The error's code
+stays `other`, as for any name that finds no entry.
+
 ### Entries that ask for the master password again
 
 An entry with Bitwarden's master password re-prompt has `"reprompt": 1`.

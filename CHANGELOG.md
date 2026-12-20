@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Changed
+
+* `rbw list`, `rbw search`, and the lookup by name or address of `rbw get`,
+  `rbw code`, `rbw history`, `rbw edit` and `rbw remove` leave archived
+  entries out, as `rbw item list`, the SSH agent and the official clients
+  already do. An archived entry with the name or the address of a live one
+  no longer makes `rbw get NAME` fail as ambiguous. A name that an archived
+  entry matches more closely than any live one (exactly, where live ones
+  only hold it) no longer finds it, nor the live entry: the command fails
+  as for a name that finds nothing (code `other`), with an error that says
+  an archived entry matches. An archived entry is still found by its id, and
+  `rbw list --archived` and `rbw search --archived` list the archived
+  entries instead of the others.
+
 ## [1.21.0] - 2026-12-19
 
 ### Added

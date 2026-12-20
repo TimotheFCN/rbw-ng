@@ -406,7 +406,7 @@ pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
         .entries
         .iter()
         .filter(|entry| {
-            !entry.archived
+            entry.discoverable()
                 && ty.is_none_or(|ty| type_id(&entry.data) == ty.id())
         })
         .collect();

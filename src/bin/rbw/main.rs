@@ -14,7 +14,11 @@ mod text;
 
 #[derive(Debug, Clone, clap::Args)]
 struct FindArgs {
-    #[arg(help = "Name, URI or UUID of the entry to display", value_parser = commands::parse_needle)]
+    #[arg(
+        help = "Name, URI or UUID of the entry to display; an archived entry \
+            is found by its UUID only",
+        value_parser = commands::parse_needle
+    )]
     needle: commands::Needle,
     #[arg(help = "Username of the entry to display")]
     user: Option<String>,
@@ -192,6 +196,9 @@ enum Opt {
 
     #[command(
         about = "List all entries in the local Bitwarden database",
+        long_about = "List all entries in the local Bitwarden database\n\n\
+            Archived entries are left out, as in the official clients; \
+            --archived lists them instead.",
         visible_alias = "ls"
     )]
     List {
@@ -207,6 +214,12 @@ enum Opt {
         fields: Vec<String>,
         #[arg(long, help = "Display output as JSON")]
         raw: bool,
+        #[arg(
+            long,
+            help = "List only the archived entries, which are otherwise \
+                left out"
+        )]
+        archived: bool,
     },
 
     #[command(about = "Display the password for a given entry")]
@@ -234,7 +247,12 @@ enum Opt {
         list_editable_fields: bool,
     },
 
-    #[command(about = "Search for entries")]
+    #[command(
+        about = "Search for entries",
+        long_about = "Search for entries\n\n\
+            Archived entries are left out, as in the official clients; \
+            --archived searches them instead."
+    )]
     Search {
         #[arg(help = "Search term to locate entries")]
         term: String,
@@ -256,6 +274,12 @@ enum Opt {
         collection: Option<String>,
         #[arg(long, help = "Display output as JSON")]
         raw: bool,
+        #[arg(
+            long,
+            help = "Search only the archived entries, which are otherwise \
+                left out"
+        )]
+        archived: bool,
     },
 
     #[command(
@@ -1025,7 +1049,11 @@ fn run(opt: Opt) -> anyhow::Result<()> {
         Opt::Icon { host } => scripting::icon(&host),
         Opt::Unlocked => commands::unlocked(),
         Opt::Sync => commands::sync(),
-        Opt::List { fields, raw } => commands::list(&fields, raw),
+        Opt::List {
+            fields,
+            raw,
+            archived,
+        } => commands::list(&fields, raw, commands::ListFilter { archived }),
         Opt::Get {
             find_args,
             field,
@@ -1059,6 +1087,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             org,
             collection,
             raw,
+            archived,
         } => commands::search(
             &term,
             &fields,
@@ -1066,6 +1095,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             org.as_deref(),
             collection.as_deref(),
             raw,
+            commands::ListFilter { archived },
         ),
         Opt::Code {
             find_args,
