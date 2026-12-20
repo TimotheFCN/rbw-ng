@@ -231,7 +231,8 @@ def security_key_file():
 
 
 def ssh_key_types(rbw, quiet):
-    """The SSH agent signs with ECDSA keys, leaves security keys out, and
+    """The SSH agent signs with ECDSA keys of every curve, also those whose
+    private scalar OpenSSH writes short, leaves security keys out, and
     refuses RSA with SHA-1 without failing the other keys."""
     if not shutil.which("ssh-add") or not shutil.which("ssh-keygen"):
         return
@@ -239,16 +240,30 @@ def ssh_key_types(rbw, quiet):
     socket_path = os.path.join(
         rbw.env["XDG_RUNTIME_DIR"], "rbw-scripting-check", "ssh-agent-socket")
     env = {**rbw.env, "SSH_AUTH_SOCK": socket_path}
+    # the ECDSA keys are the fixed ones of the unit tests, whose scalar
+    # starts with a zero byte; RSA keys have nothing of the kind
+    testdata = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "..", "src", "testdata", "ssh")
+    names = ("ecdsa256", "ecdsa384", "ecdsa521", "rsa3072")
+    for name in names[:3]:
+        for suffix in ("", ".pub"):
+            shutil.copy(os.path.join(testdata, f"ecdsa-p{name[5:]}-short{suffix}"),
+                        os.path.join(folder, name + suffix))
+    subprocess.run(["ssh-keygen", "-q", "-t", "rsa", "-b", "3072", "-N", "",
+                    "-C", "rsa3072", "-f", os.path.join(folder, "rsa3072")],
+                   check=True, timeout=60)
     public_keys = {}
-    for kind, bits in (("ecdsa", "256"), ("ecdsa", "384"), ("rsa", "3072")):
-        path = os.path.join(folder, f"{kind}{bits}")
-        subprocess.run(["ssh-keygen", "-q", "-t", kind, "-b", bits, "-N", "",
-                        "-C", f"{kind}{bits}", "-f", path], check=True, timeout=60)
+    for name in names:
+        path = os.path.join(folder, name)
         with open(path) as file:
-            rbw.run("item", "create", env=quiet, stdin=json.dumps({
-                "type": 5, "name": f"{kind}{bits}", "sshKey": {"privateKey": file.read()}}))
+            created = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+                "type": 5, "name": name, "sshKey": {"privateKey": file.read()}}))
+        # only the agent signs
+        os.remove(path)
         with open(path + ".pub") as file:
-            public_keys[f"{kind}{bits}"] = file.read().split()[1]
+            public_keys[name] = file.read().split()[1]
+        check(f"create reads the {name} key",
+              created["sshKey"]["publicKey"].split()[1] == public_keys[name], str(created))
     security = rbw.json("item", "create", env=quiet, stdin=json.dumps({
         "type": 5, "name": "Security key", "sshKey": {"privateKey": security_key_file()}}))
     listed = subprocess.run(["ssh-add", "-L"], capture_output=True, text=True, env=env,
@@ -260,7 +275,7 @@ def ssh_key_types(rbw, quiet):
     message = os.path.join(folder, "message")
     with open(message, "w") as file:
         file.write("signed by the SSH agent\n")
-    for name in ("ecdsa256", "ecdsa384", "rsa3072"):
+    for name in names:
         public = os.path.join(folder, name + ".pub")
         signed = subprocess.run(["ssh-keygen", "-Y", "sign", "-n", "file", "-f", public,
                                  message], capture_output=True, text=True, env=env,

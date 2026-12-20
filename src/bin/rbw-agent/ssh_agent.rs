@@ -1761,6 +1761,26 @@ mod tests {
     }
 
     #[test]
+    fn ecdsa_keys_with_a_short_scalar_sign() {
+        use signature::Verifier as _;
+
+        // keys whose scalar OpenSSH writes shorter than the curve's size
+        // (see rbw::ssh), as find_ssh_private_key reads them
+        for private in [
+            include_str!("../../testdata/ssh/ecdsa-p256-short"),
+            include_str!("../../testdata/ssh/ecdsa-p384-short"),
+            include_str!("../../testdata/ssh/ecdsa-p521-short"),
+        ] {
+            let key = rbw::ssh::private_key_from_openssh(private).unwrap();
+            let signed = signature(&key, "Deploy key", b"data", 0).unwrap();
+            key.public_key()
+                .key_data()
+                .verify(b"data", &signed)
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn ecdsa_keys_sign_with_the_hash_of_their_curve() {
         use signature::Verifier as _;
         use ssh_agent_lib::ssh_key::{Algorithm, EcdsaCurve};

@@ -77,6 +77,11 @@
   follows the same rules.
 * The SSH agent signs with ECDSA keys (P-256, P-384 and P-521). It listed
   them, but every signature failed, so `ssh` said "agent refused operation".
+  `rbw item create` and the agent also read the ECDSA keys whose private
+  value OpenSSH writes shorter than the curve's size, as it does for a
+  quarter of P-521 keys and one in 512 of the others: `rbw item create`
+  refused them as no OpenSSH private key, and the agent couldn't sign with
+  them.
 * The SSH agent no longer lists security keys (`sk-ssh-ed25519@openssh.com`,
   `sk-ecdsa-sha2-nistp256@openssh.com`) kept in the vault. It can't sign
   with them, and listing them made `ssh` ask it instead of the security key:

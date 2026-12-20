@@ -2474,21 +2474,20 @@ pub async fn find_ssh_private_key(
 
                 // another entry can hold the same key; a declined reprompt
                 // above still ends the search
-                let private_key =
-                    match ssh_agent_lib::ssh_key::PrivateKey::from_openssh(
-                        private_key_plaintext.as_str(),
-                    ) {
-                        Ok(private_key) => private_key,
-                        Err(e) => {
-                            log::warn!(
-                                "skipping entry {} whose SSH private key \
+                let private_key = match rbw::ssh::private_key_from_openssh(
+                    private_key_plaintext.as_str(),
+                ) {
+                    Ok(private_key) => private_key,
+                    Err(e) => {
+                        log::warn!(
+                            "skipping entry {} whose SSH private key \
                                  can't be read: {e}",
-                                entry.id
-                            );
-                            unreadable = Some(anyhow::Error::new(e));
-                            continue;
-                        }
-                    };
+                            entry.id
+                        );
+                        unreadable = Some(anyhow::Error::new(e));
+                        continue;
+                    }
+                };
                 let name = decrypt_cipher(
                     state.clone(),
                     environment,

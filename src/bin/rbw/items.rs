@@ -958,10 +958,10 @@ fn ssh_public_key(private_key: &str) -> anyhow::Result<(String, String)> {
     if private_key.trim().is_empty() {
         return Err(invalid("an SSH key needs its private key"));
     }
-    let key = ssh_agent_lib::ssh_key::PrivateKey::from_openssh(private_key)
-        .map_err(|_| {
-        invalid("the private key isn't an OpenSSH private key")
-    })?;
+    let key =
+        rbw::ssh::private_key_from_openssh(private_key).map_err(|_| {
+            invalid("the private key isn't an OpenSSH private key")
+        })?;
     if key.is_encrypted() {
         return Err(invalid(
             "the private key has a passphrase; the SSH agent needs it without",
