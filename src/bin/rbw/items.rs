@@ -411,21 +411,24 @@ pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
         })
         .collect();
     let items = each_item_json(&entries, secrets)?;
-    // an entry with a value rbw can't decrypt is left out, as in
-    // commands::batch_decrypt_readable, rather than failing the list
-    let (entries, mut items): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .zip(items)
-        .filter(|(entry, item)| match item {
-            Err(e) if rbw::error::code(e) == ErrorCode::Unsupported => {
-                log::warn!("skipping the entry {}: {e:#}", entry.id);
-                false
-            }
-            _ => true,
-        })
-        .unzip();
-    // entries that ask for the master password again and aren't open are
-    // listed without their secrets
+    print_json(&Value::Array(listed(&entries, items, |without| {
+        each_item_json(without, false)
+    })?))
+}
+
+// The items of rbw item list, from the result for each entry. Entries that
+// ask for the master password again and aren't open are listed without
+// their secrets, which `without` gives. Then an entry with a value rbw
+// can't decrypt is left out, as in commands::batch_decrypt_readable,
+// rather than failing the list: one whose secrets are closed is only found
+// out once it is decrypted without them.
+fn listed(
+    entries: &[&rbw::db::Entry],
+    mut items: Vec<anyhow::Result<Value>>,
+    without: impl FnOnce(
+        &[&rbw::db::Entry],
+    ) -> anyhow::Result<Vec<anyhow::Result<Value>>>,
+) -> anyhow::Result<Vec<Value>> {
     let closed: Vec<_> = items
         .iter()
         .enumerate()
@@ -437,15 +440,26 @@ pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
         .map(|(i, _)| i)
         .collect();
     if !closed.is_empty() {
-        let without: Vec<_> = closed.iter().map(|&i| entries[i]).collect();
-        for (i, item) in closed.into_iter().zip(items_json(&without, false)?)
-        {
-            items[i] = Ok(item);
+        let closed_entries: Vec<_> =
+            closed.iter().map(|&i| entries[i]).collect();
+        for (i, item) in closed.into_iter().zip(without(&closed_entries)?) {
+            items[i] = item;
         }
     }
-    print_json(&Value::Array(
-        items.into_iter().collect::<anyhow::Result<_>>()?,
-    ))
+    entries
+        .iter()
+        .zip(items)
+        .filter_map(|(entry, item)| match item {
+            Err(e) if rbw::error::code(&e) == ErrorCode::Unsupported => {
+                crate::commands::warn_unreadable(
+                    &format!("skipping the entry {}", entry.id),
+                    &e,
+                );
+                None
+            }
+            item => Some(item),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -1670,5 +1684,34 @@ hR+hluo6BxMgeaE3LFX2AAAACHRlc3RAcmJ3AQIDBAU=
             let error = ssh_public_key(invalid).unwrap_err();
             assert_eq!(rbw::error::code(&error), ErrorCode::InvalidInput);
         }
+    }
+
+    #[test]
+    fn item_list_leaves_out_a_closed_entry_it_cant_read() {
+        let entries = entries();
+        let entries: Vec<_> = entries.iter().take(3).collect();
+        let fails = |code| -> anyhow::Result<Value> {
+            Err(coded(code, "cipherstring type 0 too old"))
+        };
+        // open: the first, closed: the other two, and once decrypted
+        // without its secrets, the second has a username rbw can't read
+        let items = vec![
+            Ok(json!(0)),
+            fails(ErrorCode::RepromptRequired),
+            fails(ErrorCode::RepromptRequired),
+        ];
+        let kept = listed(&entries, items, |without| {
+            assert_eq!(without, &entries[1..]);
+            Ok(vec![fails(ErrorCode::Unsupported), Ok(json!(2))])
+        })
+        .unwrap();
+        assert_eq!(kept, [json!(0), json!(2)]);
+
+        // any other failure still fails the list
+        let items = vec![Ok(json!(0)), fails(ErrorCode::RepromptRequired)];
+        assert!(listed(&entries[..2], items, |_| Ok(vec![fails(
+            ErrorCode::Other
+        )]))
+        .is_err());
     }
 }
