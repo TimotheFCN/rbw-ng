@@ -36,6 +36,7 @@ package() {
   install -Dm644 completion/bash "\$pkgdir/usr/share/bash-completion/completions/rbw"
   install -Dm644 completion/zsh "\$pkgdir/usr/share/zsh/site-functions/_rbw"
   install -Dm644 completion/fish "\$pkgdir/usr/share/fish/vendor_completions.d/rbw.fish"
+  install -Dm644 man/man1/*.1 -t "\$pkgdir/usr/share/man/man1/"
   install -Dm644 LICENSE "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE"
 }
 PKGBUILD
