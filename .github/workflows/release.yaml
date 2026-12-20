@@ -163,7 +163,7 @@ jobs:
           cargo deb --no-build --target "$TARGET" --output dist/
           # what the package holds, since Ubuntu's image below installs no
           # man pages
-          dpkg-deb -c dist/*.deb | grep -q ' \./usr/share/man/man1/rbw-agent\.1$'
+          dpkg-deb -c dist/*.deb | grep ' \./usr/share/man/man1/rbw-agent\.1$' >/dev/null
           cd dist && for deb in *.deb; do sha256sum "$deb" >"$deb.sha256"; done
       - name: Check the archive
         env:
@@ -281,7 +281,7 @@ jobs:
           COMPLETIONS_RBW=target/aarch64-apple-darwin/release/rbw packaging/archive.sh x86_64-apple-darwin
           (cd dist && shasum -a 256 -c ./*.sha256)
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            tar -tzf "dist/rbw-ng-$TAG-$target.tar.gz" | grep -q "/man/man1/rbw-agent\.1$"
+            tar -tzf "dist/rbw-ng-$TAG-$target.tar.gz" | grep "/man/man1/rbw-agent\.1$" >/dev/null
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
