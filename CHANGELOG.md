@@ -48,6 +48,13 @@
   of `Encoding(Length)`, and refuses it before unlocking the vault or asking
   for confirmation. An entry whose private key can't be read no longer
   stops the agent from signing with another entry that has the same key.
+* One entry with a value in a format `rbw` can't decrypt, such as the
+  AES-CBC format without a MAC (cipher string type 0) of very old accounts,
+  made `rbw list`, `rbw search`, `rbw item list` and `rbw get` of any other
+  entry by name fail with `unsupported`. That entry is now left out, with a
+  warning on stderr, and the rest of the vault reads. Reading the entry
+  itself fails with `unsupported`, also when the value is only its password
+  or its notes, which `rbw get` printed as empty before.
 
 ## [1.21.0] - 2026-12-19
 

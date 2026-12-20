@@ -512,6 +512,14 @@ Archived entries are left out of `rbw item list`. `--type` decrypts only the
 entries of that type, which is faster than filtering the whole list. An
 unknown id, or a field the entry doesn't have, fails with `not_found`.
 
+An entry with a value in a format `rbw` can't decrypt, such as the AES-CBC
+format without a MAC (cipher string type 0) of very old accounts that
+never rotated their encryption key, is left out of `rbw item list`,
+`rbw list` and `rbw search`, and of the entries `rbw get` looks through by
+name, with a warning on stderr that names it. Reading that entry, with
+`rbw item get` or `rbw get`, fails with `unsupported`. Rotating the account's
+encryption key in the web vault re-encrypts it in the current format.
+
 `--with-code` spares a program that shows a login with its code a second
 command. A login without a TOTP secret, or with one that isn't a valid secret,
 gets no `totpCode`, and `get` still prints it.

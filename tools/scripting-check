@@ -285,6 +285,35 @@ def ssh_key_types(rbw, quiet):
     shutil.rmtree(folder)
 
 
+def old_cipher_format(rbw, quiet, server, email, password):
+    """An entry with a value in the AES-CBC format without a MAC of very old
+    accounts (cipher string type 0) fails alone, with `unsupported`, and the
+    rest of the vault reads."""
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    call, user_key, _ = vault_keys(server, email, password)
+    iv = secrets.token_bytes(16)
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(b"Very old") + padder.finalize()
+    encryptor = Cipher(algorithms.AES(user_key[:32]), modes.CBC(iv)).encryptor()
+    type_0 = "0." + b64(iv) + "|" + b64(encryptor.update(padded) + encryptor.finalize())
+    old_id = call("/api/ciphers", {
+        "type": 2, "name": type_0, "secureNote": {"type": 0},
+        "encryptedFor": call("/api/accounts/profile")["id"]})["id"]
+    rbw.run("sync", env=quiet)
+    listed = [item["id"] for item in rbw.json("item", "list", env=quiet)]
+    check("an entry in a format too old is left out of item list",
+          old_id not in listed and len(listed) > 0, str(listed))
+    check("and of list, while the others read",
+          "GitHub" in rbw.run("list", env=quiet).stdout.splitlines())
+    error = rbw.error("item", "get", old_id)
+    check("reading it fails with unsupported", error["code"] == "unsupported"
+          and "type 0" in error["message"], str(error))
+    call(f"/api/ciphers/{old_id}", method="DELETE")
+    rbw.run("sync", env=quiet)
+
+
 def folders(rbw, quiet):
     """Folders, also empty ones, and entries in them."""
     folder = rbw.json("folder", "create", "Travel", env=quiet)
@@ -1813,6 +1842,7 @@ def scenario(server, password):
 
         kinds(rbw, quiet)
         ssh_key_types(rbw, quiet)
+        old_cipher_format(rbw, quiet, server, email, password)
         editor(rbw, quiet)
         organizations(rbw, quiet, shared_id, server, email, password)
         folders(rbw, quiet)

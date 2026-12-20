@@ -1502,17 +1502,21 @@ pub fn list(fields: &[String], raw: bool) -> anyhow::Result<()> {
     unlock()?;
 
     let db = load_db()?;
-    let mut entries: Vec<DecryptedListCipher> =
-        batch_decrypt(&db.entries, |entry, decryptor| {
+    let decrypted =
+        batch_decrypt_readable(&db.entries, |entry, decryptor| {
             decrypt_list_cipher(entry, &fields, decryptor)
         })?;
     let names = crate::orgs::Names::load(
         &db,
         fields.contains(&ListField::Collections),
     )?;
-    for (entry, listed) in db.entries.iter().zip(&mut entries) {
-        add_org_names(&names, entry, listed, &fields);
-    }
+    let mut entries: Vec<DecryptedListCipher> = decrypted
+        .into_iter()
+        .map(|(entry, mut listed)| {
+            add_org_names(&names, entry, &mut listed, &fields);
+            listed
+        })
+        .collect();
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     print_entry_list(&entries, &fields, raw)?;
@@ -1712,11 +1716,11 @@ pub fn search(
         .cloned()
         .collect();
 
-    let mut entries: Vec<DecryptedListCipher> = in_scope
-        .iter()
-        .zip(batch_decrypt(&in_scope, |entry, decryptor| {
+    let mut entries: Vec<DecryptedListCipher> =
+        batch_decrypt_readable(&in_scope, |entry, decryptor| {
             decrypt_search_cipher(entry, decryptor)
-        })?)
+        })?
+        .into_iter()
         .filter(|(_, decrypted)| decrypted.search_match(term, folder))
         .map(|(entry, decrypted)| {
             let mut listed = decrypted.into();
@@ -3642,11 +3646,13 @@ fn find_db_entry(
         .filter(|entry| scope.contains(entry))
         .cloned()
         .collect();
-    let decrypted = batch_decrypt(&entries, |entry, decryptor| {
-        decrypt_search_cipher(entry, decryptor)
-    })?;
     let ciphers: Vec<(rbw::db::Entry, DecryptedSearchCipher)> =
-        entries.into_iter().zip(decrypted).collect();
+        batch_decrypt_readable(&entries, |entry, decryptor| {
+            decrypt_search_cipher(entry, decryptor)
+        })?
+        .into_iter()
+        .map(|(entry, decrypted)| (entry.clone(), decrypted))
+        .collect();
     let (entry, _) =
         find_entry_raw(&ciphers, &needle, username, folder, ignore_case)?;
     Ok(entry)
@@ -3846,6 +3852,14 @@ fn replay_batch<T>(
     items: Vec<rbw::protocol::DecryptItem>,
     results: Vec<Result<String, rbw::protocol::DecryptError>>,
 ) -> anyhow::Result<Vec<T>> {
+    let replayer = replayer(items, results)?;
+    entries.iter().map(|entry| each(entry, &replayer)).collect()
+}
+
+fn replayer(
+    items: Vec<rbw::protocol::DecryptItem>,
+    results: Vec<Result<String, rbw::protocol::DecryptError>>,
+) -> anyhow::Result<ReplayingDecryptor> {
     if items.len() != results.len() {
         return Err(anyhow::anyhow!(
             "agent returned {} decryption results for {} values",
@@ -3853,9 +3867,7 @@ fn replay_batch<T>(
             items.len()
         ));
     }
-    let replayer =
-        ReplayingDecryptor(items.into_iter().zip(results).collect());
-    entries.iter().map(|entry| each(entry, &replayer)).collect()
+    Ok(ReplayingDecryptor(items.into_iter().zip(results).collect()))
 }
 
 fn batch_decrypt<T>(
@@ -3879,6 +3891,46 @@ fn batch_decrypt_with<T>(
     // the results, so send a copy
     let results = decrypt_many(items.clone())?;
     replay_batch(entries, &each, items, results)
+}
+
+// For the commands that go through the whole vault: an entry with a value
+// that rbw can't decrypt (`unsupported`), such as one in the AES-CBC format
+// without a MAC of very old accounts, is left out with a warning, as sealed
+// entries that can't be opened are (see open_sealed_entries), rather than
+// failing the command. Reading that entry itself still fails.
+fn batch_decrypt_readable<T>(
+    entries: &[rbw::db::Entry],
+    each: impl Fn(&rbw::db::Entry, &dyn EntryDecryptor) -> anyhow::Result<T>,
+) -> anyhow::Result<Vec<(&rbw::db::Entry, T)>> {
+    batch_decrypt_readable_with(entries, each, crate::actions::decrypt_many)
+}
+
+fn batch_decrypt_readable_with<T>(
+    entries: &[rbw::db::Entry],
+    each: impl Fn(&rbw::db::Entry, &dyn EntryDecryptor) -> anyhow::Result<T>,
+    decrypt_many: impl FnOnce(
+        Vec<rbw::protocol::DecryptItem>,
+    ) -> anyhow::Result<
+        Vec<Result<String, rbw::protocol::DecryptError>>,
+    >,
+) -> anyhow::Result<Vec<(&rbw::db::Entry, T)>> {
+    let items = record_batch(entries, &each);
+    let results = decrypt_many(items.clone())?;
+    let replayer = replayer(items, results)?;
+    let mut readable = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match each(entry, &replayer) {
+            Ok(decrypted) => readable.push((entry, decrypted)),
+            Err(e)
+                if rbw::error::code(&e)
+                    == rbw::protocol::ErrorCode::Unsupported =>
+            {
+                log::warn!("skipping the entry {}: {e:#}", entry.id);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(readable)
 }
 
 // decrypts the names of the folders the agent synced with one agent
@@ -3931,9 +3983,6 @@ fn decrypt_whole_cipher(
     entry: &rbw::db::Entry,
     decryptor: &dyn EntryDecryptor,
 ) -> anyhow::Result<DecryptedCipher> {
-    if !entry.master_password_reprompt() {
-        return decrypt_cipher(entry, decryptor);
-    }
     let closed = ClosedValues::new(entry, decryptor);
     let decrypted = decrypt_cipher(entry, &closed)?;
     closed.failure.into_inner().map_or(Ok(decrypted), Err)
@@ -3976,7 +4025,9 @@ fn reads_open_value(data: &rbw::db::EntryData, field: &str) -> bool {
 }
 
 // Decrypts through another decryptor, and keeps the first failure to
-// decrypt one of the entry's closed values.
+// decrypt one of the entry's closed values, or a value in a format rbw can't
+// decrypt (`unsupported`): leaving that out would read as an entry without
+// it.
 struct ClosedValues<'a> {
     decryptor: &'a dyn EntryDecryptor,
     closed: std::collections::HashSet<&'a str>,
@@ -3990,7 +4041,11 @@ impl<'a> ClosedValues<'a> {
     ) -> Self {
         Self {
             decryptor,
-            closed: entry.protected_values().into_iter().collect(),
+            closed: if entry.master_password_reprompt() {
+                entry.protected_values().into_iter().collect()
+            } else {
+                std::collections::HashSet::new()
+            },
             failure: std::cell::RefCell::default(),
         }
     }
@@ -4007,7 +4062,11 @@ impl EntryDecryptor for ClosedValues<'_> {
             .decrypt(cipherstring, entry_key, org_id)
             .inspect_err(|e| {
                 let mut failure = self.failure.borrow_mut();
-                if failure.is_none() && self.closed.contains(cipherstring) {
+                if failure.is_none()
+                    && (self.closed.contains(cipherstring)
+                        || rbw::error::code(e)
+                            == rbw::protocol::ErrorCode::Unsupported)
+                {
                     *failure = Some(rbw::error::coded(
                         rbw::error::code(e),
                         format!("{e:#}"),
@@ -6939,6 +6998,77 @@ mod test {
         assert!(reads_open_value(&ssh_key, "fingerprint"));
         assert!(!reads_open_value(&ssh_key, "private_key"));
         assert!(!reads_open_value(&rbw::db::EntryData::SecureNote, "notes"));
+    }
+
+    // as fake_agent, failing with `unsupported`, as the agent does for a
+    // value in a format rbw can't decrypt
+    fn unsupported_agent(
+        items: &[rbw::protocol::DecryptItem],
+        fail: impl Fn(&str) -> bool,
+    ) -> Vec<Result<String, rbw::protocol::DecryptError>> {
+        fake_agent(items, |_| false)
+            .into_iter()
+            .zip(items)
+            .map(|(result, item)| {
+                if fail(&item.cipherstring) {
+                    Err(rbw::protocol::DecryptError {
+                        error: "cipherstring type 0 too old".to_string(),
+                        code: Some(rbw::protocol::ErrorCode::Unsupported),
+                    })
+                } else {
+                    result
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_batch_decrypt_leaves_out_entries_it_cant_read() {
+        let entries = vec![make_full_entry("a"), make_full_entry("b")];
+        let search = |entry: &rbw::db::Entry,
+                      decryptor: &dyn EntryDecryptor| {
+            decrypt_search_cipher(entry, decryptor)
+        };
+        let read = batch_decrypt_readable_with(&entries, search, |items| {
+            Ok(unsupported_agent(&items, |c| c == "a name"))
+        })
+        .unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].0.id, entries[1].id);
+        assert_eq!(read[0].1.name, "plain b name");
+
+        // any other failure still fails the command
+        assert!(batch_decrypt_readable_with(&entries, search, |items| {
+            Ok(fake_agent(&items, |c| c == "a name"))
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn test_a_whole_entry_fails_on_a_value_it_cant_read() {
+        let entries = vec![make_full_entry("a")];
+        let decrypt = |entry: &rbw::db::Entry,
+                       decryptor: &dyn EntryDecryptor| {
+            decrypt_whole_cipher(entry, decryptor)
+        };
+        let items = record_batch(&entries, &decrypt);
+        let results = unsupported_agent(&items, |c| c == "a password");
+        let error = replay_batch(&entries, &decrypt, items.clone(), results)
+            .err()
+            .unwrap();
+        assert_eq!(
+            rbw::error::code(&error),
+            rbw::protocol::ErrorCode::Unsupported
+        );
+
+        // an optional value that fails otherwise is still left out
+        let results = fake_agent(&items, |c| c == "a password");
+        let decrypted =
+            replay_batch(&entries, &decrypt, items, results).unwrap();
+        let DecryptedData::Login { password, .. } = &decrypted[0].data else {
+            panic!("not a login");
+        };
+        assert_eq!(password, &None);
     }
 
     #[test]

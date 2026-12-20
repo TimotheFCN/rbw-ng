@@ -410,7 +410,20 @@ pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
                 && ty.is_none_or(|ty| type_id(&entry.data) == ty.id())
         })
         .collect();
-    let mut items = each_item_json(&entries, secrets)?;
+    let items = each_item_json(&entries, secrets)?;
+    // an entry with a value rbw can't decrypt is left out, as in
+    // commands::batch_decrypt_readable, rather than failing the list
+    let (entries, mut items): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .zip(items)
+        .filter(|(entry, item)| match item {
+            Err(e) if rbw::error::code(e) == ErrorCode::Unsupported => {
+                log::warn!("skipping the entry {}: {e:#}", entry.id);
+                false
+            }
+            _ => true,
+        })
+        .unzip();
     // entries that ask for the master password again and aren't open are
     // listed without their secrets
     let closed: Vec<_> = items
