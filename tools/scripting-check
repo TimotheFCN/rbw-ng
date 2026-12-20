@@ -288,20 +288,32 @@ def ssh_key_types(rbw, quiet):
 def old_cipher_format(rbw, quiet, server, email, password):
     """An entry with a value in the AES-CBC format without a MAC of very old
     accounts (cipher string type 0) fails alone, with `unsupported`, and the
-    rest of the vault reads."""
+    rest of the vault reads. A lookup by name that it might be meant by
+    stops there, rather than act on another entry."""
     from cryptography.hazmat.primitives import padding
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
     call, user_key, _ = vault_keys(server, email, password)
     iv = secrets.token_bytes(16)
     padder = padding.PKCS7(128).padder()
-    padded = padder.update(b"Very old") + padder.finalize()
+    padded = padder.update(b"Gitea") + padder.finalize()
     encryptor = Cipher(algorithms.AES(user_key[:32]), modes.CBC(iv)).encryptor()
     type_0 = "0." + b64(iv) + "|" + b64(encryptor.update(padded) + encryptor.finalize())
     old_id = call("/api/ciphers", {
         "type": 2, "name": type_0, "secureNote": {"type": 0},
         "encryptedFor": call("/api/accounts/profile")["id"]})["id"]
+    enterprise = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+        "type": 2, "name": "Gitea Enterprise", "notes": "x"}))["id"]
     rbw.run("sync", env=quiet)
+    for command in [("get",), ("remove",)]:
+        error = rbw.error(*command, "Gitea")
+        check(f"rbw {command[0]} by a name the old entry may have stops there",
+              error["code"] == "unsupported" and old_id in error["message"],
+              str(error))
+    rbw.run("sync", env=quiet)
+    check("and removes nothing",
+          rbw.json("item", "get", enterprise, env=quiet)["name"] == "Gitea Enterprise")
+    rbw.run("item", "delete", enterprise, env=quiet)
     listed = [item["id"] for item in rbw.json("item", "list", env=quiet)]
     check("an entry in a format too old is left out of item list",
           old_id not in listed and len(listed) > 0, str(listed))

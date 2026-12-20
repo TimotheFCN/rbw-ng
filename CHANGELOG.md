@@ -89,11 +89,17 @@
   stops the agent from signing with another entry that has the same key.
 * One entry with a value in a format `rbw` can't decrypt, such as the
   AES-CBC format without a MAC (cipher string type 0) of very old accounts,
-  made `rbw list`, `rbw search`, `rbw item list` and `rbw get` of any other
-  entry by name fail with `unsupported`. That entry is now left out, with a
-  warning on stderr, and the rest of the vault reads. Reading the entry
-  itself fails with `unsupported`, also when the value is only its password
-  or its notes, which `rbw get` printed as empty before.
+  made `rbw list`, `rbw search`, `rbw item list` and every lookup by name or
+  address (`rbw get NAME` and the like) fail with `unsupported`, whatever
+  entry was asked for. That entry is now left out of them, with one warning
+  on stderr, and the rest of the vault reads. A lookup by name that it
+  might be meant by fails instead, naming its id, rather than act on
+  another entry: with an unreadable `GitHub` and a `GitHub Enterprise`,
+  `rbw remove GitHub` removes nothing. A folder name in such a format leaves
+  its entries in a folder `rbw` doesn't know, and a lookup with `--folder`
+  that one of them matches by name fails rather than guess. The entry is
+  still read by its id, and fails with `unsupported` where it needs the
+  value, as for any value that doesn't decrypt.
 
 ## [1.21.0] - 2026-12-19
 

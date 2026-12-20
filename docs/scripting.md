@@ -515,10 +515,12 @@ unknown id, or a field the entry doesn't have, fails with `not_found`.
 An entry with a value in a format `rbw` can't decrypt, such as the AES-CBC
 format without a MAC (cipher string type 0) of very old accounts that
 never rotated their encryption key, is left out of `rbw item list`,
-`rbw list` and `rbw search`, and of the entries `rbw get` looks through by
-name, with a warning on stderr that names it. Reading that entry, with
-`rbw item get` or `rbw get`, fails with `unsupported`. Rotating the account's
-encryption key in the web vault re-encrypts it in the current format.
+`rbw list` and `rbw search`, with a warning on stderr that names it. A lookup
+by name that it might be meant by fails (see
+[`rbw get`, `rbw list` and `rbw search`](#rbw-get-rbw-list-and-rbw-search)).
+Reading that entry, with `rbw item get` or `rbw get` and its id, fails with
+`unsupported`. Rotating the account's encryption key in the web vault
+re-encrypts it in the current format.
 
 `--with-code` spares a program that shows a login with its code a second
 command. A login without a TOTP secret, or with one that isn't a valid secret,
@@ -634,8 +636,24 @@ line.
 
 `rbw list`, `rbw search` and the lookup by name or address go on past a
 username, an address, notes or a custom field that doesn't decrypt: it is
-left out, so it matches nothing, with a warning on stderr. A name or a
-folder name that doesn't decrypt, in any entry, fails these commands.
+left out, so it matches nothing, with a warning on stderr. An entry whose
+name is in a format `rbw` can't decrypt (`unsupported`) is left out of them,
+also with a warning, and a folder name in such a format leaves its entries
+in a folder `rbw` doesn't know: `rbw list --fields folder` shows none, and
+`rbw search --folder` doesn't find them. Any other failure to decrypt a name
+or a folder name fails these commands.
+
+A lookup by name or address doesn't guess past what it can't read. When no
+entry that `rbw` can read matches exactly, it fails with `unsupported`,
+naming the entries that might be the one meant and saying to give the id,
+instead of going on to names that only hold what was typed, if an entry in
+scope (archived ones included) has a name `rbw` can't read, or an entry with
+the exact name has a folder `rbw` can't read and `--folder` was given (or a
+username it can't read, and a username was given). With an unreadable
+`GitHub` and a `GitHub Enterprise`, `rbw remove GitHub` fails and removes
+nothing. An entry that `rbw` can read and that matches exactly is found as
+before, and without `--folder` an entry whose folder `rbw` can't read isn't
+taken for one in no folder.
 
 `rbw get --full` lists the custom fields of every kind of entry, one
 `name: value` line each. A linked field, which has no value of its own,

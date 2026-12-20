@@ -208,6 +208,12 @@ struct DecryptedSearchCipher {
     uris: Vec<(String, Option<rbw::api::UriMatchType>)>,
     fields: Vec<String>,
     notes: Option<String>,
+    // the entry has a folder (or username) that rbw can't read: a lookup
+    // that asks for one can't tell whether the entry matches
+    #[serde(skip)]
+    folder_unknown: bool,
+    #[serde(skip)]
+    user_unknown: bool,
 }
 
 impl DecryptedSearchCipher {
@@ -242,6 +248,15 @@ impl DecryptedSearchCipher {
                 |field: &str, search_term: &str| field.contains(search_term)
             }
         };
+
+        // a folder or username rbw can't read matches none that is asked
+        // for, and isn't taken for none either
+        if self.folder_unknown && (folder.is_some() || strict_folder) {
+            return false;
+        }
+        if self.user_unknown && (username.is_some() || strict_username) {
+            return false;
+        }
 
         match (self.folder.as_deref(), folder) {
             (Some(folder), Some(given_folder)) => {
@@ -1851,7 +1866,8 @@ pub fn list(
         .collect();
     let decrypted = batch_decrypt_readable(&kept, |entry, decryptor| {
         decrypt_list_cipher(entry, &fields, decryptor)
-    })?;
+    })?
+    .entries;
     let names = crate::orgs::Names::load(
         &db,
         fields.contains(&ListField::Collections),
@@ -2080,6 +2096,7 @@ pub fn search(
         batch_decrypt_readable(&in_scope, |entry, decryptor| {
             decrypt_search_cipher(entry, decryptor)
         })?
+        .entries
         .into_iter()
         .filter(|(_, decrypted)| decrypted.search_match(term, folder))
         .map(|(entry, decrypted)| {
@@ -4025,11 +4042,37 @@ fn add_org_names(
 // values would trigger the master password reprompt.
 fn find_db_entry(
     db: &rbw::db::Db,
+    needle: Needle,
+    username: Option<&str>,
+    folder: Option<&str>,
+    scope: &crate::orgs::Scope,
+    ignore_case: bool,
+) -> anyhow::Result<rbw::db::Entry> {
+    find_db_entry_with(
+        db,
+        needle,
+        username,
+        folder,
+        scope,
+        ignore_case,
+        &crate::actions::decrypt_many,
+    )
+}
+
+type DecryptMany = dyn Fn(
+    Vec<rbw::protocol::DecryptItem>,
+) -> anyhow::Result<
+    Vec<Result<String, rbw::protocol::DecryptError>>,
+>;
+
+fn find_db_entry_with(
+    db: &rbw::db::Db,
     mut needle: Needle,
     username: Option<&str>,
     folder: Option<&str>,
     scope: &crate::orgs::Scope,
     ignore_case: bool,
+    decrypt_many: &DecryptMany,
 ) -> anyhow::Result<rbw::db::Entry> {
     if let Needle::Uuid(uuid, s) = needle {
         for cipher in &db.entries {
@@ -4054,20 +4097,26 @@ fn find_db_entry(
             })
             .cloned()
             .collect();
-        let decrypted =
-            batch_decrypt_readable(&entries, |entry, decryptor| {
-                decrypt_search_cipher(entry, decryptor)
-            })?;
-        anyhow::Ok(
-            decrypted
+        let readable = batch_decrypt_readable_with(
+            &entries,
+            |entry, decryptor| decrypt_search_cipher(entry, decryptor),
+            decrypt_many,
+        )?;
+        anyhow::Ok(Found {
+            entries: readable
+                .entries
                 .into_iter()
                 .map(|(entry, decrypted)| (entry.clone(), decrypted))
-                .collect::<Vec<_>>(),
-        )
+                .collect(),
+            unreadable: readable
+                .skipped
+                .into_iter()
+                .map(|entry| entry.id.clone())
+                .collect(),
+        })
     };
-    let ciphers = decrypt(true)?;
     let (entry, _) = find_discoverable_entry(
-        &ciphers,
+        &decrypt(true)?,
         || decrypt(false),
         &needle,
         username,
@@ -4077,19 +4126,30 @@ fn find_db_entry(
     Ok(entry)
 }
 
+// The entries of a lookup: those rbw could read, and the ids of those it
+// left out as it couldn't read their name (see batch_decrypt_readable).
+#[derive(Default)]
+struct Found {
+    entries: Vec<(rbw::db::Entry, DecryptedSearchCipher)>,
+    unreadable: Vec<String>,
+}
+
 // Finds an entry among the discoverable ones, tier by tier as
 // find_entry_raw does: exact names first, then names that hold the needle.
-// At each tier, the discoverable entries that match decide; when none does
-// but one that isn't discoverable (an archived entry) does, the lookup stops
-// there with an error that says so, as only its id finds it, rather than
-// going on to a looser tier and a different entry. The error code stays that
-// of no entry found. The hidden entries are decrypted only when no
-// discoverable entry matches exactly.
+// At each tier, the discoverable entries that match decide. When none
+// matches exactly, the lookup stops rather than go on to a looser tier and
+// perhaps a different entry, if
+// * an entry that isn't discoverable (an archived entry) matches exactly:
+//   only its id finds it. The error code stays that of no entry found.
+// * an entry might match that rbw can't tell: one whose name it can't read,
+//   or one that matches exactly but whose folder (or username) it can't
+//   read when the lookup asks for one. Only its id finds it, and the error
+//   code is `unsupported`, that of the value rbw can't read.
+// The hidden entries are decrypted only when no discoverable entry matches
+// exactly.
 fn find_discoverable_entry(
-    entries: &[(rbw::db::Entry, DecryptedSearchCipher)],
-    hidden: impl FnOnce() -> anyhow::Result<
-        Vec<(rbw::db::Entry, DecryptedSearchCipher)>,
-    >,
+    found: &Found,
+    hidden: impl FnOnce() -> anyhow::Result<Found>,
     needle: &Needle,
     username: Option<&str>,
     folder: Option<&str>,
@@ -4111,24 +4171,72 @@ fn find_discoverable_entry(
                 )
             })
         };
+    // the entries that might match exactly, for all rbw can tell
+    let unsure = |found: &Found| {
+        let unknown = found.entries.iter().filter(|(_, decrypted)| {
+            let folder_unknown = folder.is_some() && decrypted.folder_unknown;
+            let user_unknown = username.is_some() && decrypted.user_unknown;
+            (folder_unknown || user_unknown)
+                && decrypted.matches(
+                    needle,
+                    username.filter(|_| !user_unknown),
+                    folder.filter(|_| !folder_unknown),
+                    ignore_case,
+                    false,
+                    false,
+                    true,
+                )
+        });
+        found
+            .unreadable
+            .iter()
+            .cloned()
+            .chain(unknown.map(|(entry, _)| entry.id.clone()))
+            .collect::<Vec<_>>()
+    };
     let mut hidden = Some(hidden);
-    let mut hidden_entries = vec![];
+    let mut hidden_found = Found::default();
     for exact in [true, false] {
-        if any_match(entries, exact) {
+        if any_match(&found.entries, exact) {
             break;
         }
         if let Some(hidden) = hidden.take() {
-            hidden_entries = hidden()?;
+            hidden_found = hidden()?;
         }
-        if any_match(&hidden_entries, exact) {
+        if any_match(&hidden_found.entries, exact) {
             return Err(anyhow::anyhow!(
                 "no entry found, but an archived entry matches; archived \
                  entries are found by their id only (`rbw list --archived \
                  --fields id,name` lists them)"
             ));
         }
+        if exact {
+            let mut ids = unsure(found);
+            ids.extend(unsure(&hidden_found));
+            if !ids.is_empty() {
+                return Err(might_be_unreadable(&ids));
+            }
+        }
     }
-    find_entry_raw(entries, needle, username, folder, ignore_case)
+    find_entry_raw(&found.entries, needle, username, folder, ignore_case)
+}
+
+fn might_be_unreadable(ids: &[String]) -> anyhow::Error {
+    let which = if let [id] = ids {
+        format!("the entry {id}, which rbw can't read in full, might be")
+    } else {
+        format!(
+            "the entries {}, which rbw can't read in full, might be",
+            ids.join(", ")
+        )
+    };
+    rbw::error::coded(
+        rbw::protocol::ErrorCode::Unsupported,
+        format!(
+            "no entry found that rbw can read, but {which} the one meant; \
+             give its id to find it"
+        ),
+    )
 }
 
 // Finds an entry and decrypts all of it (see decrypt_cipher_batched).
@@ -4366,15 +4474,23 @@ fn batch_decrypt_with<T>(
     replay_batch(entries, &each, items, results)
 }
 
-// For the commands that go through the whole vault: an entry with a value
-// that rbw can't decrypt (`unsupported`), such as one in the AES-CBC format
-// without a MAC of very old accounts, is left out with a warning, as sealed
-// entries that can't be opened are (see open_sealed_entries), rather than
-// failing the command. Reading that entry itself still fails.
+// What batch_decrypt_readable decrypted, and the entries it left out.
+struct Readable<'a, T> {
+    entries: Vec<(&'a rbw::db::Entry, T)>,
+    skipped: Vec<&'a rbw::db::Entry>,
+}
+
+// For the commands that go through the whole vault: an entry that `each`
+// can't decrypt because a value it needs is in a format rbw doesn't decrypt
+// (`unsupported`), such as the AES-CBC format without a MAC of very old
+// accounts, is left out with a warning, as sealed entries that can't be
+// opened are (see open_sealed_entries), rather than failing the command.
+// Reading that entry itself still fails. A lookup by name has to mind the
+// entries left out, as one of them may be the entry meant.
 fn batch_decrypt_readable<T>(
     entries: &[rbw::db::Entry],
     each: impl Fn(&rbw::db::Entry, &dyn EntryDecryptor) -> anyhow::Result<T>,
-) -> anyhow::Result<Vec<(&rbw::db::Entry, T)>> {
+) -> anyhow::Result<Readable<'_, T>> {
     batch_decrypt_readable_with(entries, each, crate::actions::decrypt_many)
 }
 
@@ -4386,24 +4502,58 @@ fn batch_decrypt_readable_with<T>(
     ) -> anyhow::Result<
         Vec<Result<String, rbw::protocol::DecryptError>>,
     >,
-) -> anyhow::Result<Vec<(&rbw::db::Entry, T)>> {
+) -> anyhow::Result<Readable<'_, T>> {
     let items = record_batch(entries, &each);
     let results = decrypt_many(items.clone())?;
     let replayer = replayer(items, results)?;
-    let mut readable = Vec::with_capacity(entries.len());
+    let mut readable = Readable {
+        entries: Vec::with_capacity(entries.len()),
+        skipped: vec![],
+    };
     for entry in entries {
         match each(entry, &replayer) {
-            Ok(decrypted) => readable.push((entry, decrypted)),
+            Ok(decrypted) => readable.entries.push((entry, decrypted)),
             Err(e)
                 if rbw::error::code(&e)
                     == rbw::protocol::ErrorCode::Unsupported =>
             {
-                log::warn!("skipping the entry {}: {e:#}", entry.id);
+                warn_unreadable(
+                    &format!("skipping the entry {}", entry.id),
+                    &e,
+                );
+                readable.skipped.push(entry);
             }
             Err(e) => return Err(e),
         }
     }
     Ok(readable)
+}
+
+// A warning about a value rbw can't read: one line that says what it
+// means, with the first paragraph of the error, and what follows that
+// paragraph (such as how to fix it) once for the command, however many
+// values it concerns.
+pub fn warn_unreadable(what: &str, error: &anyhow::Error) {
+    let message = format!("{error:#}");
+    let (first, rest) =
+        message.split_once("\n\n").unwrap_or((message.as_str(), ""));
+    warn_once(&format!("{what}: {}", first.replace('\n', " ")));
+    if !rest.trim().is_empty() {
+        warn_once(rest.trim());
+    }
+}
+
+// A warning that a command prints once, however often it comes up.
+fn warn_once(message: &str) {
+    static WARNED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::LazyLock::new(std::sync::Mutex::default);
+    let first = WARNED
+        .lock()
+        .is_ok_and(|mut warned| warned.insert(message.to_string()));
+    if first {
+        log::warn!("{message}");
+    }
 }
 
 // decrypts the names of the folders the agent synced with one agent
@@ -4600,13 +4750,7 @@ fn decrypt_list_cipher(
         None
     };
     let folder = if fields.contains(&ListField::Folder) {
-        // folder name should always be decrypted with the local key because
-        // folders are local to a specific user's vault, not the organization
-        entry
-            .folder
-            .as_ref()
-            .map(|folder| decryptor.decrypt(folder, None, None))
-            .transpose()?
+        decrypt_folder(entry, decryptor)?.0
     } else {
         None
     };
@@ -4673,13 +4817,15 @@ fn decrypt_search_cipher(
         ),
         _ => None,
     };
-    // folder name should always be decrypted with the local key because
-    // folders are local to a specific user's vault, not the organization
-    let folder = entry
-        .folder
-        .as_ref()
-        .map(|folder| decryptor.decrypt(folder, None, None))
-        .transpose()?;
+    let user_unknown = user.is_none()
+        && matches!(
+            &entry.data,
+            rbw::db::EntryData::Login {
+                username: Some(_),
+                ..
+            }
+        );
+    let (folder, folder_unknown) = decrypt_folder(entry, decryptor)?;
     // an entry with master password reprompt keeps its notes and fields
     // closed, so a search doesn't look in them
     let open = !entry.master_password_reprompt();
@@ -4766,7 +4912,41 @@ fn decrypt_search_cipher(
         uris,
         fields,
         notes,
+        folder_unknown,
+        user_unknown,
     })
+}
+
+// The name of the entry's folder, and whether it has one that rbw can't
+// read. A name in a format rbw doesn't decrypt (`unsupported`) leaves the
+// folder unknown, with a warning, rather than leaving out the entry or
+// failing the command; any other failure fails it.
+fn decrypt_folder(
+    entry: &rbw::db::Entry,
+    decryptor: &dyn EntryDecryptor,
+) -> anyhow::Result<(Option<String>, bool)> {
+    let Some(folder) = &entry.folder else {
+        return Ok((None, false));
+    };
+    // folder name should always be decrypted with the local key because
+    // folders are local to a specific user's vault, not the organization
+    match decryptor.decrypt(folder, None, None) {
+        Ok(name) => Ok((Some(name), false)),
+        Err(e)
+            if rbw::error::code(&e)
+                == rbw::protocol::ErrorCode::Unsupported =>
+        {
+            warn_unreadable(
+                &format!(
+                    "the name of the folder {} can't be read",
+                    entry.folder_id.as_deref().unwrap_or("of an entry")
+                ),
+                &e,
+            );
+            Ok((None, true))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn decrypt_cipher(
@@ -6134,6 +6314,15 @@ mod test {
 
     // An archived login with the name and the address of a live one, as
     // after replacing an account.
+    fn readable(
+        entries: &[(rbw::db::Entry, DecryptedSearchCipher)],
+    ) -> Found {
+        Found {
+            entries: entries.to_vec(),
+            unreadable: vec![],
+        }
+    }
+
     fn live_and_archived() -> (
         Vec<(rbw::db::Entry, DecryptedSearchCipher)>,
         Vec<(rbw::db::Entry, DecryptedSearchCipher)>,
@@ -6152,8 +6341,8 @@ mod test {
         let (live, archived) = live_and_archived();
         for needle in ["example", "https://example.com/login"] {
             let found = find_discoverable_entry(
-                &live,
-                || Ok(archived.clone()),
+                &readable(&live),
+                || Ok(readable(&archived)),
                 &parse_needle(needle).unwrap(),
                 None,
                 None,
@@ -6189,8 +6378,8 @@ mod test {
         };
         let hidden = entries(archived, true);
         find_discoverable_entry(
-            &entries(live, false),
-            || Ok(hidden),
+            &readable(&entries(live, false)),
+            || Ok(readable(&hidden)),
             &parse_needle(needle).unwrap(),
             None,
             None,
@@ -6231,8 +6420,8 @@ mod test {
     fn a_lookup_that_only_an_archived_entry_matches_says_so() {
         let (live, archived) = live_and_archived();
         let error = find_discoverable_entry(
-            &live,
-            || Ok(archived.clone()),
+            &readable(&live),
+            || Ok(readable(&archived)),
             &parse_needle("retired").unwrap(),
             Some("me"),
             None,
@@ -6251,8 +6440,8 @@ mod test {
 
         // nothing matches at all: the archived entries change nothing
         let error = find_discoverable_entry(
-            &live,
-            || Ok(archived.clone()),
+            &readable(&live),
+            || Ok(readable(&archived)),
             &parse_needle("nothing").unwrap(),
             None,
             None,
@@ -6263,7 +6452,7 @@ mod test {
 
         // and they aren't decrypted when a discoverable entry matches
         find_discoverable_entry(
-            &live,
+            &readable(&live),
             || panic!("decrypted the archived entries"),
             &parse_needle("example").unwrap(),
             None,
@@ -6271,6 +6460,177 @@ mod test {
             false,
         )
         .unwrap();
+    }
+
+    // An entry named `name`, in the folder `folder`, as the vault has
+    // them: old_format_agent decrypts them to themselves.
+    fn stored_entry(name: &str, folder: Option<&str>) -> rbw::db::Entry {
+        let mut entry = make_entry("", None, None, &[]).0;
+        entry.name = name.to_string();
+        entry.folder = folder.map(str::to_string);
+        entry.folder_id = folder.map(|_| "f1".to_string());
+        entry
+    }
+
+    // stands in for the agent: a cipherstring decrypts to itself, except
+    // one that starts with "old", which is in a format rbw doesn't decrypt
+    #[allow(clippy::unnecessary_wraps)]
+    fn old_format_agent(
+        items: Vec<rbw::protocol::DecryptItem>,
+    ) -> anyhow::Result<Vec<Result<String, rbw::protocol::DecryptError>>>
+    {
+        Ok(items
+            .into_iter()
+            .map(|item| {
+                if item.cipherstring.starts_with("old") {
+                    Err(rbw::protocol::DecryptError {
+                        error: "cipherstring type 0 too old\n\nPlease \
+                                rotate your account encryption key"
+                            .to_string(),
+                        code: Some(rbw::protocol::ErrorCode::Unsupported),
+                    })
+                } else {
+                    Ok(item.cipherstring)
+                }
+            })
+            .collect())
+    }
+
+    // Looks `needle` up among `entries` as rbw get, edit and remove do:
+    // they all find their entry with find_entry, through find_db_entry.
+    fn find_stored(
+        entries: &[rbw::db::Entry],
+        needle: &str,
+        folder: Option<&str>,
+    ) -> anyhow::Result<rbw::db::Entry> {
+        let mut db = crate::orgs::test::db();
+        db.entries = entries.to_vec();
+        let names = crate::orgs::test::names(&db);
+        let scope =
+            crate::orgs::Scope::new(&db, &names, None, None, false).unwrap();
+        find_db_entry_with(
+            &db,
+            parse_needle(needle).unwrap(),
+            None,
+            folder,
+            &scope,
+            false,
+            &old_format_agent,
+        )
+    }
+
+    #[track_caller]
+    fn might_be(result: anyhow::Result<rbw::db::Entry>, ids: &[&str]) {
+        let error = result.unwrap_err();
+        assert_eq!(
+            rbw::error::code(&error),
+            rbw::protocol::ErrorCode::Unsupported
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("can't read"), "{message}");
+        assert!(message.contains("give its id"), "{message}");
+        for id in ids {
+            assert!(message.contains(id), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_entry_rbw_cant_read_stops_a_lookup_before_partial_matches() {
+        // rbw remove GitHub must not remove GitHub Enterprise when the
+        // entry named GitHub is one whose name rbw can't read
+        let unreadable = stored_entry("old GitHub", None);
+        let enterprise = stored_entry("GitHub Enterprise", None);
+        let entries = [unreadable.clone(), enterprise.clone()];
+        might_be(find_stored(&entries, "GitHub", None), &[&unreadable.id]);
+        // the same when nothing matches at all: it might be the one
+        might_be(find_stored(&entries, "nothing", None), &[&unreadable.id]);
+        // or when it is archived
+        let mut archived = unreadable.clone();
+        archived.archived = true;
+        might_be(
+            find_stored(&[archived, enterprise.clone()], "GitHub", None),
+            &[&unreadable.id],
+        );
+        // its id still finds it, to fail on what can't be read
+        assert_eq!(
+            find_stored(&entries, &unreadable.id, None).unwrap(),
+            unreadable
+        );
+        // and without it, the partial match is found as before
+        assert_eq!(
+            find_stored(std::slice::from_ref(&enterprise), "GitHub", None)
+                .unwrap(),
+            enterprise
+        );
+    }
+
+    #[test]
+    fn an_exact_match_rbw_can_read_is_found_beside_one_it_cant() {
+        let github = stored_entry("GitHub", None);
+        let entries = [
+            stored_entry("old GitHub", None),
+            github.clone(),
+            stored_entry("GitHub Enterprise", None),
+        ];
+        assert_eq!(find_stored(&entries, "GitHub", None).unwrap(), github);
+    }
+
+    #[test]
+    fn an_entry_whose_folder_rbw_cant_read_stays_in_lookups() {
+        let unknown = stored_entry("GitHub", Some("old Work"));
+        let personal = stored_entry("GitHub", Some("Personal"));
+        let enterprise = stored_entry("GitHub Enterprise", Some("Work"));
+        let entries = [unknown.clone(), personal.clone(), enterprise];
+
+        // the entry stays, in no folder rbw knows of
+        let decrypted = batch_decrypt_readable_with(
+            &entries[..1],
+            |entry, decryptor| decrypt_search_cipher(entry, decryptor),
+            old_format_agent,
+        )
+        .unwrap();
+        assert_eq!(decrypted.skipped.len(), 0);
+        let (_, search) = &decrypted.entries[0];
+        assert_eq!(
+            (search.folder.as_deref(), search.folder_unknown),
+            (None, true)
+        );
+        let listed = batch_decrypt_readable_with(
+            &entries[..1],
+            |entry, decryptor| {
+                decrypt_list_cipher(
+                    entry,
+                    &[ListField::Name, ListField::Folder],
+                    decryptor,
+                )
+            },
+            old_format_agent,
+        )
+        .unwrap();
+        assert_eq!(listed.entries[0].1.folder, None);
+
+        // its name still finds it
+        assert_eq!(
+            find_stored(&entries[..1], "GitHub", None).unwrap(),
+            unknown
+        );
+        // a folder asked for: it might be in that one, so the lookup
+        // neither leaves it out for a partial match nor guesses
+        might_be(
+            find_stored(&entries, "GitHub", Some("Work")),
+            &[&unknown.id],
+        );
+        // the exact match in the folder asked for is found
+        assert_eq!(
+            find_stored(&entries, "GitHub", Some("Personal")).unwrap(),
+            personal
+        );
+        // without a folder, it isn't taken for an entry in none
+        let error = find_stored(&entries, "GitHub", None).unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("multiple entries found"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -8250,9 +8610,10 @@ mod test {
             Ok(unsupported_agent(&items, |c| c == "a name"))
         })
         .unwrap();
-        assert_eq!(read.len(), 1);
-        assert_eq!(read[0].0.id, entries[1].id);
-        assert_eq!(read[0].1.name, "plain b name");
+        assert_eq!(read.entries.len(), 1);
+        assert_eq!(read.entries[0].0.id, entries[1].id);
+        assert_eq!(read.entries[0].1.name, "plain b name");
+        assert_eq!(read.skipped, [&entries[0]]);
 
         // any other failure still fails the command
         assert!(batch_decrypt_readable_with(&entries, search, |items| {
@@ -8431,6 +8792,8 @@ mod test {
                     .collect(),
                 fields: vec![],
                 notes: None,
+                folder_unknown: false,
+                user_unknown: false,
             },
         )
     }
