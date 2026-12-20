@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Fixed
+
+* `rbw edit` lost every line of a login's or secure note's notes that
+  started with `#`, as Markdown headings written in another Bitwarden
+  client do, even when the person changed only the password or changed
+  nothing: notes that were only `# Recovery` came back empty. It also saved
+  the entry when nothing had changed, giving it a new revision. Now only
+  the help text that `rbw` puts in the editor is removed. When the password
+  and the notes are unchanged, nothing is sent and `rbw edit` says so and
+  exits with status 0, and a value that didn't change is kept exactly as
+  the server had it, blank lines, trailing spaces and all. `rbw add` keeps
+  `#` lines in a new entry's notes too, and input piped to either command
+  follows the same rules.
+
 ## [1.21.0] - 2026-12-19
 
 ### Added

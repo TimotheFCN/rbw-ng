@@ -277,7 +277,9 @@ enum Opt {
             the password and notes. The editor to use is determined \
             by the value of the $VISUAL or $EDITOR environment variables.
             The first line will be saved as the password and the \
-            remainder will be saved as a note."
+            remainder will be saved as a note. Only the help text that \
+            rbw adds to the file is removed; lines starting with # are \
+            kept."
     )]
     Add {
         #[arg(help = "Name of the password entry")]
@@ -464,7 +466,9 @@ enum Opt {
             The editor to use is determined  by the value of the \
             $VISUAL or $EDITOR environment variables. The first line \
             will be saved as the password and the remainder will be saved \
-            as a note.\n\n\
+            as a note. Only the help text that rbw adds to the file is \
+            removed; lines starting with # are kept. If the password and \
+            the notes are unchanged, nothing is saved.\n\n\
             With --field, only that field is edited: the entry name, \
             notes, a login's username, password, totp or uris (one per \
             line), or a custom field. When stdin is not a terminal, the \
