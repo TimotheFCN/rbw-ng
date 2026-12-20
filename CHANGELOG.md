@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.22.1] - 2026-12-20
+
 ### Fixed
 
 * A lookup by name or address (`rbw get`, `rbw code`, `rbw history`, `rbw
