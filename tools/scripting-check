@@ -895,9 +895,85 @@ def member(server, password):
                  "an unknown collection")):
             error = rbw.error("item", "collections", *args)
             check(f"item collections refuses {what}", error["code"] == code, str(error))
+        shared_lookalikes(rbw, quiet, call, seal, owner_id, org_id, shared)
     finally:
         rbw.stop()
         shutil.rmtree(home, ignore_errors=True)
+
+
+def shared_lookalikes(rbw, quiet, call, seal, owner_id, org_id, collection_id):
+    """Entries that another member of the organization shares with the name,
+    the address or the username of one of the member's own are never taken
+    for it: a lookup that several match fails, and says where each is."""
+    site = "https://forge.example.net"
+
+    def planted(name, username=None):
+        login = {"password": seal("planted"), "uris": [{"uri": seal(site), "match": None}]}
+        if username:
+            login["username"] = seal(username)
+        return call("/api/ciphers/create", {
+            "cipher": {"type": 1, "name": seal(name), "organizationId": org_id,
+                       "encryptedFor": owner_id, "login": login},
+            "collectionIds": [collection_id]})["id"]
+
+    def password_of(cipher_id):
+        return rbw.run("item", "get", cipher_id, "--field", "password", env=quiet).stdout
+
+    work = rbw.json("folder", "create", "Work", env=quiet)
+    mine = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+        "type": 1, "name": "Forge", "folderId": work["id"],
+        "login": {"username": "me", "password": "mine",
+                  "uris": [{"uri": site, "match": None}]}}))["id"]
+    bare = planted("Forge")
+    rbw.run("sync", env=quiet)
+    error = rbw.error("get", "Forge")
+    check("a shared entry without a username isn't taken for one's own",
+          error["code"] == "other" and "multiple entries found" in error["message"]
+          and f"{mine} (personal): \"me@Forge\"" in error["message"]
+          and f"{bare} (organization \"Family\"): \"Forge\"" in error["message"], str(error))
+    error = rbw.error("get", f"{site}/login")
+    check("nor by address", "multiple entries found" in error["message"], str(error))
+    error = rbw.error("edit", "Forge", stdin="rotated\n")
+    rbw.run("sync", env=quiet)
+    check("and rbw edit saves the new password in neither",
+          "multiple entries found" in error["message"]
+          and password_of(bare) == "planted\n" and password_of(mine) == "mine\n", str(error))
+    check("the username finds one's own",
+          rbw.run("get", "Forge", "me", env=quiet).stdout == "mine\n")
+    part = planted("Forg")
+    rbw.run("sync", env=quiet)
+    error = rbw.error("get", "Forg")
+    check("nor one named after part of one's own name",
+          "multiple entries found" in error["message"] and part in error["message"]
+          and mine in error["message"], str(error))
+    rbw.run("item", "delete", part, env=quiet)
+
+    # a shared entry is in no folder for the member, and the member's own
+    # is in one
+    same = planted("Forge", "me")
+    rbw.run("sync", env=quiet)
+    error = rbw.error("get", "Forge", "me")
+    check("nor one with one's username, in no folder",
+          "multiple entries found" in error["message"] and same in error["message"], str(error))
+    check("--folder finds one's own",
+          rbw.run("get", "--folder", "Work", "Forge", "me", env=quiet).stdout == "mine\n")
+    check("--org the shared one",
+          rbw.run("get", "--org", "Family", "Forge", "me", env=quiet).stdout == "planted\n")
+    check("and so does the id", password_of(same) == "planted\n")
+
+    # git-credential-rbw goes on to the host as a name only when no entry
+    # has the address
+    planted(site.removeprefix("https://"))
+    rbw.run("sync", env=quiet)
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin",
+                          "git-credential-rbw")
+    result = subprocess.run(["sh", helper, "get"],
+                            input="protocol=https\nhost=forge.example.net\n\n",
+                            capture_output=True, text=True, env={**rbw.env, **quiet},
+                            timeout=120)
+    check("git-credential-rbw stops at an address several entries have",
+          result.returncode != 0 and result.stdout == ""
+          and "multiple entries found" in result.stderr, str(result))
 
 
 def agent(rbw, action, interactive=False):

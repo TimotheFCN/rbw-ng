@@ -630,12 +630,39 @@ and only them: `rbw list --archived --fields id,name` gives their ids.
 
 A lookup by name tries exact names first, then names that hold what was
 typed; an address is matched the same way at both steps. The first step
-that matches any entry decides: it finds the one entry that matches, or the
-one without a username (or folder) when none was asked for, and otherwise
-fails as ambiguous (`multiple entries found`), naming the matches. It never
-goes on to the next step, where another entry could be found: with two
-`GitHub` logins and a note `GitHub recovery codes`, `rbw remove GitHub`
+that matches any entry decides: it finds the one entry that matches, or,
+when all the matches are personal entries, the one without a username (or
+the one in no folder) when none was asked for, and otherwise fails as
+ambiguous (`multiple entries found`, code `other`), naming the matches. It
+never goes on to the next step, where another entry could be found: with
+two `GitHub` logins and a note `GitHub recovery codes`, `rbw remove GitHub`
 fails.
+
+Another member of an organization who can write to one of its collections
+chooses the name, the username and the addresses of an entry there, and a
+shared entry is in no folder until it is filed. So that such an entry isn't
+found in place of one's own, a lookup fails as ambiguous:
+
+* when an organization's entry is among several matches at a step, with
+  `--org` or `--collection` too: with a personal `GitHub` login and a shared
+  one without a username, `rbw get GitHub` fails rather than print the
+  shared password, and `rbw edit GitHub` rather than save a new one in the
+  shared entry;
+* when the only entry that matches at the first step is an organization's,
+  and a personal entry matches at the next: with a personal `GitHub Work`
+  and a shared `GitHub`, `rbw get GitHub` fails, and so it does with a
+  shared `GitHub` and a personal note `GitHub recovery codes`. A username
+  asked for counts too, for an address as well, as the first step matches
+  it exactly and the next in part: with a personal login with the username
+  `alice@corp` and a shared one with `alice`, for the same address,
+  `rbw get https://github.com alice` fails.
+
+The error then gives each match on a line of its own: its id, `personal` or
+the organization it is in, and its name (with the username) quoted, with
+`\"`, `\n` and the like escaped. The whole name, a username, `--folder`,
+`--org` or `--collection` that only one of them matches finds it, and so
+does its id. In a vault whose entries are all in organizations, a lookup
+never chooses among several matches.
 
 When an archived entry matches at a step where no live one does, the
 lookup stops there and fails with an error that says an archived entry
