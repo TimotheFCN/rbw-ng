@@ -208,12 +208,15 @@ struct DecryptedSearchCipher {
     uris: Vec<(String, Option<rbw::api::UriMatchType>)>,
     fields: Vec<String>,
     notes: Option<String>,
-    // the entry has a folder (or username) that rbw can't read: a lookup
-    // that asks for one can't tell whether the entry matches
+    // the entry has a folder, a username or an address that rbw can't
+    // read, with the code of the failure: a lookup that asks for one can't
+    // tell whether the entry matches
     #[serde(skip)]
-    folder_unknown: bool,
+    folder_unknown: Option<rbw::protocol::ErrorCode>,
     #[serde(skip)]
-    user_unknown: bool,
+    user_unknown: Option<rbw::protocol::ErrorCode>,
+    #[serde(skip)]
+    uris_unknown: Option<rbw::protocol::ErrorCode>,
 }
 
 impl DecryptedSearchCipher {
@@ -251,10 +254,14 @@ impl DecryptedSearchCipher {
 
         // a folder or username rbw can't read matches none that is asked
         // for, and isn't taken for none either
-        if self.folder_unknown && (folder.is_some() || strict_folder) {
+        if self.folder_unknown.is_some()
+            && (folder.is_some() || strict_folder)
+        {
             return false;
         }
-        if self.user_unknown && (username.is_some() || strict_username) {
+        if self.user_unknown.is_some()
+            && (username.is_some() || strict_username)
+        {
             return false;
         }
 
@@ -315,6 +322,45 @@ impl DecryptedSearchCipher {
         }
 
         true
+    }
+
+    // Whether the entry might match at a tier, for all rbw can tell, though
+    // it doesn't match: it would with the folder, the username or the
+    // address that rbw can't read left out. Gives the code of the failure.
+    fn might_match(
+        &self,
+        needle: &Needle,
+        username: Option<&str>,
+        folder: Option<&str>,
+        ignore_case: bool,
+        exact: bool,
+    ) -> Option<rbw::protocol::ErrorCode> {
+        let folder_code = folder.and_then(|_| self.folder_unknown.clone());
+        let user_code = username.and_then(|_| self.user_unknown.clone());
+        let uri_code = matches!(needle, Needle::Uri(_))
+            .then(|| self.uris_unknown.clone())
+            .flatten();
+        let code = folder_code
+            .clone()
+            .or_else(|| user_code.clone())
+            .or_else(|| uri_code.clone())?;
+        // an address it can't read might be the one, which the entry's own
+        // name stands in for
+        let needle = if uri_code.is_some() {
+            Needle::Name(self.name.clone())
+        } else {
+            needle.clone()
+        };
+        self.matches(
+            &needle,
+            username.filter(|_| user_code.is_none()),
+            folder.filter(|_| folder_code.is_none()),
+            ignore_case,
+            false,
+            false,
+            exact,
+        )
+        .then_some(code)
     }
 
     fn search_match(&self, term: &str, folder: Option<&str>) -> bool {
@@ -1867,7 +1913,7 @@ pub fn list(
     let decrypted = batch_decrypt_readable(&kept, |entry, decryptor| {
         decrypt_list_cipher(entry, &fields, decryptor)
     })?
-    .entries;
+    .warned();
     let names = crate::orgs::Names::load(
         &db,
         fields.contains(&ListField::Collections),
@@ -2096,7 +2142,7 @@ pub fn search(
         batch_decrypt_readable(&in_scope, |entry, decryptor| {
             decrypt_search_cipher(entry, decryptor)
         })?
-        .entries
+        .warned()
         .into_iter()
         .filter(|(_, decrypted)| decrypted.search_match(term, folder))
         .map(|(entry, decrypted)| {
@@ -4146,7 +4192,9 @@ fn find_db_entry_with(
     }
 
     // a name or an address finds only the entries that are discoverable;
-    // the others are decrypted only to say why none was found
+    // the others are decrypted only to say why none was found. The entries
+    // left out of both are warned about together.
+    let left_out = std::cell::RefCell::new(vec![]);
     let decrypt = |discoverable: bool| {
         let entries: Vec<rbw::db::Entry> = db
             .entries
@@ -4170,19 +4218,30 @@ fn find_db_entry_with(
             unreadable: readable
                 .skipped
                 .into_iter()
-                .map(|entry| entry.id.clone())
+                .map(|(entry, error)| {
+                    left_out.borrow_mut().push((entry.id.clone(), error));
+                    entry.id.clone()
+                })
                 .collect(),
         })
     };
-    let (entry, _) = find_discoverable_entry(
-        &decrypt(true)?,
-        || decrypt(false),
-        &needle,
-        username,
-        folder,
-        ignore_case,
-    )?;
-    Ok(entry)
+    let found = decrypt(true).and_then(|found| {
+        find_discoverable_entry(
+            &found,
+            || decrypt(false),
+            &needle,
+            username,
+            folder,
+            ignore_case,
+        )
+    });
+    warn_left_out(
+        left_out
+            .borrow()
+            .iter()
+            .map(|(id, error)| (id.as_str(), error)),
+    );
+    Ok(found?.0)
 }
 
 // The entries of a lookup: those rbw could read, and the ids of those it
@@ -4193,17 +4252,25 @@ struct Found {
     unreadable: Vec<String>,
 }
 
-// Finds an entry among the discoverable ones, tier by tier as
-// find_entry_raw does: exact names first, then names that hold the needle.
-// At each tier, the discoverable entries that match decide. When none
-// matches exactly, the lookup stops rather than go on to a looser tier and
-// perhaps a different entry, if
-// * an entry that isn't discoverable (an archived entry) matches exactly:
-//   only its id finds it. The error code stays that of no entry found.
-// * an entry might match that rbw can't tell: one whose name it can't read,
-//   or one that matches exactly but whose folder (or username) it can't
-//   read when the lookup asks for one. Only its id finds it, and the error
-//   code is `unsupported`, that of the value rbw can't read.
+// Finds an entry among the discoverable ones by name or address. A lookup
+// never acts on an entry at a looser tier when a stricter one had entries
+// it couldn't settle: it fails instead.
+// * Names are looked up in two tiers: exact names, then names that hold the
+//   needle. An address is matched the same way in both.
+// * The first tier that a discoverable entry rbw can read matches decides
+//   (see settle), unless an entry that rbw can't read in full might match
+//   at that tier or a stricter one; then the lookup fails, with the code of
+//   what it can't read, and names those entries. Such an entry is one
+//   whose name rbw can't read (left out of `found`), which might match at
+//   any tier, one that matches but for the folder or username asked for,
+//   which rbw can't read, or, for an address, one with an address rbw can't
+//   read. An entry whose name rbw can't read doesn't stop a lookup by name
+//   at the exact tier, where its readable matches decide.
+// * When no discoverable entry matches at a tier, but one that isn't (an
+//   archived entry) does, the lookup stops there: only its id finds it. The
+//   error code stays that of no entry found.
+// * When nothing matches, the error is that no entry was found, and says
+//   which entries rbw couldn't read.
 // The hidden entries are decrypted only when no discoverable entry matches
 // exactly.
 fn find_discoverable_entry(
@@ -4214,35 +4281,9 @@ fn find_discoverable_entry(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<(rbw::db::Entry, DecryptedSearchCipher)> {
-    // the entries that might match exactly, for all rbw can tell
-    let unsure = |found: &Found| {
-        let unknown = found.entries.iter().filter(|(_, decrypted)| {
-            let folder_unknown = folder.is_some() && decrypted.folder_unknown;
-            let user_unknown = username.is_some() && decrypted.user_unknown;
-            (folder_unknown || user_unknown)
-                && decrypted.matches(
-                    needle,
-                    username.filter(|_| !user_unknown),
-                    folder.filter(|_| !folder_unknown),
-                    ignore_case,
-                    false,
-                    false,
-                    true,
-                )
-        });
+    let by_address = matches!(needle, Needle::Uri(_));
+    let matching = |found: &Found, exact| {
         found
-            .unreadable
-            .iter()
-            .cloned()
-            .chain(unknown.map(|(entry, _)| entry.id.clone()))
-            .collect::<Vec<_>>()
-    };
-    let mut hidden = Some(hidden);
-    let mut hidden_found = Found::default();
-    for exact in [true, false] {
-        // the entries that match at this tier settle the lookup, or it
-        // fails: a looser tier would find another entry than one of them
-        let candidates: Vec<_> = found
             .entries
             .iter()
             .filter(|(_, decrypted)| {
@@ -4257,8 +4298,46 @@ fn find_discoverable_entry(
                 )
             })
             .cloned()
-            .collect();
+            .collect::<Vec<_>>()
+    };
+    // the readable entries that might match at the tier, as (id, code)
+    let unsure = |found: &Found, exact| {
+        found
+            .entries
+            .iter()
+            .filter_map(|(entry, decrypted)| {
+                decrypted
+                    .might_match(needle, username, folder, ignore_case, exact)
+                    .map(|code| (entry.id.clone(), code))
+            })
+            .collect::<Vec<_>>()
+    };
+    let unreadable = |found: &Found| {
+        found
+            .unreadable
+            .iter()
+            .map(|id| (id.clone(), rbw::protocol::ErrorCode::Unsupported))
+            .collect::<Vec<_>>()
+    };
+    let mut hidden = Some(hidden);
+    let mut hidden_found = Found::default();
+    // what might have matched at a stricter tier, or among the hidden
+    // entries
+    let mut stricter = vec![];
+    for exact in [true, false] {
+        let candidates = matching(found, exact);
+        let mut here = unsure(found, exact);
+        if by_address {
+            here.extend(unreadable(found));
+        }
         if !candidates.is_empty() {
+            if !here.is_empty() || !stricter.is_empty() {
+                // when only a stricter tier was unsure, its exact name
+                // (or the id) settles it
+                let exact_name = here.is_empty();
+                here.extend(stricter);
+                return Err(cant_tell(&here, exact_name));
+            }
             return settle(
                 &candidates,
                 needle,
@@ -4270,33 +4349,107 @@ fn find_discoverable_entry(
         }
         if let Some(hidden) = hidden.take() {
             hidden_found = hidden()?;
+            stricter.extend(unreadable(&hidden_found));
         }
-        if hidden_found.entries.iter().any(|(_, decrypted)| {
-            decrypted.matches(
-                needle,
-                username,
-                folder,
-                ignore_case,
-                false,
-                false,
-                exact,
-            )
-        }) {
+        if !matching(&hidden_found, exact).is_empty() {
             return Err(anyhow::anyhow!(
                 "no entry found, but an archived entry matches; archived \
                  entries are found by their id only (`rbw list --archived \
                  --fields id,name` lists them)"
             ));
         }
-        if exact {
-            let mut ids = unsure(found);
-            ids.extend(unsure(&hidden_found));
-            if !ids.is_empty() {
-                return Err(might_be_unreadable(&ids));
-            }
+        stricter.extend(here);
+        stricter.extend(unsure(&hidden_found, exact));
+        if exact && !by_address {
+            stricter.extend(unreadable(found));
         }
     }
-    Err(anyhow::anyhow!("no entry found"))
+    Err(nothing_found(&stricter))
+}
+
+// The ids of some entries: five at most, then how many more.
+fn some_ids<S: AsRef<str>>(ids: &[S]) -> String {
+    use std::fmt::Write as _;
+
+    let mut listed = ids
+        .iter()
+        .take(5)
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ids.len() > 5 {
+        let _ = write!(listed, ", and {} more", ids.len() - 5);
+    }
+    listed
+}
+
+// Entries named once each, in the order given.
+fn distinct(
+    entries: &[(String, rbw::protocol::ErrorCode)],
+) -> Vec<(String, rbw::protocol::ErrorCode)> {
+    let mut seen = std::collections::HashSet::new();
+    entries
+        .iter()
+        .filter(|(id, _)| seen.insert(id.clone()))
+        .cloned()
+        .collect()
+}
+
+fn which_entries(ids: &[String]) -> String {
+    if let [id] = ids {
+        format!("the entry {id}")
+    } else {
+        format!("{} entries ({})", ids.len(), some_ids(ids))
+    }
+}
+
+// The error of a lookup that can't tell whether entries it can't read in
+// full are the one meant, with the code of the first failure.
+fn cant_tell(
+    unsure: &[(String, rbw::protocol::ErrorCode)],
+    exact_name: bool,
+) -> anyhow::Error {
+    let unsure = distinct(unsure);
+    let ids: Vec<_> = unsure.iter().map(|(id, _)| id.clone()).collect();
+    let what = if exact_name {
+        "type the entry's exact name, or give its id"
+    } else {
+        "give the id of the entry you mean"
+    };
+    let mut message = format!(
+        "rbw can't tell which entry is meant: it can't read all of {}, \
+         which might be the one; {what}",
+        which_entries(&ids)
+    );
+    if unsure
+        .iter()
+        .any(|(_, code)| *code == rbw::protocol::ErrorCode::Unsupported)
+    {
+        message.push_str(
+            ". Values in the old encryption format of accounts that never \
+             rotated their encryption key (cipher string type 0) can't be \
+             read; rotating the key in the web vault rewrites them",
+        );
+    }
+    rbw::error::coded(unsure[0].1.clone(), message)
+}
+
+// The error of a lookup that nothing matches, which names the entries rbw
+// couldn't read in full.
+fn nothing_found(
+    unsure: &[(String, rbw::protocol::ErrorCode)],
+) -> anyhow::Error {
+    let ids: Vec<_> =
+        distinct(unsure).into_iter().map(|(id, _)| id).collect();
+    if ids.is_empty() {
+        anyhow::anyhow!("no entry found")
+    } else {
+        anyhow::anyhow!(
+            "no entry found among those rbw can read; it can't read all of \
+             {}",
+            which_entries(&ids)
+        )
+    }
 }
 
 // The entry that the matches of a tier settle on: the only one, or the only
@@ -4342,24 +4495,6 @@ fn settle(
         candidates,
         crate::text::errors_to_terminal(),
     ))
-}
-
-fn might_be_unreadable(ids: &[String]) -> anyhow::Error {
-    let which = if let [id] = ids {
-        format!("the entry {id}, which rbw can't read in full, might be")
-    } else {
-        format!(
-            "the entries {}, which rbw can't read in full, might be",
-            ids.join(", ")
-        )
-    };
-    rbw::error::coded(
-        rbw::protocol::ErrorCode::Unsupported,
-        format!(
-            "no entry found that rbw can read, but {which} the one meant; \
-             give its id to find it"
-        ),
-    )
 }
 
 // Finds an entry and decrypts all of it (see decrypt_cipher_batched).
@@ -4561,7 +4696,19 @@ fn batch_decrypt_with<T>(
 // What batch_decrypt_readable decrypted, and the entries it left out.
 struct Readable<'a, T> {
     entries: Vec<(&'a rbw::db::Entry, T)>,
-    skipped: Vec<&'a rbw::db::Entry>,
+    skipped: Vec<(&'a rbw::db::Entry, anyhow::Error)>,
+}
+
+impl<'a, T> Readable<'a, T> {
+    // says which entries were left out, and gives the others
+    fn warned(self) -> Vec<(&'a rbw::db::Entry, T)> {
+        warn_left_out(
+            self.skipped
+                .iter()
+                .map(|(entry, error)| (entry.id.as_str(), error)),
+        );
+        self.entries
+    }
 }
 
 // For the commands that go through the whole vault: an entry that `each`
@@ -4601,11 +4748,7 @@ fn batch_decrypt_readable_with<T>(
                 if rbw::error::code(&e)
                     == rbw::protocol::ErrorCode::Unsupported =>
             {
-                warn_unreadable(
-                    &format!("skipping the entry {}", entry.id),
-                    &e,
-                );
-                readable.skipped.push(entry);
+                readable.skipped.push((entry, e));
             }
             Err(e) => return Err(e),
         }
@@ -4613,11 +4756,46 @@ fn batch_decrypt_readable_with<T>(
     Ok(readable)
 }
 
+// The warning for the entries a command leaves out as it can't read them:
+// one line for each reason, the last part of the first paragraph of the
+// error, with five ids at most, and what follows that paragraph (such as
+// how to fix it) once.
+pub fn warn_left_out<'a>(
+    skipped: impl IntoIterator<Item = (&'a str, &'a anyhow::Error)>,
+) {
+    let mut reasons: Vec<(String, Vec<&str>, String)> = vec![];
+    for (id, error) in skipped {
+        let message = format!("{error:#}");
+        let (first, rest) =
+            message.split_once("\n\n").unwrap_or((message.as_str(), ""));
+        let reason = first.rsplit(": ").next().unwrap_or(first);
+        let reason = reason.replace('\n', " ");
+        if let Some((_, ids, _)) =
+            reasons.iter_mut().find(|(known, ..)| *known == reason)
+        {
+            ids.push(id);
+        } else {
+            reasons.push((reason, vec![id], rest.trim().to_string()));
+        }
+    }
+    for (reason, ids, rest) in reasons {
+        let which = if let [id] = ids[..] {
+            format!("the entry {id}")
+        } else {
+            format!("{} entries ({})", ids.len(), some_ids(&ids))
+        };
+        log::warn!("left out {which}, which rbw can't read: {reason}");
+        if !rest.is_empty() {
+            warn_once(&rest);
+        }
+    }
+}
+
 // A warning about a value rbw can't read: one line that says what it
 // means, with the first paragraph of the error, and what follows that
 // paragraph (such as how to fix it) once for the command, however many
 // values it concerns.
-pub fn warn_unreadable(what: &str, error: &anyhow::Error) {
+fn warn_unreadable(what: &str, error: &anyhow::Error) {
     let message = format!("{error:#}");
     let (first, rest) =
         message.split_once("\n\n").unwrap_or((message.as_str(), ""));
@@ -4789,19 +4967,28 @@ fn decrypt_field(
     org_id: Option<&str>,
     decryptor: &dyn EntryDecryptor,
 ) -> Option<String> {
-    let field = field
-        .as_ref()
+    try_decrypt_field(name, field, entry_key, org_id, decryptor)
+        .unwrap_or(None)
+}
+
+// As decrypt_field, with the code of the failure of a value that doesn't
+// decrypt.
+fn try_decrypt_field(
+    name: Field,
+    field: Option<&str>,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+    decryptor: &dyn EntryDecryptor,
+) -> Result<Option<String>, rbw::protocol::ErrorCode> {
+    field
         .map(|field| decryptor.decrypt(field, entry_key, org_id))
-        .transpose();
-    match field {
-        Ok(field) => field,
-        Err(e) => {
+        .transpose()
+        .map_err(|e| {
             if !is_closed(&e) {
                 log::warn!("failed to decrypt {name}: {e}");
             }
-            None
-        }
-    }
+            rbw::error::code(&e)
+        })
 }
 
 fn decrypt_list_cipher(
@@ -4891,24 +5078,21 @@ fn decrypt_search_cipher(
         entry.key.as_deref(),
         entry.org_id.as_deref(),
     )?;
-    let user = match &entry.data {
-        rbw::db::EntryData::Login { username, .. } => decrypt_field(
-            Field::Username,
-            username.as_deref(),
-            entry.key.as_deref(),
-            entry.org_id.as_deref(),
-            decryptor,
-        ),
-        _ => None,
-    };
-    let user_unknown = user.is_none()
-        && matches!(
-            &entry.data,
-            rbw::db::EntryData::Login {
-                username: Some(_),
-                ..
+    let (user, user_unknown) = match &entry.data {
+        rbw::db::EntryData::Login { username, .. } => {
+            match try_decrypt_field(
+                Field::Username,
+                username.as_deref(),
+                entry.key.as_deref(),
+                entry.org_id.as_deref(),
+                decryptor,
+            ) {
+                Ok(user) => (user, None),
+                Err(code) => (None, Some(code)),
             }
-        );
+        }
+        _ => (None, None),
+    };
     let (folder, folder_unknown) = decrypt_folder(entry, decryptor)?;
     // an entry with master password reprompt keeps its notes and fields
     // closed, so a search doesn't look in them
@@ -4925,16 +5109,22 @@ fn decrypt_search_cipher(
             )
         })
         .transpose();
+    let mut uris_unknown = None;
     let uris = if let rbw::db::EntryData::Login { uris, .. } = &entry.data {
         uris.iter()
             .filter_map(|s| {
-                decrypt_field(
+                try_decrypt_field(
                     Field::Uris,
                     Some(&s.uri),
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
                     decryptor,
                 )
+                .inspect_err(|code| {
+                    uris_unknown.get_or_insert_with(|| code.clone());
+                })
+                .ok()
+                .flatten()
                 .map(|uri| (uri, s.match_type))
             })
             .collect()
@@ -4998,24 +5188,25 @@ fn decrypt_search_cipher(
         notes,
         folder_unknown,
         user_unknown,
+        uris_unknown,
     })
 }
 
-// The name of the entry's folder, and whether it has one that rbw can't
-// read. A name in a format rbw doesn't decrypt (`unsupported`) leaves the
-// folder unknown, with a warning, rather than leaving out the entry or
-// failing the command; any other failure fails it.
+// The name of the entry's folder, and the code of the failure when it has
+// one that rbw can't read. A name in a format rbw doesn't decrypt
+// (`unsupported`) leaves the folder unknown, with a warning, rather than
+// leaving out the entry or failing the command; any other failure fails it.
 fn decrypt_folder(
     entry: &rbw::db::Entry,
     decryptor: &dyn EntryDecryptor,
-) -> anyhow::Result<(Option<String>, bool)> {
+) -> anyhow::Result<(Option<String>, Option<rbw::protocol::ErrorCode>)> {
     let Some(folder) = &entry.folder else {
-        return Ok((None, false));
+        return Ok((None, None));
     };
     // folder name should always be decrypted with the local key because
     // folders are local to a specific user's vault, not the organization
     match decryptor.decrypt(folder, None, None) {
-        Ok(name) => Ok((Some(name), false)),
+        Ok(name) => Ok((Some(name), None)),
         Err(e)
             if rbw::error::code(&e)
                 == rbw::protocol::ErrorCode::Unsupported =>
@@ -5027,7 +5218,7 @@ fn decrypt_folder(
                 ),
                 &e,
             );
-            Ok((None, true))
+            Ok((None, Some(rbw::protocol::ErrorCode::Unsupported)))
         }
         Err(e) => Err(e),
     }
@@ -6657,8 +6848,24 @@ mod test {
             rbw::protocol::ErrorCode::Unsupported
         );
         let message = format!("{error:#}");
-        assert!(message.contains("can't read"), "{message}");
-        assert!(message.contains("give its id"), "{message}");
+        assert!(message.contains("can't tell which entry"), "{message}");
+        assert!(message.contains(" id"), "{message}");
+        assert!(message.contains("rotating the key"), "{message}");
+        for id in ids {
+            assert!(message.contains(id), "{message}");
+        }
+    }
+
+    // a lookup that nothing matches, which says what rbw couldn't read
+    #[track_caller]
+    fn none_but(result: anyhow::Result<rbw::db::Entry>, ids: &[&str]) {
+        let error = result.unwrap_err();
+        assert_eq!(
+            rbw::error::code(&error),
+            rbw::error::code(&anyhow::anyhow!("no entry found"))
+        );
+        let message = format!("{error:#}");
+        assert!(message.starts_with("no entry found"), "{message}");
         for id in ids {
             assert!(message.contains(id), "{message}");
         }
@@ -6672,8 +6879,14 @@ mod test {
         let enterprise = stored_entry("GitHub Enterprise", None);
         let entries = [unreadable.clone(), enterprise.clone()];
         might_be(find_stored(&entries, "GitHub", None), &[&unreadable.id]);
-        // the same when nothing matches at all: it might be the one
-        might_be(find_stored(&entries, "nothing", None), &[&unreadable.id]);
+        let message = format!(
+            "{:#}",
+            find_stored(&entries, "GitHub", None).unwrap_err()
+        );
+        assert!(message.contains("exact name, or give its id"), "{message}");
+        // when nothing matches at all, nothing could be found wrongly: no
+        // entry is found, and the error says what rbw couldn't read
+        none_but(find_stored(&entries, "nothing", None), &[&unreadable.id]);
         // or when it is archived
         let mut archived = unreadable.clone();
         archived.archived = true;
@@ -6724,6 +6937,100 @@ mod test {
     }
 
     #[test]
+    fn an_unknown_folder_or_username_stops_a_partial_lookup_too() {
+        let unknown = stored_login("GitHub", None, Some("old Work"), &[]);
+        let gitlab = stored_login("GitLab", None, Some("Work"), &[]);
+        might_be(
+            find_stored(&[unknown.clone(), gitlab], "Git", Some("Work")),
+            &[&unknown.id],
+        );
+        let unknown = stored_login("GitHub", Some("old me"), None, &[]);
+        let alice = stored_login("GitLab", Some("alice"), None, &[]);
+        might_be(
+            find_stored_as(
+                &[unknown.clone(), alice],
+                "Git",
+                Some("alice"),
+                None,
+            ),
+            &[&unknown.id],
+        );
+    }
+
+    #[test]
+    fn an_unknown_username_carries_the_code_of_its_failure() {
+        let unknown = stored_login("GitHub", Some("bad name"), None, &[]);
+        let bob = stored_login("GitHub", Some("bob"), None, &[]);
+        let note = stored_note("GitHub Enterprise");
+        let entries = [unknown.clone(), bob, note];
+        // which GitHub is meant isn't settled: neither the note
+        let error = find_stored(&entries, "GitHub", None).unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("multiple entries found"),
+            "{error:#}"
+        );
+        // nor bob, which the unknown username might be
+        let error = find_stored_as(&entries, "GitHub", Some("bob"), None)
+            .unwrap_err();
+        assert_eq!(rbw::error::code(&error), rbw::protocol::ErrorCode::Other);
+        assert!(format!("{error:#}").contains(&unknown.id), "{error:#}");
+    }
+
+    #[test]
+    fn an_address_rbw_cant_read_stops_a_lookup_by_address() {
+        let unknown =
+            stored_login("GitHub", None, None, &["old https://github.com"]);
+        let gist = stored_login(
+            "Gist",
+            None,
+            None,
+            &["https://github.com/enterprise"],
+        );
+        let entries = [unknown.clone(), gist.clone()];
+        might_be(
+            find_stored(&entries, "https://github.com/login", None),
+            &[&unknown.id],
+        );
+        // without it, the address finds the entry
+        assert_eq!(
+            find_stored(
+                std::slice::from_ref(&gist),
+                "https://github.com/login",
+                None,
+            )
+            .unwrap(),
+            gist
+        );
+    }
+
+    #[test]
+    fn errors_name_five_unreadable_entries_at_most() {
+        let unreadable: Vec<_> = (0..7)
+            .map(|i| stored_entry(&format!("old {i}"), None))
+            .collect();
+        let mut entries = unreadable.clone();
+        entries.push(stored_entry("GitHub Enterprise", None));
+        let message = format!(
+            "{:#}",
+            find_stored(&entries, "GitHub", None).unwrap_err()
+        );
+        assert!(message.contains("7 entries ("), "{message}");
+        for (i, entry) in unreadable.iter().enumerate() {
+            assert_eq!(message.contains(&entry.id), i < 5, "{message}");
+        }
+        assert!(message.contains(", and 2 more)"), "{message}");
+        // each entry is named once, though it might match at both tiers
+        let unknown = stored_login("GitHub", None, Some("old Work"), &[]);
+        let gitlab = stored_login("GitLab", None, Some("Work"), &[]);
+        let message = format!(
+            "{:#}",
+            find_stored(&[unknown.clone(), gitlab], "Git", Some("Work"))
+                .unwrap_err()
+        );
+        assert_eq!(message.matches(&unknown.id).count(), 1, "{message}");
+    }
+
+    #[test]
     fn an_exact_match_rbw_can_read_is_found_beside_one_it_cant() {
         let github = stored_entry("GitHub", None);
         let entries = [
@@ -6751,8 +7058,8 @@ mod test {
         assert_eq!(decrypted.skipped.len(), 0);
         let (_, search) = &decrypted.entries[0];
         assert_eq!(
-            (search.folder.as_deref(), search.folder_unknown),
-            (None, true)
+            (search.folder.as_deref(), search.folder_unknown.clone()),
+            (None, Some(rbw::protocol::ErrorCode::Unsupported))
         );
         let listed = batch_decrypt_readable_with(
             &entries[..1],
@@ -6779,10 +7086,28 @@ mod test {
             find_stored(&entries, "GitHub", Some("Work")),
             &[&unknown.id],
         );
-        // the exact match in the folder asked for is found
+        // nor between it and the exact match in the folder asked for,
+        // which it might be in too
+        might_be(
+            find_stored(&entries, "GitHub", Some("Personal")),
+            &[&unknown.id],
+        );
+        // which is found when the name settles it
+        let mut named = personal;
+        named.name = "GitHub personal".to_string();
         assert_eq!(
-            find_stored(&entries, "GitHub", Some("Personal")).unwrap(),
-            personal
+            find_stored(
+                &[unknown.clone(), named.clone()],
+                "GitHub personal",
+                Some("Personal")
+            )
+            .unwrap(),
+            named
+        );
+        // when nothing else matches, nothing could be found wrongly
+        none_but(
+            find_stored(&entries[..1], "GitHub", Some("Work")),
+            &[&unknown.id],
         );
         // without a folder, it isn't taken for an entry in none
         let error = find_stored(&entries, "GitHub", None).unwrap_err();
@@ -8772,7 +9097,12 @@ mod test {
         assert_eq!(read.entries.len(), 1);
         assert_eq!(read.entries[0].0.id, entries[1].id);
         assert_eq!(read.entries[0].1.name, "plain b name");
-        assert_eq!(read.skipped, [&entries[0]]);
+        assert_eq!(read.skipped.len(), 1);
+        assert_eq!(read.skipped[0].0, &entries[0]);
+        assert_eq!(
+            rbw::error::code(&read.skipped[0].1),
+            rbw::protocol::ErrorCode::Unsupported
+        );
 
         // any other failure still fails the command
         assert!(batch_decrypt_readable_with(&entries, search, |items| {
@@ -8951,8 +9281,9 @@ mod test {
                     .collect(),
                 fields: vec![],
                 notes: None,
-                folder_unknown: false,
-                user_unknown: false,
+                folder_unknown: None,
+                user_unknown: None,
+                uris_unknown: None,
             },
         )
     }

@@ -446,20 +446,22 @@ fn listed(
             items[i] = item;
         }
     }
-    entries
+    let mut left_out = vec![];
+    let listed = entries
         .iter()
         .zip(items)
         .filter_map(|(entry, item)| match item {
             Err(e) if rbw::error::code(&e) == ErrorCode::Unsupported => {
-                crate::commands::warn_unreadable(
-                    &format!("skipping the entry {}", entry.id),
-                    &e,
-                );
+                left_out.push((entry.id.as_str(), e));
                 None
             }
             item => Some(item),
         })
-        .collect()
+        .collect();
+    crate::commands::warn_left_out(
+        left_out.iter().map(|(id, error)| (*id, error)),
+    );
+    listed
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]

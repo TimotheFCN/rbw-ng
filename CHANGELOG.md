@@ -92,15 +92,24 @@
   no longer makes `rbw list`, `rbw search`, `rbw item list` and every
   lookup by name or address (`rbw get NAME` and the like) fail with
   `unsupported`. An entry that they can't read for it (its name, or a value
-  that `rbw item list` shows) is left out, with one warning for the entry
-  on stderr and how to fix it once. A lookup by name that the entry might
-  be meant by fails instead, naming its id, rather than act on another
-  entry: with an unreadable `GitHub` and a `GitHub Enterprise`,
-  `rbw remove GitHub` removes nothing. A folder name in that format leaves
-  its entries in a folder `rbw` doesn't know, and a lookup with `--folder`
-  that one of them matches by name fails rather than guess. The entry is
+  that `rbw item list` shows) is left out, with one warning line for all
+  such entries on stderr and how to fix them once. A folder name in that
+  format leaves its entries in a folder `rbw` doesn't know. The entry is
   still read by its id, and fails with `unsupported` where the command
   needs the value, as for any value that doesn't decrypt.
+* A lookup by name or address no longer acts on another entry because of
+  one it can't read. An entry might be the one meant when its name is in
+  a format `rbw` can't decrypt, or when its folder (with `--folder`), its
+  username (with a username) or, for an address, one of its addresses
+  can't be read; before, such an entry was passed over, and a lookup could
+  find another: with an unreadable address on `GitHub`, `rbw get
+  https://github.com/login` found an entry for `https://github.com/enterprise`.
+  Now, when such an entry might match and the lookup would otherwise find
+  an entry, it fails, with the code of what can't be read, naming up to
+  five such entries and saying to give the id: with an unreadable `GitHub`
+  and a `GitHub Enterprise`, `rbw remove GitHub` removes nothing. When
+  nothing that `rbw` can read matches, it fails as before as finding no
+  entry, and names them.
 * `rbw get --full` shows the custom fields of secure notes, cards and
   identities, as it did for logins and SSH keys. A linked field says which
   value of the entry it shows, as `(linked to password)`, instead of an

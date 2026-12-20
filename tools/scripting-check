@@ -335,10 +335,9 @@ def old_cipher_format(rbw, quiet, server, email, password):
     listed = [item["id"] for item in json.loads(result.stdout)]
     check("an entry in a format too old is left out of item list",
           old_id not in listed and closed not in listed and len(listed) > 0, str(listed))
-    check("with a line for each entry, and how to fix it once",
-          result.stderr.count("skipping the entry") == 2
-          and result.stderr.count(f"skipping the entry {old_id}") == 1
-          and result.stderr.count(f"skipping the entry {closed}") == 1
+    check("with one line for them, and how to fix it once",
+          result.stderr.count("left out 2 entries") == 1
+          and old_id in result.stderr and closed in result.stderr
           and result.stderr.count("rotate your account encryption key") == 1, result.stderr)
     listed = [item["id"] for item in rbw.json("item", "list", "--secrets", env=quiet)]
     check("item list --secrets leaves out a closed entry with a value too old",
@@ -352,8 +351,12 @@ def old_cipher_format(rbw, quiet, server, email, password):
     for command in [("get",), ("remove",)]:
         error = rbw.error(*command, "Gitea")
         check(f"rbw {command[0]} by a name the old entry may have stops there",
-              error["code"] == "unsupported" and old_id in error["message"],
-              str(error))
+              error["code"] == "unsupported" and old_id in error["message"]
+              and "exact name, or give its id" in error["message"], str(error))
+    error = rbw.error("get", "Gitee")
+    check("a name nothing matches finds no entry, and says what can't be read",
+          error["code"] == "other" and "no entry found" in error["message"]
+          and old_id in error["message"], str(error))
     rbw.run("sync", env=quiet)
     check("and removes nothing",
           rbw.json("item", "get", enterprise, env=quiet)["name"] == "Gitea Enterprise")
@@ -363,6 +366,9 @@ def old_cipher_format(rbw, quiet, server, email, password):
     folder = call("/api/folders", {"name": type_0("Old folder")})["id"]
     in_folder = create(type=2, name=seal("Old folder note"), notes=seal("kept"),
                        secureNote={"type": 0}, folderId=folder)
+    work = call("/api/folders", {"name": seal("Work")})["id"]
+    in_work = create(type=2, name=seal("Old folder note 2"), notes=seal("work"),
+                     secureNote={"type": 0}, folderId=work)
     try:
         rbw.run("sync", env=quiet)
         listed = rbw.run("list", "--fields", "name,folder", env=quiet).stdout.splitlines()
@@ -370,11 +376,16 @@ def old_cipher_format(rbw, quiet, server, email, password):
               "Old folder note\t" in listed, str(listed))
         check("and found by name", rbw.run("get", "Old folder note", env=quiet).stdout == "kept\n")
         error = rbw.error("get", "Old folder note", "--folder", "Work")
-        check("but not guessed at with --folder",
+        check("but not guessed at with --folder, rather than find another entry",
               error["code"] == "unsupported" and in_folder in error["message"], str(error))
+        error = rbw.error("get", "Old folder note", "--folder", "Travel")
+        check("and a folder nothing is in finds no entry",
+              error["code"] == "other" and in_folder in error["message"], str(error))
     finally:
-        call(f"/api/ciphers/{in_folder}", method="DELETE")
-        call(f"/api/folders/{folder}", method="DELETE")
+        for cipher in (in_folder, in_work):
+            call(f"/api/ciphers/{cipher}", method="DELETE")
+        for gone in (folder, work):
+            call(f"/api/folders/{gone}", method="DELETE")
         rbw.run("sync", env=quiet)
 
 
