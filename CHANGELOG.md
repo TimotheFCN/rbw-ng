@@ -17,12 +17,13 @@
   a locked vault. A sync that finds the login no longer accepted logs the
   profile out as before, and its `not_logged_in` error stays until `rbw
   login`; `not_logged_in` can also come with a profile still logged in, so
-  `status` alone says whether it is.
+  `status` alone says whether it is (original idea: Jie Niu, doy/rbw#397).
 * Man pages: `man rbw`, a page for each command (`man rbw-get`,
   `man rbw-item-get`) and `man rbw-agent`, made from the same definitions
   as `--help`. The release archives, the `.deb` packages, Homebrew and the
   AUR package install them. `rbw gen-man DIR` writes them, for an install
-  with `cargo install` or `cargo binstall`.
+  with `cargo install` or `cargo binstall` (original idea: Nadzeya Hutsko,
+  doy/rbw#360).
 * `--has-totp` on `rbw list` and `rbw search` keeps only the logins that
   have an authenticator (TOTP) key, the ones `rbw item list` marks with
   `login.hasTotp`, without decrypting the keys. It combines with the other
@@ -139,7 +140,8 @@
   `sk-ecdsa-sha2-nistp256@openssh.com`) kept in the vault. It can't sign
   with them, and listing them made `ssh` ask it instead of the security key:
   now `ssh` uses the key from its key file. The agent's log says which
-  entries it leaves out, and why.
+  entries it leaves out, and why (original idea: Aldo Borrero,
+  doy/rbw#326).
 * The SSH agent says in its log why it refuses an RSA signature with SHA-1
   (`ssh-rsa`), which a server too old for `rsa-sha2-256` asks for, instead
   of `Encoding(Length)`, and refuses it before unlocking the vault or asking
