@@ -59,6 +59,20 @@
   `rbw search` and every lookup by name or address (`rbw get NAME` and the
   like) fail: it is left out of the search, with one warning for the entry
   on stderr.
+* A value in a format `rbw` can't decrypt, such as the AES-CBC format
+  without a MAC (cipher string type 0) of very old accounts, in any entry,
+  no longer makes `rbw list`, `rbw search`, `rbw item list` and every
+  lookup by name or address (`rbw get NAME` and the like) fail with
+  `unsupported`. An entry that they can't read for it (its name, or a value
+  that `rbw item list` shows) is left out, with one warning for the entry
+  on stderr and how to fix it once. A lookup by name that the entry might
+  be meant by fails instead, naming its id, rather than act on another
+  entry: with an unreadable `GitHub` and a `GitHub Enterprise`,
+  `rbw remove GitHub` removes nothing. A folder name in that format leaves
+  its entries in a folder `rbw` doesn't know, and a lookup with `--folder`
+  that one of them matches by name fails rather than guess. The entry is
+  still read by its id, and fails with `unsupported` where the command
+  needs the value, as for any value that doesn't decrypt.
 * `rbw get --full` shows the custom fields of secure notes, cards and
   identities, as it did for logins and SSH keys. A linked field says which
   value of the entry it shows, as `(linked to password)`, instead of an
@@ -92,19 +106,6 @@
   of `Encoding(Length)`, and refuses it before unlocking the vault or asking
   for confirmation. An entry whose private key can't be read no longer
   stops the agent from signing with another entry that has the same key.
-* One entry with a value in a format `rbw` can't decrypt, such as the
-  AES-CBC format without a MAC (cipher string type 0) of very old accounts,
-  made `rbw list`, `rbw search`, `rbw item list` and every lookup by name or
-  address (`rbw get NAME` and the like) fail with `unsupported`, whatever
-  entry was asked for. That entry is now left out of them, with one warning
-  on stderr, and the rest of the vault reads. A lookup by name that it
-  might be meant by fails instead, naming its id, rather than act on
-  another entry: with an unreadable `GitHub` and a `GitHub Enterprise`,
-  `rbw remove GitHub` removes nothing. A folder name in such a format leaves
-  its entries in a folder `rbw` doesn't know, and a lookup with `--folder`
-  that one of them matches by name fails rather than guess. The entry is
-  still read by its id, and fails with `unsupported` where it needs the
-  value, as for any value that doesn't decrypt.
 
 ## [1.21.0] - 2026-12-19
 

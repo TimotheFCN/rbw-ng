@@ -397,7 +397,8 @@ or `ALL_PROXY` names, in upper or lower case, except to the hosts that
 (`socks5://`) makes every request fail.
 
 The agent logs in and syncs, with the variables it had when it started,
-while `rbw` makes the changes to entries and folders with its own. After a
+while `rbw` makes the changes to entries and folders, and fetches icons
+(`rbw icon`), with its own. After a
 change of proxy, run `rbw stop-agent`, which locks the vault, so that the
 next command starts an agent with the new variables. An agent that runs as
 a service (`rbw ssh-agent install`) takes them from the service manager
