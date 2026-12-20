@@ -122,8 +122,10 @@ enum Opt {
     #[command(
         about = "Show whether rbw is logged in and unlocked",
         long_about = "Show whether rbw is logged in and unlocked\n\n\
-            Prints unauthenticated, locked or unlocked, or with --json an \
-            object with status, serverUrl, userEmail, lastSync and touchId."
+            Prints unauthenticated, locked or unlocked, and on stderr why \
+            the last sync failed if it did; or with --json an object with \
+            status, serverUrl, userEmail, lastSync, touchId and syncError, \
+            why the last sync failed or null."
     )]
     Status {
         #[arg(long, help = "Display output as JSON")]
@@ -539,8 +541,8 @@ enum Opt {
             Prints each profile's name, the RBW_PROFILE that selects it, and \
             its email, or with --json an array of objects with profile \
             (null for the default profile), userEmail and serverUrl. With \
-            --status, each object also has status, lastSync and touchId, as \
-            rbw status --json prints them."
+            --status, each object also has status, lastSync, touchId and \
+            syncError, as rbw status --json prints them."
     )]
     Profiles {
         #[arg(long, help = "Display output as JSON")]

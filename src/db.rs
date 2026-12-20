@@ -667,6 +667,13 @@ pub struct Db {
     // when the agent last synced, as RFC 3339
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync: Option<String>,
+    // why the agent's most recent sync failed, until one succeeds
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "SyncError::lenient"
+    )]
+    pub sync_error: Option<SyncError>,
     // the agent's MAC of which values need the master password again, as
     // it learned them from the server, so that an agent started later can
     // trust the entries' reprompt flags without syncing first. rbw-ng
@@ -709,6 +716,136 @@ pub struct DbMeta {
     pub protected_key: Option<String>,
     #[serde(default)]
     pub last_sync: Option<String>,
+    #[serde(default, deserialize_with = "SyncError::lenient")]
+    pub sync_error: Option<SyncError>,
+}
+
+// Why the agent's most recent sync failed: a background sync, one a
+// notification from the server started, rbw sync or the sync after a
+// write. The sync that next succeeds clears it. rbw status shows it, so
+// that a vault that quietly stopped syncing says why.
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq,
+)]
+pub struct SyncError {
+    // the error's code as RBW_ERROR_FORMAT=json prints it, such as
+    // {"code":"network"} or {"code":"server","status":502}; kept as JSON
+    // so that a code from a newer version doesn't keep the db from loading
+    #[serde(flatten)]
+    pub code: serde_json::Map<String, serde_json::Value>,
+    // for people, without secrets (see redact)
+    pub message: String,
+    // when the sync failed, as RFC 3339
+    pub at: String,
+}
+
+impl SyncError {
+    // The longest message kept, in bytes: an error can quote a server's
+    // answer.
+    const MAX_MESSAGE: usize = 1024;
+
+    // `secrets` are values the message must not show, such as the login's
+    // tokens.
+    pub fn new(
+        error: &anyhow::Error,
+        secrets: &[&str],
+        at: std::time::SystemTime,
+    ) -> Self {
+        let code = match serde_json::to_value(crate::error::code(error)) {
+            Ok(serde_json::Value::Object(code)) => code,
+            _ => serde_json::Map::from_iter([(
+                "code".to_string(),
+                serde_json::Value::from("other"),
+            )]),
+        };
+        let mut message = redact(&format!("{error:#}"), secrets);
+        if message.len() > Self::MAX_MESSAGE {
+            let mut end = Self::MAX_MESSAGE;
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            message.truncate(end);
+            message.push('…');
+        }
+        Self {
+            code,
+            message,
+            at: crate::api::format_rfc3339(at),
+        }
+    }
+
+    // The code alone, such as network.
+    pub fn code(&self) -> &str {
+        self.code
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("other")
+    }
+
+    // A sync error that doesn't read, as from a newer version that keeps
+    // it differently, is no reason to fail to load the db.
+    fn lenient<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value: Option<serde_json::Value> =
+            serde::Deserialize::deserialize(deserializer)?;
+        Ok(value
+            .and_then(|value| serde_json::from_value::<Self>(value).ok())
+            .filter(|error| {
+                error
+                    .code
+                    .get("code")
+                    .is_some_and(serde_json::Value::is_string)
+            }))
+    }
+}
+
+// A message without the given secrets, and with the addresses in it cut
+// down to their scheme, host, port and path: the credentials, query or
+// fragment of an address can carry a token. An address runs up to the next
+// whitespace, so that no character it may hold unencoded ends it early.
+// Nothing is kept from its first ? or #, nor before the last @ ahead of
+// them; an @ after them leaves it unclear where the credentials end, and
+// an address with one, or that doesn't parse, is left out whole.
+fn redact(message: &str, secrets: &[&str]) -> String {
+    let mut message = message.to_string();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        message = message.replace(secret, "[redacted]");
+    }
+    let scheme_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let mut redacted = String::with_capacity(message.len());
+    let mut rest = message.as_str();
+    while let Some(sep) = rest.find("://") {
+        let start = rest[..sep]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !scheme_char(c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let end = rest[sep..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |i| sep + i);
+        redacted.push_str(&rest[..sep]);
+        redacted.push_str("://");
+        let after = &rest[sep + 3..end];
+        let (kept, cut) =
+            after.split_at(after.find(['?', '#']).unwrap_or(after.len()));
+        let kept = kept.rsplit('@').next().unwrap_or_default();
+        let parses =
+            url::Url::parse(&format!("{}://{kept}", &rest[start..sep]))
+                .is_ok();
+        if start < sep && !cut.contains('@') && parses {
+            redacted.push_str(kept);
+        } else {
+            redacted.push_str("[redacted]");
+        }
+        rest = &rest[end..];
+    }
+    redacted.push_str(rest);
+    redacted
 }
 
 impl DbMeta {
@@ -960,6 +1097,160 @@ mod tests {
             missing(&mut meta);
             assert!(meta.needs_login());
         }
+    }
+
+    fn sync_error(error: &anyhow::Error, secrets: &[&str]) -> SyncError {
+        SyncError::new(
+            error,
+            secrets,
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_798_797_600),
+        )
+    }
+
+    #[test]
+    fn a_sync_error_is_kept_with_its_code() {
+        let error = sync_error(
+            &anyhow::Error::new(crate::error::Error::RequestFailed {
+                status: 502,
+            })
+            .context("failed to sync database from server"),
+            &[],
+        );
+        assert_eq!(error.code(), "server");
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            r#"{"code":"server","status":502,"message":"failed to sync database from server: api request returned error: 502","at":"2027-01-01T10:00:00Z"}"#
+        );
+        let error = sync_error(&anyhow::anyhow!("oops"), &[]);
+        assert_eq!(error.code(), "other");
+        let error = sync_error(
+            &crate::error::coded(
+                crate::protocol::ErrorCode::Network,
+                "the server can't be reached",
+            ),
+            &[],
+        );
+        assert_eq!(error.code(), "network");
+
+        let mut db = Db::new();
+        db.last_sync = Some("2026-11-26T10:00:00Z".to_string());
+        db.sync_error = Some(error.clone());
+        let json = serde_json::to_string(&db).unwrap();
+        let back: Db = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.sync_error.as_ref(), Some(&error));
+        let meta: DbMeta = serde_json::from_str(&json).unwrap();
+        assert_eq!(meta.sync_error.as_ref(), Some(&error));
+
+        // a sync that succeeds clears it, and the db then has none
+        db.sync_error = None;
+        let json = serde_json::to_string(&db).unwrap();
+        assert!(!json.contains("sync_error"), "{json}");
+        let meta: DbMeta = serde_json::from_str(&json).unwrap();
+        assert_eq!(meta.sync_error, None);
+    }
+
+    #[test]
+    fn a_sync_error_that_doesnt_read_leaves_the_db_loading() {
+        for sync_error in [
+            "null",
+            r#""network""#,
+            r#"{"code":"network"}"#,
+            r#"{"message":"m","at":"t"}"#,
+            r#"{"message":"m","at":"t","code":7}"#,
+            r#"{"message":"m","at":"t","code":null}"#,
+        ] {
+            let json = format!(
+                r#"{{"access_token":null,"refresh_token":null,"kdf":null,
+                    "iterations":null,"memory":null,"parallelism":null,
+                    "protected_key":null,"protected_private_key":null,
+                    "protected_org_keys":{{}},"user_id":null,"entries":[],
+                    "sync_error":{sync_error}}}"#
+            );
+            let db: Db = serde_json::from_str(&json).unwrap();
+            let meta: DbMeta = serde_json::from_str(&json).unwrap();
+            assert_eq!(db.sync_error, None, "{sync_error}");
+            assert_eq!(meta.sync_error, None, "{sync_error}");
+        }
+        // a code from a newer version
+        let db: Db = serde_json::from_str(
+            r#"{"access_token":null,"refresh_token":null,"kdf":null,
+                "iterations":null,"memory":null,"parallelism":null,
+                "protected_key":null,"protected_private_key":null,
+                "protected_org_keys":{},"user_id":null,"entries":[],
+                "sync_error":{"code":"brand_new","detail":1,
+                    "message":"m","at":"2027-01-01T10:00:00Z"}}"#,
+        )
+        .unwrap();
+        let error = db.sync_error.unwrap();
+        assert_eq!(error.code(), "brand_new");
+        assert_eq!(error.code.get("detail"), Some(&serde_json::json!(1)));
+    }
+
+    #[test]
+    fn a_sync_error_shows_no_secrets() {
+        let error = sync_error(
+            &anyhow::anyhow!(
+                "error sending request for url \
+                 (https://user:hunter2@vault.example.com/api/sync?token=t0k#f): \
+                 refused with access-token-value"
+            ),
+            &["access-token-value", ""],
+        );
+        assert_eq!(
+            error.message,
+            "error sending request for url \
+             (https://vault.example.com/api/sync refused with [redacted]"
+        );
+        assert_eq!(
+            redact("wss://h/hub?access_token=x and ws://h:1/ \"x\"", &[]),
+            "wss://h/hub and ws://h:1/ \"x\""
+        );
+        assert_eq!(
+            redact("not a url: ://x", &[]),
+            "not a url: ://[redacted]"
+        );
+        assert_eq!(redact("http://[::1", &[]), "http://[redacted]");
+        assert_eq!(redact("é://x y", &[]), "é://[redacted] y");
+        // characters that an address can hold unencoded, and that would
+        // end it early if they ended it
+        assert_eq!(
+            redact("(https://user:pa)ss@vault.example.com/api/sync)", &[]),
+            "(https://vault.example.com/api/sync)"
+        );
+        assert_eq!(
+            redact("(https://user:pa'ss@vault.example.com/api/sync)", &[]),
+            "(https://vault.example.com/api/sync)"
+        );
+        assert_eq!(
+            redact("https://h/api/sync?t=ab)cd&e=f", &[]),
+            "https://h/api/sync"
+        );
+        assert_eq!(redact("https://u:p/w@h/a", &[]), "https://h/a");
+        // an @ past a ? or #: where the credentials end is unclear
+        assert_eq!(redact("https://u:1?w@h/", &[]), "https://[redacted]");
+        assert_eq!(
+            redact("https://h/a?mail=a@b.c x", &[]),
+            "https://[redacted] x"
+        );
+        // in a sentence
+        assert_eq!(
+            redact(
+                "failed for https://h/a?t=1, then (https://u:p@h/b): no",
+                &[]
+            ),
+            "failed for https://h/a then (https://h/b): no"
+        );
+        assert_eq!(
+            redact("url (http://127.0.0.1:8080/api/sync): refused", &[]),
+            "url (http://127.0.0.1:8080/api/sync): refused"
+        );
+
+        let long = sync_error(&anyhow::anyhow!("é".repeat(1000)), &[]);
+        assert!(
+            long.message.len() <= SyncError::MAX_MESSAGE + '…'.len_utf8()
+        );
+        assert!(long.message.ends_with('…'));
     }
 
     #[test]
