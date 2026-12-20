@@ -526,7 +526,7 @@ These aren't supported yet:
 * moving an entry into or out of an organization;
 * saving passkeys (`login.fido2Credentials`).
 
-### Finding entries by name
+### `rbw get`, `rbw list` and `rbw search`
 
 The commands meant for people find entries by name, by address or by id:
 `rbw get`, `rbw code`, `rbw history`, `rbw edit` and `rbw remove` take a
@@ -547,6 +547,29 @@ matches, rather than going on to a live entry that matches less closely:
 with an archived `foo` and a live `foobar`, `rbw get foo`, `rbw edit foo`
 and `rbw remove foo` fail instead of acting on `foobar`. The error's code
 stays `other`, as for any name that finds no entry.
+
+`rbw get` and `rbw code` fail, with status 1, when a value they were asked
+to print doesn't decrypt, instead of printing nothing or an empty line. That
+is the value `rbw get NAME` prints (a login's password, a card's number, an
+identity's name, a note's text, an SSH key's public key), the field of
+`--field`, a login's TOTP secret for `rbw code`, the names of the custom
+fields for `--list-fields`, every value that `--full` prints (all but the
+folder name, the password history and an SSH key's private key), and every
+value for `--raw`. The error names the value and keeps the code of the
+failure, such as `unsupported` for a value encrypted in a way `rbw` doesn't
+decrypt, or `other`; nothing is printed on stdout or copied to the
+clipboard. A value of the entry that doesn't decrypt but isn't printed only
+gets a warning on stderr. `rbw history` fails the same way when the password
+history doesn't decrypt, `rbw edit` when what it edits doesn't (the password
+and notes in the editor, or the field of `--field`), and `rbw remove` only
+warns. A value that the entry doesn't have is no failure: `rbw get` prints
+nothing, says so on stderr and exits 0, and an empty value prints an empty
+line.
+
+`rbw list`, `rbw search` and the lookup by name or address go on past a
+username, an address, notes or a custom field that doesn't decrypt: it is
+left out, so it matches nothing, with a warning on stderr. A name or a
+folder name that doesn't decrypt, in any entry, fails these commands.
 
 ### Entries that ask for the master password again
 

@@ -354,9 +354,269 @@ struct DecryptedCipher {
     fields: Vec<DecryptedField>,
     notes: Option<String>,
     history: Vec<DecryptedHistoryEntry>,
+    // the values that failed to decrypt, which are None or left out above
+    #[serde(skip)]
+    failed: Vec<Undecrypted>,
+}
+
+// The values that make up an identity's name, as `rbw get` shows it.
+const IDENTITY_NAME: [Field; 4] = [
+    Field::Title,
+    Field::FirstName,
+    Field::MiddleName,
+    Field::LastName,
+];
+
+// A value of an entry that the agent didn't decrypt, other than a closed
+// one (see is_closed). A command that outputs it fails with this error,
+// rather than printing nothing or an empty value as if the entry didn't
+// have it; one that doesn't output it goes on.
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
+struct Undecrypted {
+    value: EntryValue,
+    code: rbw::protocol::ErrorCode,
+    error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EntryValue {
+    Field(Field),
+    // the name of the custom field at this place in DecryptedCipher.fields
+    CustomName(usize),
+    // the value of that custom field, and its name if that decrypted
+    Custom(usize, Option<String>),
+    History,
+    Folder,
+}
+
+impl Undecrypted {
+    fn message(&self, desc: Option<&str>) -> String {
+        let of = desc.map_or_else(String::new, |desc| {
+            format!(" of '{}'", in_error(desc))
+        });
+        format!(
+            "the {}{of} couldn't be decrypted: {}",
+            self.value, self.error
+        )
+    }
+}
+
+impl std::fmt::Display for EntryValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Field(field) => write!(f, "{field}"),
+            Self::CustomName(i) => {
+                write!(f, "name of custom field {}", i + 1)
+            }
+            Self::Custom(_, Some(name)) => {
+                write!(f, "custom field '{}'", in_error(name))
+            }
+            Self::Custom(i, None) => write!(f, "custom field {}", i + 1),
+            Self::History => write!(f, "password history"),
+            Self::Folder => write!(f, "folder name"),
+        }
+    }
+}
+
+// Collects the values of an entry that fail to decrypt, for
+// DecryptedCipher.failed.
+#[derive(Default)]
+struct Failures(std::cell::RefCell<Vec<Undecrypted>>);
+
+impl Failures {
+    // The value, or None after keeping why it failed. A closed value is
+    // left out without a failure.
+    fn record<T>(
+        &self,
+        value: EntryValue,
+        result: anyhow::Result<T>,
+    ) -> Option<T> {
+        result
+            .inspect_err(|e| {
+                if !is_closed(e) {
+                    self.0.borrow_mut().push(Undecrypted {
+                        value,
+                        code: rbw::error::code(e),
+                        error: e.root_cause().to_string(),
+                    });
+                }
+            })
+            .ok()
+    }
+
+    // decrypt_field, keeping the failure.
+    fn field(
+        &self,
+        name: Field,
+        field: Option<&str>,
+        entry_key: Option<&str>,
+        org_id: Option<&str>,
+        decryptor: &dyn EntryDecryptor,
+    ) -> Option<String> {
+        field.and_then(|field| {
+            self.record(
+                EntryValue::Field(name),
+                decryptor.decrypt(field, entry_key, org_id),
+            )
+        })
+    }
 }
 
 impl DecryptedCipher {
+    // What a command does with the values that didn't decrypt, once it
+    // knows which it needs: it fails with the first one that `wanted` picks,
+    // under that failure's error code, and only warns about the others.
+    fn require(
+        &self,
+        desc: &str,
+        wanted: impl Fn(&EntryValue) -> bool,
+    ) -> anyhow::Result<()> {
+        for failed in self.failed.iter().filter(|f| !wanted(&f.value)) {
+            log::warn!("{}", failed.message(Some(desc)));
+        }
+        self.check(Some(desc), wanted)
+    }
+
+    // The failure of require, without the warnings. Without desc, the
+    // error doesn't name the entry.
+    fn check(
+        &self,
+        desc: Option<&str>,
+        wanted: impl Fn(&EntryValue) -> bool,
+    ) -> anyhow::Result<()> {
+        self.failed
+            .iter()
+            .find(|failed| wanted(&failed.value))
+            .map_or(Ok(()), |failed| {
+                Err(rbw::error::coded(
+                    failed.code.clone(),
+                    failed.message(desc),
+                ))
+            })
+    }
+
+    // Every value: what `rbw get --raw` prints.
+    fn require_all(&self, desc: &str) -> anyhow::Result<()> {
+        self.require(desc, |_| true)
+    }
+
+    // The values display_long prints, for `rbw get --full`: not the folder
+    // name, the password history or an SSH key's private key.
+    fn require_full(&self, desc: &str) -> anyhow::Result<()> {
+        let custom_fields = matches!(
+            self.data,
+            DecryptedData::Login { .. } | DecryptedData::SshKey { .. }
+        );
+        self.require(desc, |value| match value {
+            EntryValue::Folder
+            | EntryValue::History
+            | EntryValue::Field(Field::PrivateKey) => false,
+            EntryValue::CustomName(_) | EntryValue::Custom(..) => {
+                custom_fields
+            }
+            EntryValue::Field(_) => true,
+        })
+    }
+
+    // The values display_short prints.
+    fn require_short(&self, desc: &str) -> anyhow::Result<()> {
+        let fields = self.short_fields();
+        self.require(desc, |value| {
+            matches!(value, EntryValue::Field(field) if fields.contains(field))
+        })
+    }
+
+    fn short_fields(&self) -> Vec<Field> {
+        match &self.data {
+            DecryptedData::Login { .. } => vec![Field::Password],
+            DecryptedData::Card { .. } => vec![Field::CardNumber],
+            DecryptedData::Identity { .. } => IDENTITY_NAME.to_vec(),
+            DecryptedData::SecureNote => vec![Field::Notes],
+            DecryptedData::SshKey { .. } => vec![Field::PublicKey],
+        }
+    }
+
+    // The values display_field prints for `field`.
+    fn require_field(&self, desc: &str, field: &str) -> anyhow::Result<()> {
+        let field = field.to_lowercase();
+        if let Some(fields) = self.builtin_fields(&field) {
+            return self.require(desc, |value| {
+                matches!(value, EntryValue::Field(f) if fields.contains(f))
+            });
+        }
+        // display_field prints the first custom field whose name holds
+        // `field`; one whose name didn't decrypt before it may be that one
+        let found = self.fields.iter().position(|f| {
+            f.name
+                .as_ref()
+                .is_some_and(|name| name.to_lowercase().contains(&field))
+        });
+        let before = found.unwrap_or(self.fields.len());
+        self.require(desc, |value| match value {
+            EntryValue::CustomName(i) => *i < before,
+            EntryValue::Custom(i, _) => Some(*i) == found,
+            _ => false,
+        })
+    }
+
+    // The names `rbw get --list-fields` prints: those of the custom fields.
+    fn require_names(&self, desc: &str) -> anyhow::Result<()> {
+        self.require(desc, |value| matches!(value, EntryValue::CustomName(_)))
+    }
+
+    // The built-in values that display_field prints for a lower-case
+    // field name, or None when it looks for a custom field. Keep it in step
+    // with display_field.
+    fn builtin_fields(&self, field: &str) -> Option<Vec<Field>> {
+        let field: Field = field.parse().ok()?;
+        Some(match (&self.data, field) {
+            (_, Field::Notes) => vec![Field::Notes],
+            (
+                DecryptedData::Login { .. },
+                Field::Password | Field::Username | Field::Totp | Field::Uris,
+            )
+            | (
+                DecryptedData::Card { .. },
+                Field::CardNumber
+                | Field::ExpMonth
+                | Field::ExpYear
+                | Field::Cvv
+                | Field::Brand,
+            )
+            | (
+                DecryptedData::Identity { .. },
+                Field::Email
+                | Field::City
+                | Field::State
+                | Field::PostalCode
+                | Field::Country
+                | Field::Phone
+                | Field::Ssn
+                | Field::License
+                | Field::Passport
+                | Field::Username,
+            )
+            | (
+                DecryptedData::SshKey { .. },
+                Field::Fingerprint | Field::PublicKey | Field::PrivateKey,
+            ) => vec![field],
+            (DecryptedData::Card { .. }, Field::Expiration) => {
+                vec![Field::ExpMonth, Field::ExpYear]
+            }
+            (DecryptedData::Card { .. }, Field::Name | Field::Cardholder) => {
+                vec![Field::Cardholder]
+            }
+            (DecryptedData::Identity { .. }, Field::Name) => {
+                IDENTITY_NAME.to_vec()
+            }
+            (DecryptedData::Identity { .. }, Field::Address) => {
+                vec![Field::Address1, Field::Address2, Field::Address3]
+            }
+            _ => return None,
+        })
+    }
+
     fn display_short(&self, desc: &str, out: &mut Output) -> bool {
         // desc names the entry the person asked for, which may have come
         // back from a list in a pipe, so it can hold control characters
@@ -1602,6 +1862,19 @@ pub fn get(
     } else {
         decrypt_cipher_batched(&entry)?
     };
+    // a value asked for that didn't decrypt fails the command before it
+    // prints or copies anything
+    if list_fields {
+        decrypted.require_names(&desc)?;
+    } else if raw {
+        decrypted.require_all(&desc)?;
+    } else if full {
+        decrypted.require_full(&desc)?;
+    } else if let Some(field) = field {
+        decrypted.require_field(&desc, field)?;
+    } else {
+        decrypted.require_short(&desc)?;
+    }
     if list_fields {
         decrypted.display_fields_list();
     } else if raw {
@@ -1781,6 +2054,8 @@ pub fn code(
     let scope = scope(&db, org, collection, ignore_case)?;
     let (_, decrypted) =
         find_entry(&db, needle, user, folder, &scope, ignore_case, &desc)?;
+    decrypted
+        .require(&desc, |value| *value == EntryValue::Field(Field::Totp))?;
 
     if let DecryptedData::Login { totp, .. } = decrypted.data {
         if let Some(totp) = totp {
@@ -2225,6 +2500,7 @@ pub fn edit(
     }
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
+    decrypted.require(&desc, |value| edit_reads(&decrypted, field, value))?;
     // before the editor opens, so that what the person types isn't lost
     crate::items::check_writable(&entry)?;
     require_revision_date(entry.revision_date.as_deref())?;
@@ -2254,6 +2530,33 @@ pub fn edit(
             )),
         },
         Err(err) => Err(err),
+    }
+}
+
+// Whether `rbw edit` reads this value of the entry, to edit `field` or,
+// without one, the password and notes in the editor. What it reads must
+// have decrypted, so that a value that didn't can't be saved as emptied.
+fn edit_reads(
+    decrypted: &DecryptedCipher,
+    field: Option<&str>,
+    value: &EntryValue,
+) -> bool {
+    let Some(field) = field else {
+        return matches!(
+            value,
+            EntryValue::Field(Field::Password | Field::Notes)
+        );
+    };
+    match (field_target(field, &decrypted.data), value) {
+        (FieldTarget::Builtin(target), EntryValue::Field(read)) => {
+            target == *read
+        }
+        // as find_custom_field matches names
+        (FieldTarget::Custom, EntryValue::CustomName(_)) => true,
+        (FieldTarget::Custom, EntryValue::Custom(_, Some(name))) => {
+            name == field || name.to_lowercase() == field.to_lowercase()
+        }
+        _ => false,
     }
 }
 
@@ -2897,6 +3200,10 @@ fn edit_field(
     let parsed = match field_target(field, &decrypted.data) {
         FieldTarget::Builtin(parsed) => parsed,
         FieldTarget::Custom => {
+            // a name that didn't decrypt could be the one asked for
+            decrypted.check(None, |value| {
+                matches!(value, EntryValue::CustomName(_))
+            })?;
             // match decrypted names; indices line up with entry.fields
             let names: Vec<Option<&str>> =
                 decrypted.fields.iter().map(|f| f.name.as_deref()).collect();
@@ -3177,8 +3484,10 @@ pub fn remove(
     );
 
     let scope = scope(&db, org, collection, ignore_case)?;
-    let (entry, _) =
+    let (entry, decrypted) =
         find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
+    // nothing of the entry needs to be read to remove it
+    decrypted.require(&desc, |_| false)?;
     crate::items::check_writable(&entry)?;
 
     let written =
@@ -3209,6 +3518,7 @@ pub fn history(
     let scope = scope(&db, org, collection, ignore_case)?;
     let (_, decrypted) =
         find_entry(&db, name, username, folder, &scope, ignore_case, &desc)?;
+    decrypted.require(&desc, |value| *value == EntryValue::History)?;
     let mut stdout = std::io::stdout();
     let mut out = Output::new(&mut stdout, stdout_is_terminal(), false);
     for history in decrypted.history {
@@ -4170,6 +4480,9 @@ fn decrypt_search_cipher(
     } else {
         vec![]
     };
+    // a custom field that doesn't decrypt can't match, and doesn't stop
+    // the search; the person hears of it once for the entry
+    let mut unreadable = None;
     let fields = entry
         .fields
         .iter()
@@ -4181,14 +4494,22 @@ fn decrypt_search_cipher(
                 field.value.as_ref()
             }
         })
-        .map(|value| {
-            decryptor.decrypt(
-                value,
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            )
+        .filter_map(|value| {
+            decryptor
+                .decrypt(value, entry.key.as_deref(), entry.org_id.as_deref())
+                .inspect_err(|e| {
+                    unreadable.get_or_insert_with(|| format!("{e:#}"));
+                })
+                .ok()
         })
-        .collect::<anyhow::Result<_>>()?;
+        .collect();
+    if let Some(e) = unreadable {
+        log::warn!(
+            "failed to decrypt a custom field of '{}', which searches \
+             leave out: {e}",
+            in_error(&name)
+        );
+    }
     let notes = match notes {
         Ok(notes) => notes,
         Err(e) => {
@@ -4221,89 +4542,69 @@ fn decrypt_cipher(
     entry: &rbw::db::Entry,
     decryptor: &dyn EntryDecryptor,
 ) -> anyhow::Result<DecryptedCipher> {
+    // a value that fails to decrypt is left out, and kept in failed for
+    // the command to decide whether it needed it
+    let failed = Failures::default();
+    let decrypt = |cipherstring: &str| {
+        decryptor.decrypt(
+            cipherstring,
+            entry.key.as_deref(),
+            entry.org_id.as_deref(),
+        )
+    };
     // folder name should always be decrypted with the local key because
     // folders are local to a specific user's vault, not the organization
-    let folder = entry
-        .folder
-        .as_ref()
-        .map(|folder| decryptor.decrypt(folder, None, None))
-        .transpose();
-    let folder = match folder {
-        Ok(folder) => folder,
-        Err(e) => {
-            log::warn!("failed to decrypt folder name: {e}");
-            None
-        }
-    };
+    let folder = entry.folder.as_ref().and_then(|folder| {
+        failed
+            .record(EntryValue::Folder, decryptor.decrypt(folder, None, None))
+    });
     // the custom fields and password history of an entry with master
-    // password reprompt stay closed without the password, and are left out
-    let fields = entry
-        .fields
-        .iter()
-        .map(|field| {
-            Ok(DecryptedField {
-                name: field
-                    .name
-                    .as_ref()
-                    .map(|name| {
-                        decryptor.decrypt(
-                            name,
-                            entry.key.as_deref(),
-                            entry.org_id.as_deref(),
-                        )
-                    })
-                    .transpose()?,
-                value: field
-                    .value
-                    .as_ref()
-                    .map(|value| {
-                        decryptor.decrypt(
-                            value,
-                            entry.key.as_deref(),
-                            entry.org_id.as_deref(),
-                        )
-                    })
-                    .transpose()?,
-                ty: field.ty,
-            })
-        })
-        .filter(|field| !field.as_ref().is_err_and(is_closed))
-        .collect::<anyhow::Result<_>>()?;
-    let notes = entry
-        .notes
-        .as_ref()
-        .map(|notes| {
-            decryptor.decrypt(
-                notes,
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            )
-        })
-        .transpose();
-    let notes = match notes {
-        Ok(notes) => notes,
-        Err(e) => {
-            if !is_closed(&e) {
-                log::warn!("failed to decrypt notes: {e}");
-            }
-            None
+    // password reprompt stay closed without the password, and are left out.
+    // a custom field that fails otherwise keeps its place, with what of it
+    // decrypted, so that the fields still line up with entry.fields
+    let mut fields = vec![];
+    for field in &entry.fields {
+        let name = field.name.as_deref().map(decrypt).transpose();
+        let value = field.value.as_deref().map(decrypt).transpose();
+        if name.as_ref().is_err_and(is_closed)
+            || value.as_ref().is_err_and(is_closed)
+        {
+            continue;
         }
-    };
+        let i = fields.len();
+        let name = failed.record(EntryValue::CustomName(i), name).flatten();
+        let value = failed
+            .record(EntryValue::Custom(i, name.clone()), value)
+            .flatten();
+        fields.push(DecryptedField {
+            name,
+            value,
+            ty: field.ty,
+        });
+    }
+    let notes = failed.field(
+        Field::Notes,
+        entry.notes.as_deref(),
+        entry.key.as_deref(),
+        entry.org_id.as_deref(),
+        decryptor,
+    );
     let history = entry
         .history
         .iter()
-        .map(|history_entry| {
-            Ok(DecryptedHistoryEntry {
-                last_used_date: history_entry.last_used_date.clone(),
-                password: decryptor.decrypt(
-                    &history_entry.password,
-                    entry.key.as_deref(),
-                    entry.org_id.as_deref(),
-                )?,
-            })
+        .filter_map(|history_entry| {
+            let password = decrypt(&history_entry.password);
+            if password.as_ref().is_err_and(is_closed) {
+                return None;
+            }
+            failed
+                .record(EntryValue::History, password)
+                .map(|password| DecryptedHistoryEntry {
+                    last_used_date: history_entry.last_used_date.clone(),
+                    password,
+                })
         })
-        .filter(|history| !history.as_ref().is_err_and(is_closed))
-        .collect::<anyhow::Result<_>>()?;
+        .collect();
 
     let data = match &entry.data {
         rbw::db::EntryData::Login {
@@ -4312,21 +4613,21 @@ fn decrypt_cipher(
             totp,
             uris,
         } => DecryptedData::Login {
-            username: decrypt_field(
+            username: failed.field(
                 Field::Username,
                 username.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            password: decrypt_field(
+            password: failed.field(
                 Field::Password,
                 password.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            totp: decrypt_field(
+            totp: failed.field(
                 Field::Totp,
                 totp.as_deref(),
                 entry.key.as_deref(),
@@ -4336,17 +4637,18 @@ fn decrypt_cipher(
             uris: uris
                 .iter()
                 .map(|s| {
-                    decrypt_field(
-                        Field::Uris,
-                        Some(&s.uri),
-                        entry.key.as_deref(),
-                        entry.org_id.as_deref(),
-                        decryptor,
-                    )
-                    .map(|uri| DecryptedUri {
-                        uri,
-                        match_type: s.match_type,
-                    })
+                    failed
+                        .field(
+                            Field::Uris,
+                            Some(&s.uri),
+                            entry.key.as_deref(),
+                            entry.org_id.as_deref(),
+                            decryptor,
+                        )
+                        .map(|uri| DecryptedUri {
+                            uri,
+                            match_type: s.match_type,
+                        })
                 })
                 .collect(),
         },
@@ -4358,42 +4660,42 @@ fn decrypt_cipher(
             exp_year,
             code,
         } => DecryptedData::Card {
-            cardholder_name: decrypt_field(
+            cardholder_name: failed.field(
                 Field::Cardholder,
                 cardholder_name.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            number: decrypt_field(
+            number: failed.field(
                 Field::CardNumber,
                 number.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            brand: decrypt_field(
+            brand: failed.field(
                 Field::Brand,
                 brand.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            exp_month: decrypt_field(
+            exp_month: failed.field(
                 Field::ExpMonth,
                 exp_month.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            exp_year: decrypt_field(
+            exp_year: failed.field(
                 Field::ExpYear,
                 exp_year.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            code: decrypt_field(
+            code: failed.field(
                 Field::Cvv,
                 code.as_deref(),
                 entry.key.as_deref(),
@@ -4420,119 +4722,119 @@ fn decrypt_cipher(
             passport_number,
             username,
         } => DecryptedData::Identity {
-            title: decrypt_field(
+            title: failed.field(
                 Field::Title,
                 title.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            first_name: decrypt_field(
+            first_name: failed.field(
                 Field::FirstName,
                 first_name.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            middle_name: decrypt_field(
+            middle_name: failed.field(
                 Field::MiddleName,
                 middle_name.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            last_name: decrypt_field(
+            last_name: failed.field(
                 Field::LastName,
                 last_name.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            address1: decrypt_field(
+            address1: failed.field(
                 Field::Address1,
                 address1.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            address2: decrypt_field(
+            address2: failed.field(
                 Field::Address2,
                 address2.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            address3: decrypt_field(
+            address3: failed.field(
                 Field::Address3,
                 address3.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            city: decrypt_field(
+            city: failed.field(
                 Field::City,
                 city.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            state: decrypt_field(
+            state: failed.field(
                 Field::State,
                 state.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            postal_code: decrypt_field(
+            postal_code: failed.field(
                 Field::PostalCode,
                 postal_code.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            country: decrypt_field(
+            country: failed.field(
                 Field::Country,
                 country.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            phone: decrypt_field(
+            phone: failed.field(
                 Field::Phone,
                 phone.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            email: decrypt_field(
+            email: failed.field(
                 Field::Email,
                 email.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            ssn: decrypt_field(
+            ssn: failed.field(
                 Field::Ssn,
                 ssn.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            license_number: decrypt_field(
+            license_number: failed.field(
                 Field::License,
                 license_number.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            passport_number: decrypt_field(
+            passport_number: failed.field(
                 Field::Passport,
                 passport_number.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            username: decrypt_field(
+            username: failed.field(
                 Field::Username,
                 username.as_deref(),
                 entry.key.as_deref(),
@@ -4546,21 +4848,21 @@ fn decrypt_cipher(
             fingerprint,
             private_key,
         } => DecryptedData::SshKey {
-            public_key: decrypt_field(
+            public_key: failed.field(
                 Field::PublicKey,
                 public_key.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            fingerprint: decrypt_field(
+            fingerprint: failed.field(
                 Field::Fingerprint,
                 fingerprint.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
                 decryptor,
             ),
-            private_key: decrypt_field(
+            private_key: failed.field(
                 Field::PrivateKey,
                 private_key.as_deref(),
                 entry.key.as_deref(),
@@ -4582,6 +4884,7 @@ fn decrypt_cipher(
         fields,
         notes,
         history,
+        failed: failed.0.into_inner(),
     })
 }
 
@@ -4831,6 +5134,7 @@ mod test {
             }],
             notes: Some("first line\n\tsecond line".to_string()),
             history: vec![],
+            failed: vec![],
         }
     }
 
@@ -6849,7 +7153,8 @@ mod test {
     fn test_batch_decrypt_keeps_per_field_failure_handling() {
         let entries = vec![make_full_entry("a"), make_full_entry("b")];
 
-        // failures in optional fields only drop those fields, in this entry
+        // failures in fields only drop those fields, in this entry, and
+        // say which failed
         let decrypted = replay_with(
             &entries,
             |entry, decryptor| decrypt_cipher(entry, decryptor),
@@ -6878,20 +7183,67 @@ mod test {
         assert_eq!(totp, &None);
         // as before batching, one unreadable uri drops the whole list here
         assert!(uris.is_none());
+        let failed: Vec<_> = decrypted[0]
+            .failed
+            .iter()
+            .map(|f| f.value.clone())
+            .collect();
+        assert_eq!(
+            failed,
+            vec![
+                EntryValue::Folder,
+                EntryValue::Field(Field::Notes),
+                EntryValue::Field(Field::Password),
+                EntryValue::Field(Field::Totp),
+                EntryValue::Field(Field::Uris),
+            ]
+        );
         assert_eq!(decrypted[1].folder, Some("plain b folder".to_string()));
         assert_eq!(decrypted[1].notes, Some("plain b notes".to_string()));
+        assert_eq!(decrypted[1].failed, vec![]);
 
-        // the entry name, custom fields and history are required
-        for required in ["b name", "b hidden value", "b old password"] {
-            let err = replay_with(
-                &entries,
-                |entry, decryptor| decrypt_cipher(entry, decryptor),
-                |c| c == required,
-            )
-            .err()
-            .unwrap();
-            assert!(format!("{err:#}").contains(required), "{err:#}");
-        }
+        // custom fields and history too, and a custom field keeps its place
+        let decrypted = replay_with(
+            &entries,
+            |entry, decryptor| decrypt_cipher(entry, decryptor),
+            |c| {
+                ["b field name", "b hidden value", "b old password"]
+                    .contains(&c)
+            },
+        )
+        .unwrap();
+        let b = &decrypted[1];
+        assert_eq!(b.fields[0].name, None);
+        assert_eq!(
+            b.fields[0].value,
+            Some("plain b field value".to_string())
+        );
+        assert_eq!(b.fields[1].name, Some("plain b hidden name".to_string()));
+        assert_eq!(b.fields[1].value, None);
+        assert_eq!(b.history, vec![]);
+        let failed: Vec<_> =
+            b.failed.iter().map(|f| f.value.clone()).collect();
+        assert_eq!(
+            failed,
+            vec![
+                EntryValue::CustomName(0),
+                EntryValue::Custom(
+                    1,
+                    Some("plain b hidden name".to_string())
+                ),
+                EntryValue::History,
+            ]
+        );
+
+        // the entry name is required
+        let err = replay_with(
+            &entries,
+            |entry, decryptor| decrypt_cipher(entry, decryptor),
+            |c| c == "b name",
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains("b name"), "{err:#}");
 
         // list and search tolerate the same fields as before: user and uris
         // in both, and notes in search
@@ -7043,6 +7395,7 @@ mod test {
         .unwrap()
         .remove(0);
         assert_eq!(decrypted.folder, None);
+        assert_eq!(decrypted.failed.len(), 1);
         let DecryptedData::Login { password, .. } = decrypted.data else {
             panic!("not a login");
         };
@@ -7074,6 +7427,311 @@ mod test {
         assert_eq!(decrypted.notes, None);
         assert_eq!(decrypted.fields, vec![]);
         assert_eq!(decrypted.history, vec![]);
+        // closed values are left out, and aren't failures
+        assert_eq!(decrypted.failed, vec![]);
+        decrypted.require_all("a").unwrap();
+    }
+
+    // The entry as `rbw get` has it, when the agent fails the values for
+    // which fail is true, with that error code.
+    fn decrypted_with(
+        entry: &rbw::db::Entry,
+        fail: impl Fn(&str) -> bool,
+        code: Option<&rbw::protocol::ErrorCode>,
+    ) -> DecryptedCipher {
+        let entries = std::slice::from_ref(entry);
+        let items = record_batch(entries, &decrypt_whole_cipher);
+        let results = items
+            .iter()
+            .map(|item| {
+                if fail(&item.cipherstring) {
+                    Err(rbw::protocol::DecryptError {
+                        error: "invalid mac".to_string(),
+                        code: code.cloned(),
+                    })
+                } else {
+                    Ok(format!("plain {}", item.cipherstring))
+                }
+            })
+            .collect();
+        replay_batch(entries, &decrypt_whole_cipher, items, results)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn a_value_that_fails_to_decrypt_fails_the_command_that_prints_it() {
+        let entry = make_full_entry("a");
+        let failed = decrypted_with(
+            &entry,
+            |c| c == "a password",
+            Some(&rbw::protocol::ErrorCode::Unsupported),
+        );
+        // rbw get NAME, get --field password, --full and --raw
+        for result in [
+            failed.require_short("a"),
+            failed.require_field("a", "password"),
+            failed.require_field("a", "PASSWORD"),
+            failed.require_all("a"),
+        ] {
+            let err = result.unwrap_err();
+            // the code of the failure, and the field, in the message
+            assert_eq!(
+                rbw::error::code(&err),
+                rbw::protocol::ErrorCode::Unsupported
+            );
+            assert_eq!(
+                err.to_string(),
+                "the password of 'a' couldn't be decrypted: invalid mac"
+            );
+        }
+        // what else the entry has still reads
+        for field in ["username", "totp", "uris", "notes", "field name", "x"]
+        {
+            failed.require_field("a", field).unwrap();
+        }
+
+        // without a code from the agent, the failure is `other`
+        let failed = decrypted_with(&entry, |c| c == "a totp", None);
+        let err = failed
+            .require(&entry.id, |v| *v == EntryValue::Field(Field::Totp))
+            .unwrap_err();
+        assert_eq!(rbw::error::code(&err), rbw::protocol::ErrorCode::Other);
+        failed.require_short("a").unwrap();
+    }
+
+    #[test]
+    fn a_missing_or_empty_value_is_no_failure() {
+        // the entry doesn't have a password
+        let mut entry = make_full_entry("a");
+        let rbw::db::EntryData::Login { password, .. } = &mut entry.data
+        else {
+            panic!("not a login");
+        };
+        *password = None;
+        let missing = decrypted_with(&entry, |_| false, None);
+        missing.require_short("a").unwrap();
+        missing.require_all("a").unwrap();
+        let mut printed = vec![];
+        let mut out = Output::new(&mut printed, false, false);
+        assert!(!missing.display_short("a", &mut out));
+        assert_eq!(printed, b"");
+
+        // a password that is deliberately empty
+        let mut empty =
+            decrypted_with(&make_full_entry("a"), |_| false, None);
+        let DecryptedData::Login { password, .. } = &mut empty.data else {
+            panic!("not a login");
+        };
+        *password = Some(String::new());
+        empty.require_short("a").unwrap();
+        let mut printed = vec![];
+        let mut out = Output::new(&mut printed, false, false);
+        assert!(empty.display_short("a", &mut out));
+        assert_eq!(printed, b"\n");
+    }
+
+    #[test]
+    fn only_a_field_that_was_asked_for_has_to_decrypt() {
+        let entry = make_full_entry("a");
+        // the notes and the history: only get --field notes, --full and
+        // --raw, and rbw history, need them
+        let failed = decrypted_with(
+            &entry,
+            |c| c == "a notes" || c == "a old password",
+            None,
+        );
+        failed.require_short("a").unwrap();
+        failed.require_field("a", "username").unwrap();
+        let err = failed.require_field("a", "notes").unwrap_err();
+        assert!(err.to_string().contains("the notes of 'a'"), "{err}");
+        assert!(failed.require_all("a").is_err());
+        let err = failed
+            .require("a", |v| *v == EntryValue::History)
+            .unwrap_err();
+        assert!(err.to_string().contains("password history"), "{err}");
+
+        // the value of a custom field fails rbw get --field for that field
+        let failed = decrypted_with(&entry, |c| c == "a hidden value", None);
+        failed.require_short("a").unwrap();
+        failed.require_field("a", "field name").unwrap();
+        let err = failed.require_field("a", "hidden").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("custom field 'plain a hidden name' of 'a'"),
+            "{err}"
+        );
+
+        // a custom name that didn't decrypt fails a custom field that comes
+        // after it, which could have been that one, and not one before it
+        let failed = decrypted_with(&entry, |c| c == "a hidden name", None);
+        failed.require_field("a", "field name").unwrap();
+        let err = failed.require_field("a", "nothing").unwrap_err();
+        assert!(
+            err.to_string().contains("name of custom field 2 of 'a'"),
+            "{err}"
+        );
+        failed.require_short("a").unwrap();
+    }
+
+    #[test]
+    fn full_needs_what_it_prints_and_raw_needs_everything() {
+        let entry = make_full_entry("a");
+        // the folder name and the history aren't printed by --full
+        let failed = decrypted_with(
+            &entry,
+            |c| c == "a folder" || c == "a old password",
+            None,
+        );
+        failed.require_full("a").unwrap();
+        let err = failed.require_all("a").unwrap_err();
+        assert!(err.to_string().contains("folder name"), "{err}");
+        // a login's custom fields are
+        let failed = decrypted_with(&entry, |c| c == "a field value", None);
+        assert!(failed.require_full("a").is_err());
+        // an SSH key's private key isn't
+        let mut key = entry;
+        key.data = rbw::db::EntryData::SshKey {
+            private_key: Some("a private key".to_string()),
+            public_key: Some("a public key".to_string()),
+            fingerprint: None,
+        };
+        let failed = decrypted_with(&key, |c| c == "a private key", None);
+        failed.require_full("a").unwrap();
+        failed.require_field("a", "public_key").unwrap();
+        assert!(failed.require_field("a", "private_key").is_err());
+        assert!(failed.require_all("a").is_err());
+    }
+
+    #[test]
+    fn list_fields_needs_the_names_of_custom_fields() {
+        let entry = make_full_entry("a");
+        let failed = decrypted_with(&entry, |c| c == "a hidden name", None);
+        let err = failed.require_names("a").unwrap_err();
+        assert!(err.to_string().contains("name of custom field 2"), "{err}");
+        // but not their values or anything else
+        let failed = decrypted_with(
+            &entry,
+            |c| c == "a hidden value" || c == "a password",
+            None,
+        );
+        failed.require_names("a").unwrap();
+    }
+
+    #[test]
+    fn edit_reads_what_it_edits() {
+        let entry = make_full_entry("a");
+        let decrypted = decrypted_with(&entry, |_| false, None);
+        let reads = |field, value| edit_reads(&decrypted, field, &value);
+        let password = EntryValue::Field(Field::Password);
+        let notes = EntryValue::Field(Field::Notes);
+        let custom =
+            |name: &str| EntryValue::Custom(0, Some(name.to_string()));
+        assert!(reads(None, password.clone()));
+        assert!(reads(None, notes.clone()));
+        assert!(!reads(None, EntryValue::Field(Field::Username)));
+        assert!(!reads(None, custom("pin")));
+        assert!(reads(Some("password"), password.clone()));
+        assert!(!reads(Some("password"), notes));
+        assert!(reads(Some("pin"), EntryValue::CustomName(3)));
+        assert!(reads(Some("pin"), custom("PIN")));
+        assert!(!reads(Some("pin"), custom("pine")));
+        assert!(!reads(Some("pin"), password));
+        assert!(!reads(Some("pin"), EntryValue::Folder));
+
+        // edit_field's own check doesn't name the entry by its id
+        let failed = decrypted_with(&entry, |c| c == "a field name", None);
+        let err = failed
+            .check(None, |v| matches!(v, EntryValue::CustomName(_)))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the name of custom field 1 couldn't be decrypted: invalid mac"
+        );
+    }
+
+    #[test]
+    fn a_custom_field_that_doesnt_decrypt_doesnt_stop_a_search() {
+        let entries = vec![make_full_entry("a"), make_full_entry("b")];
+        let found = replay_with(
+            &entries,
+            |entry, decryptor| decrypt_search_cipher(entry, decryptor),
+            |c| c == "a field value",
+        )
+        .unwrap();
+        assert_eq!(found[0].fields, Vec::<String>::new());
+        assert_eq!(found[1].fields, vec!["plain b field value".to_string()]);
+    }
+
+    #[test]
+    fn builtin_fields_are_what_display_field_prints() {
+        let entry = make_full_entry("a");
+        let login = decrypted_with(&entry, |_| false, None);
+        for (field, fields) in [
+            ("password", vec![Field::Password]),
+            ("user", vec![Field::Username]),
+            ("code", vec![Field::Totp]),
+            ("urls", vec![Field::Uris]),
+            ("note", vec![Field::Notes]),
+        ] {
+            assert_eq!(login.builtin_fields(field), Some(fields), "{field}");
+        }
+        // a login has no card number, so --field number is a custom field
+        for field in ["number", "name", "pin"] {
+            assert_eq!(login.builtin_fields(field), None, "{field}");
+        }
+        let identity = DecryptedCipher {
+            data: DecryptedData::Identity {
+                title: None,
+                first_name: None,
+                middle_name: None,
+                last_name: None,
+                address1: None,
+                address2: None,
+                address3: None,
+                city: None,
+                state: None,
+                postal_code: None,
+                country: None,
+                phone: None,
+                email: None,
+                ssn: None,
+                license_number: None,
+                passport_number: None,
+                username: None,
+            },
+            ..login.clone()
+        };
+        assert_eq!(
+            identity.builtin_fields("name"),
+            Some(IDENTITY_NAME.to_vec())
+        );
+        assert_eq!(
+            identity.builtin_fields("address"),
+            Some(vec![Field::Address1, Field::Address2, Field::Address3])
+        );
+        assert_eq!(identity.short_fields(), IDENTITY_NAME.to_vec());
+        let card = DecryptedCipher {
+            data: DecryptedData::Card {
+                cardholder_name: None,
+                number: None,
+                brand: None,
+                exp_month: None,
+                exp_year: None,
+                code: None,
+            },
+            ..login
+        };
+        assert_eq!(
+            card.builtin_fields("exp"),
+            Some(vec![Field::ExpMonth, Field::ExpYear])
+        );
+        assert_eq!(
+            card.builtin_fields("name"),
+            Some(vec![Field::Cardholder])
+        );
+        assert_eq!(card.builtin_fields("type"), Some(vec![Field::Brand]));
+        assert_eq!(card.builtin_fields("password"), None);
     }
 
     #[test]

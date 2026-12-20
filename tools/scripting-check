@@ -971,8 +971,10 @@ def read_commands(rbw, quiet, server, email, password):
                                      "encryptedFor": user_id, **item})["id"]
 
     created = archived_entries(rbw, quiet, call, seal, create)
+    created += undecryptable_values(rbw, quiet, seal, create)
     for cipher in created:
         rbw.run("item", "delete", cipher, env=quiet)
+    unreadable_folder(rbw, quiet, call, seal, create)
 
 
 def archived_entries(rbw, quiet, call, seal, create):
@@ -1022,6 +1024,98 @@ def archived_entries(rbw, quiet, call, seal, create):
     check("which is still there", get(longer) == "foobar-password\n"
           and get("Read tier foobar") == "foobar-password\n")
     return [live, retired, gone, longer, shorter]
+
+
+def undecryptable_values(rbw, quiet, seal, create):
+    """A value asked for that doesn't decrypt fails the command, with the
+    code of the failure, and prints nothing; one not asked for doesn't."""
+    wrong_key = secrets.token_bytes(64)
+    garble = lambda text: encrypt(wrong_key[:32], wrong_key[32:], text.encode())
+    broken = create("Read broken", notes=garble("lost notes"), login={
+        "username": seal("reader"), "password": "9.AAAA",
+        "totp": seal("JBSWY3DPEHPK3PXP")}, fields=[
+        {"type": 0, "name": seal("pin"), "value": seal("1234")},
+        {"type": 1, "name": seal("secret"), "value": garble("lost")},
+        {"type": 0, "name": seal("memo"), "value": garble("lost memo")}])
+    bad_name = create("Read bad name", login={"password": seal("named")}, fields=[
+        {"type": 0, "name": garble("lost name"), "value": seal("x")}])
+    no_code = create("Read broken code", login={
+        "username": seal("reader"), "password": seal("fine"), "totp": garble("lost")})
+    empty = create("Read empty password", login={"password": seal("")})
+    missing = create("Read no password", login={"username": seal("reader")})
+    rbw.run("sync", env=quiet)
+    json_errors = {**quiet, "RBW_ERROR_FORMAT": "json"}
+
+    def fails(*args):
+        result = rbw.run(*args, check=False, env=json_errors)
+        error = json.loads(result.stderr.strip().splitlines()[-1])
+        return result.returncode, result.stdout, error["code"], error["message"]
+
+    for args in ((), ("--field", "password"), ("--field", "PASSWORD")):
+        status, out, code, message = fails("get", "Read broken", *args)
+        check(f"get {' '.join(args)} of a password that doesn't decrypt fails",
+              status == 1 and out == "" and code == "unsupported"
+              and "the password of 'Read broken'" in message, message)
+    for args in (("--full",), ("--raw",), ("--field", "secret")):
+        status, out, code, message = fails("get", "Read broken", *args)
+        check(f"and so does get {' '.join(args)}, for a custom field",
+              status == 1 and out == "" and code == "other"
+              and "custom field 'secret'" in message, message)
+    status, out, code, message = fails("get", "Read broken", "--field", "notes")
+    check("and get --field notes", status == 1 and out == "" and "notes" in message, message)
+    get = lambda *args: rbw.run("get", *args, env=quiet).stdout
+    check("a value that decrypts still reads when others don't",
+          get("Read broken", "--field", "pin") == "1234\n"
+          and get("Read broken", "--field", "username") == "reader\n")
+    check("and so does the code", len(rbw.run("code", "Read broken", env=quiet).stdout) == 7)
+    status, out, code, message = fails("code", "Read broken code")
+    check("code fails when the secret doesn't decrypt",
+          status == 1 and out == "" and "totp" in message, message)
+    check("but not get", get("Read broken code") == "fine\n")
+    check("an empty password is still printed", get("Read empty password") == "\n")
+    result = rbw.run("get", "Read no password", env=quiet)
+    check("and an entry without one still prints nothing and succeeds",
+          result.stdout == "" and "had no password" in result.stderr, result.stderr)
+    listed = rbw.run("list", env=quiet).stdout.splitlines()
+    check("list still lists them", "Read broken" in listed)
+    result = rbw.run("get", "Read broken", "--field", "pin", env=quiet)
+    check("a lookup by name goes on past a text custom field that doesn't decrypt,"
+          " and warns about what wasn't asked for",
+          result.stdout == "1234\n" and "custom field 'secret' of 'Read broken'" in result.stderr
+          and "the password of 'Read broken'" in result.stderr, result.stderr)
+    result = rbw.run("search", "Read broken", env=quiet)
+    check("and so does search, which warns once for the entry",
+          result.stdout.splitlines() == ["Read broken", "Read broken code"]
+          and result.stderr.count("failed to decrypt a custom field of 'Read broken'") == 1,
+          result.stderr)
+    result = rbw.run("get", "Read broken", check=False, env=json_errors)
+    check("a failure that is required is reported once",
+          result.stderr.count("the password of 'Read broken'") == 1, result.stderr)
+    status, out, code, message = fails("get", "Read bad name", "--list-fields")
+    check("get --list-fields fails when a custom field's name doesn't decrypt",
+          status == 1 and out == "" and "name of custom field 1" in message, message)
+    check("which get NAME doesn't need", get("Read bad name") == "named\n")
+    return [broken, no_code, empty, missing, bad_name]
+
+
+def unreadable_folder(rbw, quiet, call, seal, create):
+    """get --full doesn't print the folder, so it doesn't need its name;
+    --raw does. A folder name that doesn't decrypt still fails lookups by
+    name and lists, so this one is removed again before anything else."""
+    wrong_key = secrets.token_bytes(64)
+    folder = call("/api/folders", {"name": encrypt(wrong_key[:32], wrong_key[32:], b"x")})
+    entry = create("Read in folder", folderId=folder["id"], login={"password": seal("kept")})
+    try:
+        rbw.run("sync", env=quiet)
+        result = rbw.run("get", entry, "--full", env=quiet)
+        check("get --full by id of an entry whose folder name doesn't decrypt prints it",
+              result.stdout == "kept\n" and "folder name of" in result.stderr, result.stderr)
+        error = rbw.error("get", entry, "--raw")
+        check("but --raw fails", "folder name of" in error["message"], str(error))
+    finally:
+        rbw.run("item", "delete", entry, env=quiet)
+        call(f"/api/folders/{folder['id']}", method="DELETE")
+        rbw.run("sync", env=quiet)
 
 
 def icons(rbw):

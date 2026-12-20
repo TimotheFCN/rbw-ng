@@ -15,6 +15,26 @@
   an archived entry matches. An archived entry is still found by its id, and
   `rbw list --archived` and `rbw search --archived` list the archived
   entries instead of the others.
+* `rbw get` and `rbw code` fail when a value they were asked to print
+  doesn't decrypt, instead of printing nothing or an empty line and exiting
+  with status 0, which a script took for an empty password. The error names
+  the value, has the code of the failure with `RBW_ERROR_FORMAT=json`, and
+  nothing is printed or copied to the clipboard. `rbw get NAME`,
+  `--field` and `rbw code` need only the value they print, `--list-fields`
+  the names of the custom fields, and `--full` every value it prints; the
+  others get a warning on stderr. `--raw` needs every value of the entry,
+  the folder name and the password history included. In turn, a custom
+  field or an old password that doesn't decrypt no longer fails every
+  `rbw get` of the entry, only those that print it (`rbw history`, for an
+  old password). A value that the entry doesn't have, or an empty one, is
+  no failure, as before.
+
+### Fixed
+
+* A custom field that doesn't decrypt, in any entry, no longer makes
+  `rbw search` and every lookup by name or address (`rbw get NAME` and the
+  like) fail: it is left out of the search, with one warning for the entry
+  on stderr.
 
 ## [1.21.0] - 2026-12-19
 
