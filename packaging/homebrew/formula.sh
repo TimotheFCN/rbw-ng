@@ -49,6 +49,7 @@ $(asset x86_64-unknown-linux-musl)
     bash_completion.install "completion/bash" => "rbw"
     zsh_completion.install "completion/zsh" => "_rbw"
     fish_completion.install "completion/fish" => "rbw.fish"
+    man1.install Dir["man/man1/*.1"]
   end
 
   def caveats
@@ -64,6 +65,7 @@ $(asset x86_64-unknown-linux-musl)
 
   test do
     assert_match version.to_s, shell_output("#{bin}/rbw --version")
+    assert_path_exists man1/"rbw-agent.1"
   end
 end
 RUBY
