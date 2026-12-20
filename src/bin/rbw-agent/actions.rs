@@ -112,7 +112,7 @@ pub async fn login(
             )
             .await
             .context("failed to read password from pinentry")?;
-            match rbw::actions::login(&email, password.clone(), None).await {
+            match server_login(sock, &email, password.clone(), None).await {
                 Ok((
                     access_token,
                     refresh_token,
@@ -148,6 +148,7 @@ pub async fn login(
                         parallelism,
                         protected_key,
                     ) = login_with_code(
+                        sock,
                         environment,
                         &email,
                         password.clone(),
@@ -228,6 +229,7 @@ pub async fn login(
                             }
                         } else {
                             login_with_code(
+                                sock,
                                 environment,
                                 &email,
                                 password.clone(),
@@ -299,6 +301,7 @@ enum CodePrompt {
 }
 
 async fn login_with_code(
+    sock: &mut crate::sock::Sock,
     environment: &rbw::protocol::Environment,
     email: &str,
     password: rbw::locked::Password,
@@ -369,7 +372,8 @@ async fn login_with_code(
                         rbw::api::LoginCode::NewDevice(code)
                     }
                 };
-                match rbw::actions::login(
+                match server_login(
+                    sock,
                     email,
                     password.clone(),
                     Some(login_code),
@@ -404,6 +408,55 @@ async fn login_with_code(
     }
 
     unreachable!()
+}
+
+// Logs in as rbw::actions::login does, for the client at `sock`. An SSO
+// login tells it the address of the SSO page, as a line for the person at
+// the terminal, and stops waiting for the browser once the client hangs up,
+// which closes the port the browser was to come back to.
+pub async fn server_login(
+    sock: &mut crate::sock::Sock,
+    email: &str,
+    password: rbw::locked::Password,
+    code: Option<rbw::api::LoginCode<'_>>,
+) -> rbw::error::Result<rbw::actions::LoginTokens> {
+    // even with RBW_NONINTERACTIVE: a program that logs in to an SSO
+    // account leaves the login to the browser on the same desktop
+    let (notices, shown) = tokio::sync::mpsc::unbounded_channel();
+    let sso = rbw::api::Sso::new(notices);
+    for_client(
+        sock,
+        shown,
+        rbw::actions::login(email, password, code, &sso),
+    )
+    .await
+}
+
+// Runs `work` while its client stays connected, passing on to the client
+// the lines that `work` has for the person at the terminal.
+async fn for_client<T>(
+    sock: &mut crate::sock::Sock,
+    mut shown: tokio::sync::mpsc::UnboundedReceiver<String>,
+    work: impl std::future::Future<Output = rbw::error::Result<T>>,
+) -> rbw::error::Result<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            Some(message) = shown.recv() => {
+                if sock
+                    .send(&rbw::protocol::Response::Progress { message })
+                    .await
+                    .is_err()
+                {
+                    return Err(rbw::error::Error::ClientHungUp);
+                }
+            }
+            () = sock.closed() => {
+                return Err(rbw::error::Error::ClientHungUp);
+            }
+        }
+    }
 }
 
 pub async fn login_success(
@@ -2976,5 +3029,52 @@ mod test {
         let learned =
             learn_sync(&state, &mut db, None, synced, &no_known()).unwrap();
         assert!(matches!(learned.keys, KeysAfterSync::Same));
+    }
+
+    // an SSO login that waits for the browser on a port of its own
+    #[tokio::test]
+    async fn a_login_shows_its_client_the_sso_page_and_stops_when_it_hangs_up(
+    ) {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let (client, agent) = tokio::net::UnixStream::pair().unwrap();
+        let mut sock = crate::sock::Sock::new(agent);
+        let (notices, shown) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let login = async move {
+            let _listener = listener;
+            notices
+                .send("Open https://sso.example.com".to_string())
+                .unwrap();
+            std::future::pending::<rbw::error::Result<()>>().await
+        };
+        let person = async move {
+            let mut lines = tokio::io::BufReader::new(client).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            // Ctrl-C
+            drop(lines);
+            line
+        };
+        let (result, line) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                for_client(&mut sock, shown, login)
+            ),
+            person
+        );
+        assert_eq!(
+            line,
+            r#"{"type":"Progress","message":"Open https://sso.example.com"}"#
+        );
+        assert!(matches!(
+            result.expect("the login stops when the client hangs up"),
+            Err(rbw::error::Error::ClientHungUp)
+        ));
+        assert!(tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .is_ok());
     }
 }

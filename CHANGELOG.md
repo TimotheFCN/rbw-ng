@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+* An SSO login (`sso_id` set) no longer waits forever for the browser to
+  come back. It gives up after 10 minutes, saying which address the browser
+  had to reach, and stops at once when `rbw login` is interrupted, which
+  also frees the port it listened on. `rbw login` prints the address of the
+  SSO page, so that the login can be finished when no browser opens, as on
+  a computer without one, or when one opens on another computer, as under
+  WSL; failing to open a browser no longer fails the login.
+
 ## [1.21.0] - 2026-12-19
 
 ### Added

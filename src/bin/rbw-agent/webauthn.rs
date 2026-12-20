@@ -370,7 +370,8 @@ pub async fn login(
     })?;
     let ui_url = rbw::config::Config::load_async().await?.ui_url();
     let assertion = sign(sock, &ui_url, challenge, pin).await?;
-    rbw::actions::login(
+    crate::actions::server_login(
+        sock,
         email,
         password,
         Some(rbw::api::LoginCode::TwoFactor {

@@ -25,10 +25,13 @@ pub type LoginTokens = (
     String,
 );
 
+// An account with an sso_id logs in through its organization's SSO in a
+// browser, which `sso` tells the person about.
 pub async fn login(
     email: &str,
     password: crate::locked::Password,
     code: Option<crate::api::LoginCode<'_>>,
+    sso: &crate::api::Sso,
 ) -> Result<LoginTokens> {
     let (client, config) = api_client_async().await?;
     let (kdf, iterations, memory, parallelism) =
@@ -49,6 +52,7 @@ pub async fn login(
             &crate::config::device_id(&config).await?,
             &identity.master_password_hash,
             code,
+            sso,
         )
         .await?;
 
