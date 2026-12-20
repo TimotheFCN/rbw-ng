@@ -20,6 +20,12 @@
   typed at it would, so that it puts the terminal back, and kills it if
   it is still there 5 seconds later. The same goes for a program that
   ends the `rbw` process it started.
+* `rbw` run inside direnv, or by any program that reads its output through
+  a pipe it also passed on to `rbw`, no longer hangs when it has to start
+  the agent. The agent inherited every file `rbw` had open besides stdin,
+  stdout and stderr, such as the pipe at fd 3 that direnv reads an
+  .envrc's exports from, and kept it, so direnv waited until the agent
+  stopped. `rbw` no longer passes those files on to the agent it starts.
 
 ## [1.21.0] - 2026-12-19
 
