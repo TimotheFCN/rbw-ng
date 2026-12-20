@@ -35,6 +35,10 @@
   `rbw search` and every lookup by name or address (`rbw get NAME` and the
   like) fail: it is left out of the search, with one warning for the entry
   on stderr.
+* `rbw get --full` shows the custom fields of secure notes, cards and
+  identities, as it did for logins and SSH keys. A linked field says which
+  value of the entry it shows, as `(linked to password)`, instead of an
+  empty value, and a boolean field without a value shows `false`.
 
 ## [1.21.0] - 2026-12-19
 

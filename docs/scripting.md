@@ -571,6 +571,12 @@ username, an address, notes or a custom field that doesn't decrypt: it is
 left out, so it matches nothing, with a warning on stderr. A name or a
 folder name that doesn't decrypt, in any entry, fails these commands.
 
+`rbw get --full` lists the custom fields of every kind of entry, one
+`name: value` line each. A linked field, which has no value of its own,
+says which value of the entry it shows, as in `alias: (linked to password)`,
+and a boolean field without a value is `false`. In `rbw get --raw`, each
+custom field has its `type`: `text`, `hidden`, `boolean` or `linked`.
+
 ### Entries that ask for the master password again
 
 An entry with Bitwarden's master password re-prompt has `"reprompt": 1`.

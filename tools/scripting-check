@@ -972,6 +972,7 @@ def read_commands(rbw, quiet, server, email, password):
 
     created = archived_entries(rbw, quiet, call, seal, create)
     created += undecryptable_values(rbw, quiet, seal, create)
+    created += custom_fields(rbw, quiet, seal, create)
     for cipher in created:
         rbw.run("item", "delete", cipher, env=quiet)
     unreadable_folder(rbw, quiet, call, seal, create)
@@ -1116,6 +1117,39 @@ def unreadable_folder(rbw, quiet, call, seal, create):
         rbw.run("item", "delete", entry, env=quiet)
         call(f"/api/folders/{folder['id']}", method="DELETE")
         rbw.run("sync", env=quiet)
+
+
+def custom_fields(rbw, quiet, seal, create):
+    """get --full shows the custom fields of every kind of entry, linked
+    and boolean ones readably."""
+    fields = [{"type": 0, "name": seal("pin"), "value": seal("1234")},
+              {"type": 1, "name": seal("secret"), "value": seal("s3cret")},
+              {"type": 2, "name": seal("enabled"), "value": seal("true")}]
+    note = create("Read note", type=2, secureNote={"type": 0},
+                  notes=seal("the note"), fields=fields)
+    card = create("Read card", type=3, card={"number": seal("4111")}, fields=fields)
+    login = create("Read linked", login={"password": seal("linked-password")}, fields=[
+        {"type": 3, "name": seal("alias"), "value": None, "linkedId": 101}])
+    rbw.run("sync", env=quiet)
+    get = lambda *args: rbw.run("get", *args, env=quiet).stdout
+    shown = "pin: 1234\nsecret: s3cret\nenabled: true\n"
+    check("get --full shows a note's custom fields",
+          get("Read note", "--full") == shown + "\nthe note\n", get("Read note", "--full"))
+    check("and a card's", get("Read card", "--full") == "4111\n" + shown)
+    full = get("Read linked", "--full")
+    check("a linked field says what it shows",
+          full == "linked-password\nalias: (linked to password)\n", full)
+    check("get --field is as before", get("Read note", "--field", "pin") == "1234\n"
+          and get("Read note", "--field", "enabled") == "true\n")
+    raw = json.loads(get("Read note", "--raw"))
+    check("get --raw has the fields' types",
+          [(f["name"], f["type"]) for f in raw["fields"]]
+          == [("pin", "text"), ("secret", "hidden"), ("enabled", "boolean")], str(raw))
+    check("and the linked one's",
+          json.loads(get("Read linked", "--raw"))["fields"][0]["type"] == "linked")
+    check("get --list-fields lists them",
+          get("Read note", "--list-fields") == "notes\npin\nsecret\nenabled\n")
+    return [note, card, login]
 
 
 def icons(rbw):

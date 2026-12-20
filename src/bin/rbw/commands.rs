@@ -504,18 +504,13 @@ impl DecryptedCipher {
     // The values display_long prints, for `rbw get --full`: not the folder
     // name, the password history or an SSH key's private key.
     fn require_full(&self, desc: &str) -> anyhow::Result<()> {
-        let custom_fields = matches!(
-            self.data,
-            DecryptedData::Login { .. } | DecryptedData::SshKey { .. }
-        );
-        self.require(desc, |value| match value {
-            EntryValue::Folder
-            | EntryValue::History
-            | EntryValue::Field(Field::PrivateKey) => false,
-            EntryValue::CustomName(_) | EntryValue::Custom(..) => {
-                custom_fields
-            }
-            EntryValue::Field(_) => true,
+        self.require(desc, |value| {
+            !matches!(
+                value,
+                EntryValue::Folder
+                    | EntryValue::History
+                    | EntryValue::Field(Field::PrivateKey)
+            )
         })
     }
 
@@ -959,12 +954,7 @@ impl DecryptedCipher {
                     }
                 }
 
-                for field in &self.fields {
-                    displayed |= out.field(
-                        field.name.as_deref().unwrap_or("(null)"),
-                        Some(field.value.as_deref().unwrap_or("")),
-                    );
-                }
+                displayed |= self.display_custom_fields(out);
 
                 if let Some(notes) = &self.notes {
                     if displayed {
@@ -996,6 +986,7 @@ impl DecryptedCipher {
                 displayed |= out.field("CVV", code.as_deref());
                 displayed |= out.field("Name", cardholder_name.as_deref());
                 displayed |= out.field("Brand", brand.as_deref());
+                displayed |= self.display_custom_fields(out);
 
                 if let Some(notes) = &self.notes {
                     if displayed {
@@ -1036,6 +1027,7 @@ impl DecryptedCipher {
                 displayed |=
                     out.field("Passport", passport_number.as_deref());
                 displayed |= out.field("Username", username.as_deref());
+                displayed |= self.display_custom_fields(out);
 
                 if let Some(notes) = &self.notes {
                     if displayed {
@@ -1045,18 +1037,20 @@ impl DecryptedCipher {
                 }
             }
             DecryptedData::SecureNote => {
-                self.display_short(desc, out);
+                // the custom fields, then the note as for the other kinds
+                let displayed = self.display_custom_fields(out);
+                if !displayed || self.notes.is_some() {
+                    if displayed {
+                        out.print("");
+                    }
+                    self.display_short(desc, out);
+                }
             }
             DecryptedData::SshKey { fingerprint, .. } => {
                 let mut displayed = self.display_short(desc, out);
                 displayed |= out.field("Fingerprint", fingerprint.as_deref());
 
-                for field in &self.fields {
-                    displayed |= out.field(
-                        field.name.as_deref().unwrap_or("(null)"),
-                        Some(field.value.as_deref().unwrap_or("")),
-                    );
-                }
+                displayed |= self.display_custom_fields(out);
 
                 if let Some(notes) = &self.notes {
                     if displayed {
@@ -1066,6 +1060,32 @@ impl DecryptedCipher {
                 }
             }
         }
+    }
+
+    // The custom fields of `rbw get --full`, one "name: value" line each. A
+    // linked field has no value of its own, and says which value of the
+    // entry it shows; a boolean without a value is false.
+    fn display_custom_fields(&self, out: &mut Output) -> bool {
+        let mut displayed = false;
+        for field in &self.fields {
+            let value = match field.ty {
+                Some(rbw::api::FieldType::Linked) => {
+                    field.linked_id.map_or_else(
+                        || "(linked)".to_string(),
+                        |id| format!("(linked to {})", linked_name(id)),
+                    )
+                }
+                Some(rbw::api::FieldType::Boolean) => {
+                    field.value.clone().unwrap_or_else(|| "false".to_string())
+                }
+                _ => field.value.clone().unwrap_or_default(),
+            };
+            displayed |= out.field(
+                field.name.as_deref().unwrap_or("(null)"),
+                Some(&value),
+            );
+        }
+        displayed
     }
 
     /// This implementation mirror the `fn display_fied` method on which field to list
@@ -1414,6 +1434,43 @@ struct DecryptedField {
     value: Option<String>,
     #[serde(serialize_with = "serialize_field_type", rename = "type")]
     ty: Option<rbw::api::FieldType>,
+    // the value of the entry that a linked field shows
+    #[serde(skip)]
+    linked_id: Option<rbw::api::LinkedIdType>,
+}
+
+// What a linked field shows, by the name `rbw get --field` gives it where
+// there is one.
+fn linked_name(id: rbw::api::LinkedIdType) -> &'static str {
+    use rbw::api::LinkedIdType as L;
+    match id {
+        L::LoginUsername | L::IdentityUsername => "username",
+        L::LoginPassword => "password",
+        L::CardCardholderName => "cardholder",
+        L::CardExpMonth => "exp_month",
+        L::CardExpYear => "exp_year",
+        L::CardCode => "cvv",
+        L::CardBrand => "brand",
+        L::CardNumber => "number",
+        L::IdentityTitle => "title",
+        L::IdentityMiddleName => "middle_name",
+        L::IdentityAddress1 => "address1",
+        L::IdentityAddress2 => "address2",
+        L::IdentityAddress3 => "address3",
+        L::IdentityCity => "city",
+        L::IdentityState => "state",
+        L::IdentityPostalCode => "postcode",
+        L::IdentityCountry => "country",
+        L::IdentityCompany => "company",
+        L::IdentityEmail => "email",
+        L::IdentityPhone => "phone",
+        L::IdentitySsn => "ssn",
+        L::IdentityPassportNumber => "passport",
+        L::IdentityLicenseNumber => "license",
+        L::IdentityFirstName => "first_name",
+        L::IdentityLastName => "last_name",
+        L::IdentityFullName => "name",
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref, clippy::ref_option)]
@@ -4580,6 +4637,7 @@ fn decrypt_cipher(
             name,
             value,
             ty: field.ty,
+            linked_id: field.linked_id,
         });
     }
     let notes = failed.field(
@@ -5131,6 +5189,7 @@ mod test {
                 name: Some("pin\rPassword".to_string()),
                 value: Some("1234\tNotes: none".to_string()),
                 ty: Some(rbw::api::FieldType::Text),
+                linked_id: None,
             }],
             notes: Some("first line\n\tsecond line".to_string()),
             history: vec![],
@@ -5149,6 +5208,181 @@ mod test {
         cipher.display_long("name", &mut out);
         let replaced = out.replaced;
         (String::from_utf8(printed).unwrap(), replaced)
+    }
+
+    fn custom_field(
+        name: &str,
+        value: Option<&str>,
+        ty: rbw::api::FieldType,
+        linked_id: Option<rbw::api::LinkedIdType>,
+    ) -> DecryptedField {
+        DecryptedField {
+            name: Some(name.to_string()),
+            value: value.map(str::to_string),
+            ty: Some(ty),
+            linked_id,
+        }
+    }
+
+    // One custom field of each type.
+    fn every_kind_of_field() -> Vec<DecryptedField> {
+        use rbw::api::FieldType as T;
+        vec![
+            custom_field("pin", Some("1234"), T::Text, None),
+            custom_field("secret", Some("s3cret"), T::Hidden, None),
+            custom_field("empty", None, T::Text, None),
+            custom_field("enabled", Some("true"), T::Boolean, None),
+            custom_field("unset", None, T::Boolean, None),
+            custom_field(
+                "login",
+                None,
+                T::Linked,
+                Some(rbw::api::LinkedIdType::LoginPassword),
+            ),
+        ]
+    }
+
+    const EVERY_KIND_OF_FIELD: [&str; 6] = [
+        "pin: 1234",
+        "secret: s3cret",
+        "empty: ",
+        "enabled: true",
+        "unset: false",
+        "login: (linked to password)",
+    ];
+
+    #[test]
+    fn a_full_display_shows_the_custom_fields_of_every_kind_of_entry() {
+        let login = shared_login("password");
+        let with_data = |data| DecryptedCipher {
+            data,
+            fields: every_kind_of_field(),
+            ..login.clone()
+        };
+        let lines = |cipher: &DecryptedCipher| {
+            display_long(cipher, false)
+                .0
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let note = with_data(DecryptedData::SecureNote);
+        let mut expected = EVERY_KIND_OF_FIELD.to_vec();
+        expected.extend(["", "first line", "\tsecond line"]);
+        assert_eq!(lines(&note), expected);
+        // a note without custom fields shows only its text, as before
+        let plain = DecryptedCipher {
+            fields: vec![],
+            ..note.clone()
+        };
+        assert_eq!(lines(&plain), ["first line", "\tsecond line"]);
+        // and one without text only its fields
+        let no_text = DecryptedCipher {
+            notes: None,
+            ..note
+        };
+        assert_eq!(lines(&no_text), EVERY_KIND_OF_FIELD);
+
+        let card = with_data(DecryptedData::Card {
+            cardholder_name: None,
+            number: Some("4111".to_string()),
+            brand: Some("Visa".to_string()),
+            exp_month: None,
+            exp_year: None,
+            code: None,
+        });
+        let mut expected = vec!["4111", "Brand: Visa"];
+        expected.extend(EVERY_KIND_OF_FIELD);
+        expected.extend(["", "first line", "\tsecond line"]);
+        assert_eq!(lines(&card), expected);
+
+        let identity = with_data(DecryptedData::Identity {
+            title: None,
+            first_name: Some("Alex".to_string()),
+            middle_name: None,
+            last_name: None,
+            address1: None,
+            address2: None,
+            address3: None,
+            city: Some("Paris".to_string()),
+            state: None,
+            postal_code: None,
+            country: None,
+            phone: None,
+            email: None,
+            ssn: None,
+            license_number: None,
+            passport_number: None,
+            username: None,
+        });
+        let mut expected = vec!["Alex", "City: Paris"];
+        expected.extend(EVERY_KIND_OF_FIELD);
+        expected.extend(["", "first line", "\tsecond line"]);
+        assert_eq!(lines(&identity), expected);
+
+        let login = with_data(login.data.clone());
+        let printed = lines(&login);
+        assert!(
+            printed.windows(6).any(|lines| lines == EVERY_KIND_OF_FIELD),
+            "{printed:?}"
+        );
+    }
+
+    #[test]
+    fn full_needs_the_custom_fields_of_every_kind_of_entry() {
+        let mut note = make_full_entry("a");
+        note.data = rbw::db::EntryData::SecureNote;
+        let failed = decrypted_with(&note, |c| c == "a field value", None);
+        let err = failed.require_full("a").unwrap_err();
+        assert!(err.to_string().contains("custom field"), "{err}");
+    }
+
+    #[test]
+    fn raw_output_has_the_type_of_custom_fields_of_every_kind_of_entry() {
+        let note = DecryptedCipher {
+            data: DecryptedData::SecureNote,
+            fields: every_kind_of_field(),
+            ..shared_login("password")
+        };
+        let json = serde_json::to_value(&note).unwrap();
+        let types: Vec<_> = json["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            ["text", "hidden", "text", "boolean", "boolean", "linked"]
+        );
+        // the field's keys are as before
+        assert_eq!(
+            json["fields"][0],
+            serde_json::json!({"name": "pin", "value": "1234", "type": "text"})
+        );
+    }
+
+    #[test]
+    fn get_field_prints_a_custom_field_as_before() {
+        let note = DecryptedCipher {
+            data: DecryptedData::SecureNote,
+            fields: every_kind_of_field(),
+            ..shared_login("password")
+        };
+        for (field, printed) in [
+            ("pin", "1234\n"),
+            ("secret", "s3cret\n"),
+            ("empty", "\n"),
+            ("enabled", "true\n"),
+        ] {
+            let mut out = vec![];
+            note.display_field(
+                "note",
+                field,
+                &mut Output::new(&mut out, false, false),
+            );
+            assert_eq!(String::from_utf8(out).unwrap(), printed, "{field}");
+        }
     }
 
     #[test]
