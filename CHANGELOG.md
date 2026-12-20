@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-12-20
+
 ### Added
 
 * `rbw status --json` says why the vault stopped syncing: `syncError` is
