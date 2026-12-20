@@ -66,6 +66,11 @@ archives for Linux (x86_64 and arm64, statically linked) and macOS (Intel and
 Apple Silicon). The [Installation](https://github.com/TimotheFCN/rbw-ng/wiki/Installation)
 page covers each method and building from source.
 
+The packages and archives come with man pages: `man rbw`, and a page for
+each command, such as `man rbw-get`. After `cargo install` or
+`cargo binstall`, `rbw gen-man ~/.cargo/share/man/man1` writes them where
+`man` looks for the commands in `~/.cargo/bin`.
+
 Security keys as the second step of a login need the `fido2` feature. The
 macOS archives, and so Homebrew on macOS, have it. The Linux archives and
 packages are linked statically and can't, since it needs the system's

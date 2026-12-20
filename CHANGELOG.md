@@ -2,8 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+* Man pages: `man rbw`, a page for each command (`man rbw-get`,
+  `man rbw-item-get`) and `man rbw-agent`, made from the same definitions
+  as `--help`. The release archives, the `.deb` packages, Homebrew and the
+  AUR package install them. `rbw gen-man DIR` writes them, for an install
+  with `cargo install` or `cargo binstall`.
+
 ### Fixed
 
+* `rbw add --help` no longer breaks a line of its description in two.
 * `rbw edit` lost every line of a login's or secure note's notes that
   started with `#`, as Markdown headings written in another Bitwarden
   client do, even when the person changed only the password or changed
