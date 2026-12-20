@@ -47,6 +47,20 @@ impl Entry {
         self.master_password_reprompt != crate::api::CipherRepromptType::None
     }
 
+    // Whether the entry turns up when looking for entries: in lists,
+    // searches, lookups by name or address, and the SSH agent's keys.
+    // Archived entries don't, as in the official clients; they are still
+    // found by their id.
+    pub fn discoverable(&self) -> bool {
+        !self.archived
+    }
+
+    // Whether the entry is a login with an authenticator (TOTP) key, which
+    // tells without decrypting the key.
+    pub fn has_totp(&self) -> bool {
+        matches!(self.data, EntryData::Login { totp: Some(_), .. })
+    }
+
     // The encrypted values that an entry with master password reprompt
     // keeps closed: all but its name and what a list shows of it (a login's
     // username and addresses, a card's brand, an identity's title and names,

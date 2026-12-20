@@ -1172,6 +1172,225 @@ def reprompt(rbw, quiet, password, protected_id):
           rbw.error("item", "get", protected_id)["code"] == "reprompt_required")
 
 
+def read_commands(rbw, quiet, server, email, password):
+    """rbw get, list and search, the commands for people, on entries that
+    the server holds as another client wrote them; removes them after."""
+    call, user_key, _ = vault_keys(server, email, password)
+    seal = lambda text: encrypt(user_key[:32], user_key[32:], text.encode())
+    user_id = call("/api/accounts/profile")["id"]
+
+    def create(name, **item):
+        return call("/api/ciphers", {"type": 1, "name": seal(name),
+                                     "encryptedFor": user_id, **item})["id"]
+
+    created = archived_entries(rbw, quiet, call, seal, create)
+    created += undecryptable_values(rbw, quiet, seal, create)
+    created += custom_fields(rbw, quiet, seal, create)
+    created += with_totp(rbw, quiet, call, seal, create)
+    for cipher in created:
+        rbw.run("item", "delete", cipher, env=quiet)
+    unreadable_folder(rbw, quiet, call, seal, create)
+
+
+def archived_entries(rbw, quiet, call, seal, create):
+    """Archived entries stay out of everything but a lookup by id."""
+    site = "https://rbw-read-check.net"
+    login = lambda name, password: create(name, login={
+        "username": seal("reader"), "password": seal(password),
+        "uris": [{"uri": seal(site), "match": None}]})
+    live = login("Read check", "live-password")
+    retired = login("Read check", "retired-password")
+    gone = login("Read check retired", "gone-password")
+    for cipher in (retired, gone):
+        call(f"/api/ciphers/{cipher}/archive", method="PUT")
+    rbw.run("sync", env=quiet)
+    get = lambda *args: rbw.run("get", *args, env=quiet).stdout
+    check("get NAME leaves out an archived entry of the same name",
+          get("Read check") == "live-password\n")
+    check("and of the same address", get(site + "/login") == "live-password\n")
+    unknown = rbw.error("get", "No such entry")
+    error = rbw.error("get", "Read check retired")
+    check("a name that only an archived entry has fails, and says so",
+          error["code"] == unknown["code"] and "archived" in error["message"]
+          and "rbw list --archived" in error["message"], str(error))
+    check("an id finds an archived entry", get(retired) == "retired-password\n"
+          and get(gone) == "gone-password\n")
+    listed = rbw.run("list", "--fields", "id,name", env=quiet).stdout.splitlines()
+    check("list leaves archived entries out",
+          f"{live}\tRead check" in listed
+          and not any(cipher in line for line in listed for cipher in (retired, gone)))
+    listed = rbw.run("list", "--archived", "--fields", "id,name", env=quiet).stdout
+    check("list --archived lists them, and only them",
+          sorted(listed.splitlines())
+          == sorted([f"{retired}\tRead check", f"{gone}\tRead check retired"]), listed)
+    check("search leaves them out",
+          rbw.run("search", "Read check", env=quiet).stdout == "Read check\n")
+    found = rbw.run("search", "--archived", "--fields", "id", "Read check", env=quiet).stdout
+    check("search --archived searches them only",
+          sorted(found.splitlines()) == sorted([retired, gone]), found)
+    longer = login("Read tier foobar", "foobar-password")
+    shorter = login("Read tier foo", "foo-password")
+    call(f"/api/ciphers/{shorter}/archive", method="PUT")
+    rbw.run("sync", env=quiet)
+    for command in ("get", "remove"):
+        error = rbw.error(command, "Read tier foo")
+        check(f"{command} of an archived exact name stops there, not at a live longer one",
+              error["code"] == unknown["code"] and "archived" in error["message"], str(error))
+    check("which is still there", get(longer) == "foobar-password\n"
+          and get("Read tier foobar") == "foobar-password\n")
+    return [live, retired, gone, longer, shorter]
+
+
+def undecryptable_values(rbw, quiet, seal, create):
+    """A value asked for that doesn't decrypt fails the command, with the
+    code of the failure, and prints nothing; one not asked for doesn't."""
+    wrong_key = secrets.token_bytes(64)
+    garble = lambda text: encrypt(wrong_key[:32], wrong_key[32:], text.encode())
+    broken = create("Read broken", notes=garble("lost notes"), login={
+        "username": seal("reader"), "password": "9.AAAA",
+        "totp": seal("JBSWY3DPEHPK3PXP")}, fields=[
+        {"type": 0, "name": seal("pin"), "value": seal("1234")},
+        {"type": 1, "name": seal("secret"), "value": garble("lost")},
+        {"type": 0, "name": seal("memo"), "value": garble("lost memo")}])
+    bad_name = create("Read bad name", login={"password": seal("named")}, fields=[
+        {"type": 0, "name": garble("lost name"), "value": seal("x")}])
+    no_code = create("Read broken code", login={
+        "username": seal("reader"), "password": seal("fine"), "totp": garble("lost")})
+    empty = create("Read empty password", login={"password": seal("")})
+    missing = create("Read no password", login={"username": seal("reader")})
+    rbw.run("sync", env=quiet)
+    json_errors = {**quiet, "RBW_ERROR_FORMAT": "json"}
+
+    def fails(*args):
+        result = rbw.run(*args, check=False, env=json_errors)
+        error = json.loads(result.stderr.strip().splitlines()[-1])
+        return result.returncode, result.stdout, error["code"], error["message"]
+
+    for args in ((), ("--field", "password"), ("--field", "PASSWORD")):
+        status, out, code, message = fails("get", "Read broken", *args)
+        check(f"get {' '.join(args)} of a password that doesn't decrypt fails",
+              status == 1 and out == "" and code == "unsupported"
+              and "the password of 'Read broken'" in message, message)
+    for args in (("--full",), ("--raw",), ("--field", "secret")):
+        status, out, code, message = fails("get", "Read broken", *args)
+        check(f"and so does get {' '.join(args)}, for a custom field",
+              status == 1 and out == "" and code == "other"
+              and "custom field 'secret'" in message, message)
+    status, out, code, message = fails("get", "Read broken", "--field", "notes")
+    check("and get --field notes", status == 1 and out == "" and "notes" in message, message)
+    get = lambda *args: rbw.run("get", *args, env=quiet).stdout
+    check("a value that decrypts still reads when others don't",
+          get("Read broken", "--field", "pin") == "1234\n"
+          and get("Read broken", "--field", "username") == "reader\n")
+    check("and so does the code", len(rbw.run("code", "Read broken", env=quiet).stdout) == 7)
+    status, out, code, message = fails("code", "Read broken code")
+    check("code fails when the secret doesn't decrypt",
+          status == 1 and out == "" and "totp" in message, message)
+    check("but not get", get("Read broken code") == "fine\n")
+    check("an empty password is still printed", get("Read empty password") == "\n")
+    result = rbw.run("get", "Read no password", env=quiet)
+    check("and an entry without one still prints nothing and succeeds",
+          result.stdout == "" and "had no password" in result.stderr, result.stderr)
+    listed = rbw.run("list", env=quiet).stdout.splitlines()
+    check("list still lists them", "Read broken" in listed)
+    result = rbw.run("get", "Read broken", "--field", "pin", env=quiet)
+    check("a lookup by name goes on past a text custom field that doesn't decrypt,"
+          " and warns about what wasn't asked for",
+          result.stdout == "1234\n" and "custom field 'secret' of 'Read broken'" in result.stderr
+          and "the password of 'Read broken'" in result.stderr, result.stderr)
+    result = rbw.run("search", "Read broken", env=quiet)
+    check("and so does search, which warns once for the entry",
+          result.stdout.splitlines() == ["Read broken", "Read broken code"]
+          and result.stderr.count("failed to decrypt a custom field of 'Read broken'") == 1,
+          result.stderr)
+    result = rbw.run("get", "Read broken", check=False, env=json_errors)
+    check("a failure that is required is reported once",
+          result.stderr.count("the password of 'Read broken'") == 1, result.stderr)
+    status, out, code, message = fails("get", "Read bad name", "--list-fields")
+    check("get --list-fields fails when a custom field's name doesn't decrypt",
+          status == 1 and out == "" and "name of custom field 1" in message, message)
+    check("which get NAME doesn't need", get("Read bad name") == "named\n")
+    return [broken, no_code, empty, missing, bad_name]
+
+
+def unreadable_folder(rbw, quiet, call, seal, create):
+    """get --full doesn't print the folder, so it doesn't need its name;
+    --raw does. A folder name that doesn't decrypt still fails lookups by
+    name and lists, so this one is removed again before anything else."""
+    wrong_key = secrets.token_bytes(64)
+    folder = call("/api/folders", {"name": encrypt(wrong_key[:32], wrong_key[32:], b"x")})
+    entry = create("Read in folder", folderId=folder["id"], login={"password": seal("kept")})
+    try:
+        rbw.run("sync", env=quiet)
+        result = rbw.run("get", entry, "--full", env=quiet)
+        check("get --full by id of an entry whose folder name doesn't decrypt prints it",
+              result.stdout == "kept\n" and "folder name of" in result.stderr, result.stderr)
+        error = rbw.error("get", entry, "--raw")
+        check("but --raw fails", "folder name of" in error["message"], str(error))
+    finally:
+        rbw.run("item", "delete", entry, env=quiet)
+        call(f"/api/folders/{folder['id']}", method="DELETE")
+        rbw.run("sync", env=quiet)
+
+
+def custom_fields(rbw, quiet, seal, create):
+    """get --full shows the custom fields of every kind of entry, linked
+    and boolean ones readably."""
+    fields = [{"type": 0, "name": seal("pin"), "value": seal("1234")},
+              {"type": 1, "name": seal("secret"), "value": seal("s3cret")},
+              {"type": 2, "name": seal("enabled"), "value": seal("true")}]
+    note = create("Read note", type=2, secureNote={"type": 0},
+                  notes=seal("the note"), fields=fields)
+    card = create("Read card", type=3, card={"number": seal("4111")}, fields=fields)
+    login = create("Read linked", login={"password": seal("linked-password")}, fields=[
+        {"type": 3, "name": seal("alias"), "value": None, "linkedId": 101}])
+    rbw.run("sync", env=quiet)
+    get = lambda *args: rbw.run("get", *args, env=quiet).stdout
+    shown = "pin: 1234\nsecret: s3cret\nenabled: true\n"
+    check("get --full shows a note's custom fields",
+          get("Read note", "--full") == shown + "\nthe note\n", get("Read note", "--full"))
+    check("and a card's", get("Read card", "--full") == "4111\n" + shown)
+    full = get("Read linked", "--full")
+    check("a linked field says what it shows",
+          full == "linked-password\nalias: (linked to password)\n", full)
+    check("get --field is as before", get("Read note", "--field", "pin") == "1234\n"
+          and get("Read note", "--field", "enabled") == "true\n")
+    raw = json.loads(get("Read note", "--raw"))
+    check("get --raw has the fields' types",
+          [(f["name"], f["type"]) for f in raw["fields"]]
+          == [("pin", "text"), ("secret", "hidden"), ("enabled", "boolean")], str(raw))
+    check("and the linked one's",
+          json.loads(get("Read linked", "--raw"))["fields"][0]["type"] == "linked")
+    check("get --list-fields lists them",
+          get("Read note", "--list-fields") == "notes\npin\nsecret\nenabled\n")
+    return [note, card, login]
+
+
+def with_totp(rbw, quiet, call, seal, create):
+    """list and search --has-totp keep the logins with an authenticator
+    key, with the other filters."""
+    key = seal("JBSWY3DPEHPK3PXP")
+    has = create("Read code one", login={"username": seal("a"), "totp": key})
+    has_not = create("Read code two", login={"username": seal("b")})
+    note = create("Read code note", type=2, secureNote={"type": 0}, notes=seal("x"))
+    archived = create("Read code old", login={"username": seal("c"), "totp": key})
+    call(f"/api/ciphers/{archived}/archive", method="PUT")
+    rbw.run("sync", env=quiet)
+    listed = rbw.run("list", "--has-totp", env=quiet).stdout.splitlines()
+    check("list --has-totp keeps the logins with a key",
+          "Read code one" in listed and "Read code two" not in listed
+          and "Read code note" not in listed and "Read code old" not in listed, str(listed))
+    check("search --has-totp too",
+          rbw.run("search", "--has-totp", "Read code", env=quiet).stdout == "Read code one\n")
+    check("with --archived",
+          rbw.run("list", "--has-totp", "--archived", env=quiet).stdout == "Read code old\n"
+          and rbw.run("search", "--archived", "--has-totp", "Read code",
+                      env=quiet).stdout == "Read code old\n")
+    check("and the search's own filters",
+          rbw.run("search", "--has-totp", "Read code two", env=quiet).stdout == "")
+    return [has, has_not, note, archived]
+
+
 def icons(rbw):
     """Websites' icons from the server, without logging in."""
     result = subprocess.run([os.path.join(BIN, "rbw"), "icon", "example.com"],
@@ -1973,6 +2192,7 @@ def scenario(server, password):
         before = stale_reads(rbw, quiet, item_id)
         untrusted_local_copies(rbw, quiet, password, before, item_id)
         minted_values(rbw)
+        read_commands(rbw, quiet, server, email, password)
         rbw.run("purge")
         check("purge signs out", rbw.json("status", "--json")["status"] == "unauthenticated")
         check("purge removes the session",

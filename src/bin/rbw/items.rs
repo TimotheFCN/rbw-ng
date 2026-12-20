@@ -97,7 +97,7 @@ fn item_json(
             let mut login = json!({
                 "username": open(entry, username.as_deref()),
                 "uris": uris,
-                "hasTotp": totp.is_some(),
+                "hasTotp": entry.has_totp(),
             });
             if secrets {
                 login["password"] = json!(open(entry, password.as_deref()));
@@ -406,7 +406,7 @@ pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
         .entries
         .iter()
         .filter(|entry| {
-            !entry.archived
+            entry.discoverable()
                 && ty.is_none_or(|ty| type_id(&entry.data) == ty.id())
         })
         .collect();
