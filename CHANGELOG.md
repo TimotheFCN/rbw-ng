@@ -10,14 +10,16 @@
   `null` when the last sync succeeded, or holds the error code, message and
   time of the last one that failed, whether the agent synced on its own, a
   notification from the server started it, or it was `rbw sync` or the sync
-  after a change. The next sync that succeeds clears it. `rbw profiles
-  --json --status` has it for each profile, and `rbw status` adds a line on
-  stderr. It is kept in the local copy of the vault, so `rbw status` still
-  starts no agent and asks no server, and it outlives a restarted agent and
-  a locked vault. A sync that finds the login no longer accepted logs the
-  profile out as before, and its `not_logged_in` error stays until `rbw
-  login`; `not_logged_in` can also come with a profile still logged in, so
-  `status` alone says whether it is (original idea: Jie Niu, doy/rbw#397).
+  after a change. The next sync that succeeds clears it. `rbw profiles --json
+  --status` has it for each profile, and `rbw status` adds a line on stderr,
+  where a terminal gets the characters it would act on as `?`, as in error
+  messages, since the message can quote the server. It is kept in the local
+  copy of the vault, so `rbw status` still starts no agent and asks no
+  server, and it outlives a restarted agent and a locked vault. A sync that
+  finds the login no longer accepted logs the profile out as before, and its
+  `not_logged_in` error stays until `rbw login`; `not_logged_in` can also
+  come with a profile still logged in, so `status` alone says whether it is
+  (original idea: Jie Niu, doy/rbw#397).
 * Man pages: `man rbw`, a page for each command (`man rbw-get`,
   `man rbw-item-get`) and `man rbw-agent`, made from the same definitions
   as `--help`. The release archives, the `.deb` packages, Homebrew and the

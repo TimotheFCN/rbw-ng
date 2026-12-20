@@ -325,7 +325,9 @@ pub fn status(json: bool) -> anyhow::Result<()> {
         println!("{}", status.status);
         // on stderr, so that the output stays the status alone for the
         // scripts that compare it
-        if let Some(line) = sync_error_line(&status) {
+        if let Some(line) =
+            sync_error_line(&status, crate::text::stderr_is_terminal())
+        {
             eprintln!("{line}");
         }
     }
@@ -345,7 +347,10 @@ fn status_of(config: rbw::config::Config, vault: VaultStatus) -> Status {
 
 // What rbw status tells a person of a failed sync. A profile logged out has
 // no vault to date, only the reason it was logged out.
-fn sync_error_line(status: &Status) -> Option<String> {
+// The message quotes what the server answered, and it and the times come
+// from the db file, so on a terminal the line gets what a name in an error
+// message gets: one line, with nothing a terminal acts on.
+fn sync_error_line(status: &Status, to_terminal: bool) -> Option<String> {
     let error = status.sync_error.as_ref()?;
     let since = match (status.status, status.last_sync.as_deref()) {
         ("unauthenticated", _) => String::new(),
@@ -354,10 +359,11 @@ fn sync_error_line(status: &Status) -> Option<String> {
             format!(" (the vault was last synced at {last_sync})")
         }
     };
-    Some(format!(
+    let line = format!(
         "the last sync, at {}, failed{since}: {}",
         error.at, error.message
-    ))
+    );
+    Some(crate::text::printable(&line, to_terminal).into_owned())
 }
 
 // A website's icon from the icon service of the profile's server, as the
@@ -520,10 +526,10 @@ mod test {
                 email: Some("you@example.com".to_string()),
                 ..rbw::config::Config::default()
             };
-            sync_error_line(&status_of(
-                config,
-                vault_status(db, || Ok((true, false))),
-            ))
+            sync_error_line(
+                &status_of(config, vault_status(db, || Ok((true, false)))),
+                false,
+            )
         };
         assert_eq!(line(Some(logged_in("2026-11-26T10:00:00Z", None))), None);
         assert_eq!(
@@ -551,6 +557,40 @@ mod test {
             "the last sync, at 2027-01-01T10:00:00Z, failed: failed to sync \
              database from server: the server no longer accepts this login, \
              run `rbw login` to log in again"
+        );
+    }
+
+    // A server chooses what a sync error quotes (a key of its answer, in
+    // an error from the JSON parser), and the db file is only a file.
+    #[test]
+    fn the_sync_error_line_cannot_tell_a_terminal_what_to_do() {
+        let payload = "x\u{1b}]52;c;RVZJTA==\u{7}\r\u{1b}[2Kunlocked\nmore";
+        let status = |text: &str| {
+            let sync_error = rbw::db::SyncError {
+                code: serde_json::Map::new(),
+                message: format!("failed to parse JSON: {text}"),
+                at: text.to_string(),
+            };
+            status_of(
+                rbw::config::Config {
+                    email: Some("you@example.com".to_string()),
+                    ..rbw::config::Config::default()
+                },
+                vault_status(Some(logged_in(text, Some(sync_error))), || {
+                    Ok((true, false))
+                }),
+            )
+        };
+        let line = sync_error_line(&status(payload), true).unwrap();
+        assert!(!line.contains(|c: char| c.is_control()), "{line:?}");
+        assert!(line.contains("]52;c;RVZJTA=="), "{line:?}");
+        // a pipe or a file gets the exact text
+        let line = sync_error_line(&status(payload), false).unwrap();
+        assert_eq!(line.matches(payload).count(), 3, "{line:?}");
+        // and nothing changes in a line without such characters
+        assert_eq!(
+            sync_error_line(&status("2026-11-26T10:00:00Z"), true),
+            sync_error_line(&status("2026-11-26T10:00:00Z"), false)
         );
     }
 
