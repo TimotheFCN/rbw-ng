@@ -33,8 +33,14 @@ pub enum Error {
     #[error("failed to process sso callback ({msg})")]
     FailedToProcessSSOCallback { msg: String },
 
-    #[error("failed to open web browser: {err}")]
-    FailedToOpenWebBrowser { err: std::io::Error },
+    // the browser didn't come back to rbw-agent's address in time
+    #[error(
+        "the SSO login didn't finish within {minutes} minutes: the browser \
+         never came back to {callback}. Check that the SSO page opened, \
+         and that the browser runs on this computer or reaches that address \
+         (over SSH, forward the port with ssh -L)"
+    )]
+    SsoTimedOut { minutes: u64, callback: String },
 
     #[error("failed to read from stdin: {err}")]
     FailedToReadFromStdin { err: std::io::Error },
@@ -227,6 +233,11 @@ pub enum Error {
 
     #[error("pinentry prompt timed out")]
     PinentryTimedOut,
+
+    // the client that a prompt or a browser login was for hung up, such as
+    // rbw after Ctrl-C, so the agent stopped asking
+    #[error("the client stopped waiting")]
+    ClientHungUp,
 
     #[error("pinentry error: {error}")]
     PinentryErrorMessage { error: String },

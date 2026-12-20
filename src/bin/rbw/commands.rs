@@ -3822,9 +3822,20 @@ fn run_agent() -> anyhow::Result<()> {
         .map(std::path::PathBuf::from)
         .or_else(own_agent)
         .unwrap_or_else(|| "rbw-agent".into());
-    let status = std::process::Command::new(agent_path)
-        .status()
-        .context("failed to run rbw-agent")?;
+    let mut command = std::process::Command::new(agent_path);
+    let highest = highest_inheritable_fd();
+    // SAFETY: the closure runs between fork and exec, and makes only
+    // system calls that are safe there: no allocation, no lock
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(
+            &mut command,
+            move || {
+                keep_inherited_files_out(highest);
+                Ok(())
+            },
+        );
+    }
+    let status = command.status().context("failed to run rbw-agent")?;
     if !status.success() {
         if let Some(code) = status.code() {
             if code != 23 {
@@ -3836,6 +3847,54 @@ fn run_agent() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+// The highest descriptor that the agent could inherit, found before the
+// fork: below the limit on open files, as far as it is worth looking.
+fn highest_inheritable_fd() -> libc::c_int {
+    const AS_FAR_AS: u64 = 1 << 16;
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .current
+        .map_or(AS_FAR_AS, |limit| limit.min(AS_FAR_AS));
+    libc::c_int::try_from(limit).unwrap_or(libc::c_int::MAX) - 1
+}
+
+// Marks close-on-exec what the agent would otherwise inherit besides stdin,
+// stdout and stderr. The agent outlives this rbw, and a program that reads
+// a pipe until it closes waits as long as the agent keeps it: direnv reads
+// what an .envrc exports from a pipe at fd 3, so an .envrc that started
+// the agent never let direnv finish. Descriptors that are close-on-exec
+// already are left as they are: among them the pipe on which Rust reports
+// a failed exec, and on macOS those that the system guards, which no one
+// else may change. Runs between fork and exec.
+fn keep_inherited_files_out(highest: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    {
+        // Linux 5.11 and later, in one call
+        // SAFETY: a system call without pointers
+        let marked = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if marked == 0 {
+            return;
+        }
+    }
+    for fd in 3..=highest {
+        // SAFETY: fcntl on a descriptor number, which fails on one that
+        // isn't open
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+            // SAFETY: as above
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC)
+            };
+        }
+    }
 }
 
 // The rbw-agent beside this rbw's executable, with links resolved: an rbw

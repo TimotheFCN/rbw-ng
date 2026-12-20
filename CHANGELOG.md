@@ -55,6 +55,28 @@
 
 ### Fixed
 
+* An SSO login (`sso_id` set) no longer waits forever for the browser to
+  come back. It gives up after 10 minutes, saying which address the browser
+  had to reach, and stops at once when `rbw login` is interrupted, which
+  also frees the port it listened on. `rbw login` prints the address of the
+  SSO page, so that the login can be finished when no browser opens, as on
+  a computer without one, or when one opens on another computer, as under
+  WSL; failing to open a browser no longer fails the login.
+* Ctrl-C at a pinentry prompt that `rbw` opened, as for `rbw unlock`, `rbw
+  login`, a two-step code, a security key's PIN or an entry that asks for
+  the master password again, closes the prompt. A terminal pinentry such
+  as pinentry-tty used to stay, reading what was typed in the terminal,
+  and the agent waited for its answer, so the next command that needed
+  the master password hung. The agent interrupts the prompt as Ctrl-C
+  typed at it would, so that it puts the terminal back, and kills it if
+  it is still there 5 seconds later. The same goes for a program that
+  ends the `rbw` process it started.
+* `rbw` run inside direnv, or by any program that reads its output through
+  a pipe it also passed on to `rbw`, no longer hangs when it has to start
+  the agent. The agent inherited every file `rbw` had open besides stdin,
+  stdout and stderr, such as the pipe at fd 3 that direnv reads an
+  .envrc's exports from, and kept it, so direnv waited until the agent
+  stopped. `rbw` no longer passes those files on to the agent it starts.
 * A custom field that doesn't decrypt, in any entry, no longer makes
   `rbw search` and every lookup by name or address (`rbw get NAME` and the
   like) fail: it is left out of the search, with one warning for the entry

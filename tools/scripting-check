@@ -3512,6 +3512,48 @@ def wrong_server(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def cold_start(server):
+    """A command that starts the agent, run by a program that reads a pipe it
+    also passed on, as direnv reads what an .envrc exports from fd 3: the
+    agent mustn't keep the pipe open."""
+    import select
+
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    rbw = Rbw(home, server, "nobody@example.com")
+    rbw_path = os.path.join(BIN, "rbw")
+    try:
+        rbw.stop()
+        read_end, write_end = os.pipe()
+        try:
+            subprocess.run(
+                ["sh", "-c", f'exec "$0" lock 3>&{write_end} {write_end}>&-', rbw_path],
+                pass_fds=(write_end,), env=rbw.env, timeout=60,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.close(write_end)
+            write_end = None
+            readable, _, _ = select.select([read_end], [], [], 10)
+            check("an agent that a command started doesn't keep a pipe passed to it at fd 3",
+                  readable and os.read(read_end, 1) == b"")
+        finally:
+            os.close(read_end)
+            if write_end is not None:
+                os.close(write_end)
+        check("and still runs",
+              "agent not running" not in rbw.run("unlocked", check=False).stderr)
+        rbw.stop()
+        try:
+            result = subprocess.run(
+                ["sh", "-c", 'out=$("$0" lock 3>&1); echo done', rbw_path],
+                env=rbw.env, capture_output=True, text=True, timeout=20)
+            finished = result.stdout.strip() == "done"
+        except subprocess.TimeoutExpired:
+            finished = False
+        check("out=$(rbw lock 3>&1) returns when rbw has to start the agent", finished)
+    finally:
+        rbw.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     global BIN
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -3550,6 +3592,7 @@ def main():
         ssh_device_unlock(args.server, args.password)
         wrong_server(args.server, args.password)
         sync_errors(args.server, args.password)
+        cold_start(args.server)
         if args.v2:
             scenario_v2(args.server, args.password)
             v2_unsealed(args.server, args.password)

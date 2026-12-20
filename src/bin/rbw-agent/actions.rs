@@ -27,23 +27,25 @@ pub async fn register(
             } else {
                 None
             };
-            let client_id = rbw::pinentry::getpin(
+            let client_id = rbw::pinentry::getpin_until(
                 &config_pinentry().await?,
                 "API key client__id",
                 &format!("Log in to {host}"),
                 err.as_deref(),
                 environment,
                 false,
+                sock.closed(),
             )
             .await
             .context("failed to read client_id from pinentry")?;
-            let client_secret = rbw::pinentry::getpin(
+            let client_secret = rbw::pinentry::getpin_until(
                 &config_pinentry().await?,
                 "API key client__secret",
                 &format!("Log in to {host}"),
                 err.as_deref(),
                 environment,
                 false,
+                sock.closed(),
             )
             .await
             .context("failed to read client_secret from pinentry")?;
@@ -102,17 +104,18 @@ pub async fn login(
             } else {
                 None
             };
-            let password = rbw::pinentry::getpin(
+            let password = rbw::pinentry::getpin_until(
                 &config_pinentry().await?,
                 "Master Password",
                 &format!("Log in to {host}"),
                 err.as_deref(),
                 environment,
                 true,
+                sock.closed(),
             )
             .await
             .context("failed to read password from pinentry")?;
-            match rbw::actions::login(&email, password.clone(), None).await {
+            match server_login(sock, &email, password.clone(), None).await {
                 Ok((
                     access_token,
                     refresh_token,
@@ -148,6 +151,7 @@ pub async fn login(
                         parallelism,
                         protected_key,
                     ) = login_with_code(
+                        sock,
                         environment,
                         &email,
                         password.clone(),
@@ -228,6 +232,7 @@ pub async fn login(
                             }
                         } else {
                             login_with_code(
+                                sock,
                                 environment,
                                 &email,
                                 password.clone(),
@@ -299,6 +304,7 @@ enum CodePrompt {
 }
 
 async fn login_with_code(
+    sock: &mut crate::sock::Sock,
     environment: &rbw::protocol::Environment,
     email: &str,
     password: rbw::locked::Password,
@@ -338,13 +344,14 @@ async fn login_with_code(
         let err = err_msg
             .as_deref()
             .map(|message| format!("{message} (attempt {i}/3)"));
-        let input = rbw::pinentry::getpin(
+        let input = rbw::pinentry::getpin_until(
             &pinentry,
             header,
             &description,
             err.as_deref(),
             environment,
             grab,
+            sock.closed(),
         )
         .await
         .context("failed to read code from pinentry")?;
@@ -369,7 +376,8 @@ async fn login_with_code(
                         rbw::api::LoginCode::NewDevice(code)
                     }
                 };
-                match rbw::actions::login(
+                match server_login(
+                    sock,
                     email,
                     password.clone(),
                     Some(login_code),
@@ -404,6 +412,55 @@ async fn login_with_code(
     }
 
     unreachable!()
+}
+
+// Logs in as rbw::actions::login does, for the client at `sock`. An SSO
+// login tells it the address of the SSO page, as a line for the person at
+// the terminal, and stops waiting for the browser once the client hangs up,
+// which closes the port the browser was to come back to.
+pub async fn server_login(
+    sock: &mut crate::sock::Sock,
+    email: &str,
+    password: rbw::locked::Password,
+    code: Option<rbw::api::LoginCode<'_>>,
+) -> rbw::error::Result<rbw::actions::LoginTokens> {
+    // even with RBW_NONINTERACTIVE: a program that logs in to an SSO
+    // account leaves the login to the browser on the same desktop
+    let (notices, shown) = tokio::sync::mpsc::unbounded_channel();
+    let sso = rbw::api::Sso::new(notices);
+    for_client(
+        sock,
+        shown,
+        rbw::actions::login(email, password, code, &sso),
+    )
+    .await
+}
+
+// Runs `work` while its client stays connected, passing on to the client
+// the lines that `work` has for the person at the terminal.
+async fn for_client<T>(
+    sock: &mut crate::sock::Sock,
+    mut shown: tokio::sync::mpsc::UnboundedReceiver<String>,
+    work: impl std::future::Future<Output = rbw::error::Result<T>>,
+) -> rbw::error::Result<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            Some(message) = shown.recv() => {
+                if sock
+                    .send(&rbw::protocol::Response::Progress { message })
+                    .await
+                    .is_err()
+                {
+                    return Err(rbw::error::Error::ClientHungUp);
+                }
+            }
+            () = sock.closed() => {
+                return Err(rbw::error::Error::ClientHungUp);
+            }
+        }
+    }
 }
 
 pub async fn login_success(
@@ -461,9 +518,11 @@ pub async fn login_success(
     Ok(())
 }
 
+// `client` is the client that asked, if any, whose hang-up ends the prompt.
 pub async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
+    client: Option<&crate::sock::Sock>,
 ) -> anyhow::Result<()> {
     let unlock_lock = state.lock().await.unlock_lock.clone();
     let _unlock_guard = unlock_lock.lock().await;
@@ -522,7 +581,7 @@ pub async fn unlock_state(
             } else {
                 None
             };
-            let password = rbw::pinentry::getpin(
+            let password = rbw::pinentry::getpin_until(
                 &config_pinentry().await?,
                 "Master Password",
                 &format!(
@@ -532,6 +591,7 @@ pub async fn unlock_state(
                 err.as_deref(),
                 environment,
                 true,
+                crate::sock::hung_up(client),
             )
             .await
             .context("failed to read password from pinentry")?;
@@ -574,7 +634,7 @@ pub async fn unlock(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
-    unlock_state(state, environment).await?;
+    unlock_state(state, environment, Some(sock)).await?;
 
     respond_ack(sock).await?;
 
@@ -1314,6 +1374,8 @@ struct DecryptRequest<'a> {
         (Option<&'a str>, &'a str),
         rbw::locked::Keys,
     >,
+    // the client that asked, whose hang-up ends a reprompt
+    client: Option<&'a crate::sock::Sock>,
 }
 
 // Decrypts one cipherstring as part of a request that may decrypt several,
@@ -1439,7 +1501,9 @@ async fn check_reprompt(
     // other requests wait for the state until pinentry is answered
     request.prompted = true;
     let account = PasswordCheck::load(state).await?;
-    if let Err(e) = confirm_master_password(environment, &account).await {
+    if let Err(e) =
+        confirm_master_password(environment, request.client, &account).await
+    {
         request.reprompt_declined = true;
         return Err(e);
     }
@@ -1595,7 +1659,10 @@ pub async fn unlock_entry(
             bytes.extend(password.as_bytes().iter().copied());
             account.check(&rbw::locked::Password::new(bytes)).await?;
         }
-        None => confirm_master_password(environment, &account).await?,
+        None => {
+            confirm_master_password(environment, Some(sock), &account)
+                .await?;
+        }
     }
     let mut state = state.lock().await;
     // locking meanwhile closes every entry
@@ -1617,17 +1684,19 @@ pub async fn unlock_entry(
 // Asks pinentry for the master password, three times at most.
 async fn confirm_master_password(
     environment: &rbw::protocol::Environment,
+    client: Option<&crate::sock::Sock>,
     account: &PasswordCheck,
 ) -> anyhow::Result<()> {
     let mut err = None;
     for i in 1_u8..=3 {
-        let password = rbw::pinentry::getpin(
+        let password = rbw::pinentry::getpin_until(
             &config_pinentry().await?,
             "Master Password",
             "Accessing this entry requires the master password",
             err.as_deref(),
             environment,
             true,
+            crate::sock::hung_up(client),
         )
         .await
         .context("failed to read password from pinentry")?;
@@ -1654,9 +1723,19 @@ pub async fn decrypt(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let plaintext =
-        decrypt_cipher(state, environment, cipherstring, entry_key, org_id)
-            .await?;
+    learn_known(&state).await?;
+    let plaintext = decrypt_in_request(
+        &mut *state.lock().await,
+        environment,
+        cipherstring,
+        entry_key,
+        org_id,
+        &mut DecryptRequest {
+            client: Some(sock),
+            ..DecryptRequest::default()
+        },
+    )
+    .await?;
     respond_decrypt(sock, plaintext).await?;
 
     Ok(())
@@ -1677,7 +1756,10 @@ pub async fn decrypt_many(
     // the state stays locked for the whole request, as it does while
     // pinentry asks for the master password
     let mut state = state.lock().await;
-    let mut request = DecryptRequest::default();
+    let mut request = DecryptRequest {
+        client: Some(sock),
+        ..DecryptRequest::default()
+    };
     let mut plaintexts = Vec::with_capacity(items.len());
     for item in items {
         if let Err(error) = &learned {
@@ -1873,7 +1955,7 @@ pub async fn seal_entry(
     environment: &rbw::protocol::Environment,
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<()> {
-    let sealed = seal(state, environment, entry).await?;
+    let sealed = seal(state, environment, Some(sock), entry).await?;
     sock.send(&rbw::protocol::Response::Sealed { sealed })
         .await?;
 
@@ -1883,6 +1965,7 @@ pub async fn seal_entry(
 async fn seal(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
+    client: Option<&crate::sock::Sock>,
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<Option<rbw::api::SealedCipher>> {
     learn_known(&state).await?;
@@ -1953,9 +2036,14 @@ async fn seal(
             "failed to find encryption keys in in-memory state"
         ));
     };
-    let plaintexts =
-        seal_plaintexts(&mut state, environment, base.as_ref(), entry)
-            .await?;
+    let plaintexts = seal_plaintexts(
+        &mut state,
+        environment,
+        client,
+        base.as_ref(),
+        entry,
+    )
+    .await?;
     let plain = rbw::db::PlainEntry(entry.map_values(|path, _| {
         plaintexts
             .get(path)
@@ -2061,6 +2149,7 @@ async fn seal(
 async fn seal_plaintexts(
     state: &mut crate::state::State,
     environment: &rbw::protocol::Environment,
+    client: Option<&crate::sock::Sock>,
     base: Option<&rbw::db::Entry>,
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<std::collections::HashMap<String, rbw::protocol::Secret>>
@@ -2068,6 +2157,7 @@ async fn seal_plaintexts(
     // the values of the entry being written were encrypted just before
     let mut request = DecryptRequest {
         minted: Some(vec![]),
+        client,
         ..DecryptRequest::default()
     };
     // a sealed item carries over what the entry doesn't show, so writing
@@ -2713,14 +2803,20 @@ mod test {
             ..entry
         };
         let plaintexts =
-            seal_plaintexts(&mut state, &noninteractive(), None, &new)
+            seal_plaintexts(&mut state, &noninteractive(), None, None, &new)
                 .await
                 .unwrap();
         assert_eq!(*plaintexts["data.password"], "new password");
         assert_eq!(
             code(
-                seal_plaintexts(&mut state, &noninteractive(), None, &new)
-                    .await
+                seal_plaintexts(
+                    &mut state,
+                    &noninteractive(),
+                    None,
+                    None,
+                    &new
+                )
+                .await
             ),
             rbw::protocol::ErrorCode::StaleValue
         );
@@ -2760,6 +2856,7 @@ mod test {
                 seal_plaintexts(
                     &mut state,
                     &noninteractive(),
+                    None,
                     Some(base),
                     &edit,
                 )
@@ -3032,6 +3129,53 @@ mod test {
         let learned =
             learn_sync(&state, &mut db, None, synced, &no_known()).unwrap();
         assert!(matches!(learned.keys, KeysAfterSync::Same));
+    }
+
+    // an SSO login that waits for the browser on a port of its own
+    #[tokio::test]
+    async fn a_login_shows_its_client_the_sso_page_and_stops_when_it_hangs_up(
+    ) {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let (client, agent) = tokio::net::UnixStream::pair().unwrap();
+        let mut sock = crate::sock::Sock::new(agent);
+        let (notices, shown) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let login = async move {
+            let _listener = listener;
+            notices
+                .send("Open https://sso.example.com".to_string())
+                .unwrap();
+            std::future::pending::<rbw::error::Result<()>>().await
+        };
+        let person = async move {
+            let mut lines = tokio::io::BufReader::new(client).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            // Ctrl-C
+            drop(lines);
+            line
+        };
+        let (result, line) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                for_client(&mut sock, shown, login)
+            ),
+            person
+        );
+        assert_eq!(
+            line,
+            r#"{"type":"Progress","message":"Open https://sso.example.com"}"#
+        );
+        assert!(matches!(
+            result.expect("the login stops when the client hangs up"),
+            Err(rbw::error::Error::ClientHungUp)
+        ));
+        assert!(tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

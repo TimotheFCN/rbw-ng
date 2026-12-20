@@ -12,9 +12,9 @@ const PINENTRY_ERR_CANCELED: &str = "83886179";
 // GPG_ERR_NOT_CONFIRMED, from the "not OK" button of CONFIRM
 const PINENTRY_ERR_NOT_CONFIRMED: &str = "83886194";
 
-// How long past its own timeout a pinentry may take to exit before it is
-// killed. Letting it exit by itself lets a terminal pinentry restore the
-// terminal.
+// How long past its own timeout, or after it was asked to stop, a pinentry
+// may take to exit before it is killed. Letting it exit by itself lets a
+// terminal pinentry restore the terminal.
 const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct Pinentry {
@@ -31,6 +31,42 @@ pub async fn getpin(
     environment: &crate::protocol::Environment,
     grab: bool,
 ) -> Result<crate::locked::Password> {
+    getpin_until(
+        pinentry,
+        prompt,
+        desc,
+        err,
+        environment,
+        grab,
+        std::future::pending(),
+    )
+    .await
+}
+
+// The same, ending the prompt once `stop` completes, as when the client it
+// asks for hangs up: a terminal pinentry would otherwise keep the terminal
+// that the client ran in, reading what is typed there, and the request
+// would wait for its answer.
+pub async fn getpin_until(
+    pinentry: &Pinentry,
+    prompt: &str,
+    desc: &str,
+    err: Option<&str>,
+    environment: &crate::protocol::Environment,
+    grab: bool,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<crate::locked::Password> {
+    let mut stop = std::pin::pin!(stop);
+    // a client that left while the request waited, as for another prompt
+    // to end, gets none: a dialog would flash, or a terminal pinentry take
+    // a terminal that is back at the shell
+    let stopped = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(stop.as_mut().poll(cx).is_ready())
+    })
+    .await;
+    if stopped {
+        return Err(Error::ClientHungUp);
+    }
     let mut child = spawn(pinentry, environment, grab)?;
     // unwrap is safe because we specified stdin as piped in the command opts
     // above
@@ -53,22 +89,32 @@ pub async fn getpin(
 
     let mut buf = crate::locked::Vec::new();
     buf.zero();
-    let answer = async {
-        // unwrap is safe because we specified stdout as piped in the command
-        // opts above
-        let len = read_password(
-            ncommands,
-            buf.data_mut(),
-            child.stdout.as_mut().unwrap(),
-        )
-        .await?;
-        child
-            .wait()
-            .await
-            .map_err(|source| Error::PinentryWait { source })?;
-        Ok(len)
+    let answered = {
+        let answer = async {
+            // unwrap is safe because we specified stdout as piped in the
+            // command opts above
+            let len = read_password(
+                ncommands,
+                buf.data_mut(),
+                child.stdout.as_mut().unwrap(),
+            )
+            .await?;
+            child
+                .wait()
+                .await
+                .map_err(|source| Error::PinentryWait { source })?;
+            Ok(len)
+        };
+        tokio::select! {
+            len = with_timeout(pinentry, answer) => Some(len),
+            () = stop.as_mut() => None,
+        }
     };
-    let len = with_timeout(pinentry, answer).await?;
+    let Some(len) = answered else {
+        end(&mut child).await;
+        return Err(Error::ClientHungUp);
+    };
+    let len = len?;
     buf.truncate(len);
 
     Ok(crate::locked::Password::new(buf))
@@ -132,6 +178,27 @@ pub async fn confirm(
 }
 
 const CONFIRM_DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+// Ends a prompt that nobody waits for anymore with SIGINT, as Ctrl-C typed
+// at it would: pinentry-tty and pinentry-curses then put the terminal back
+// as they found it, which they can't when killed. One that is still there
+// after KILL_GRACE is killed. This waits for the pinentry to be gone, so
+// that a prompt that follows doesn't share the terminal with it.
+async fn end(child: &mut tokio::process::Child) {
+    if let Some(pid) = child
+        .id()
+        .and_then(|id| rustix::process::Pid::from_raw(id.try_into().ok()?))
+    {
+        let _ =
+            rustix::process::kill_process(pid, rustix::process::Signal::INT);
+    }
+    if tokio::time::timeout(KILL_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+}
 
 fn spawn(
     pinentry: &Pinentry,
@@ -533,6 +600,129 @@ mod tests {
              done",
         );
         assert!(matches!(ask(&program).await, Err(Error::PinentryTimedOut)));
+    }
+
+    fn test_dir() -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("rbw-pinentry-test-{}", std::process::id()))
+    }
+
+    // Completes once `path` exists: the pinentry stand-in is asking.
+    async fn exists(path: std::path::PathBuf) {
+        while !path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn ask_until(
+        program: &std::path::Path,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<crate::locked::Password> {
+        getpin_until(
+            &Pinentry {
+                program: program.to_string_lossy().into_owned(),
+                timeout: 0,
+            },
+            "Prompt",
+            "Description",
+            None,
+            &crate::protocol::Environment::default(),
+            false,
+            stop,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_prompt_nobody_waits_for_is_interrupted() {
+        let _guard = SPAWN_LOCK.lock().await;
+        let asking = test_dir().join("interruptible.asking");
+        let log = test_dir().join("interruptible.log");
+        let _ = std::fs::remove_file(&asking);
+        let _ = std::fs::remove_file(&log);
+        // as pinentry-tty, which puts the terminal back on SIGINT only
+        let program = fake_pinentry(
+            "interruptible",
+            &format!(
+                "trap 'kill $sleeper; echo interrupted > {log}; exit 0' INT\n\
+                 trap 'echo terminated > {log}; exit 0' TERM\n\
+                 echo OK\n\
+                 while IFS= read -r line; do\n\
+                 case \"$line\" in\n\
+                 GETPIN) sleep 600 & sleeper=$!; touch {asking}; \
+                 wait $sleeper;;\n\
+                 *) echo OK;;\n\
+                 esac\n\
+                 done",
+                log = log.display(),
+                asking = asking.display(),
+            ),
+        );
+        let started = std::time::Instant::now();
+        let result = ask_until(&program, exists(asking)).await;
+        assert!(
+            matches!(result, Err(Error::ClientHungUp)),
+            "{:?}",
+            result.err()
+        );
+        assert!(started.elapsed() < KILL_GRACE);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "interrupted\n");
+    }
+
+    #[tokio::test]
+    async fn no_prompt_for_a_client_that_already_left() {
+        let _guard = SPAWN_LOCK.lock().await;
+        let started = test_dir().join("unwanted.started");
+        let _ = std::fs::remove_file(&started);
+        let program = fake_pinentry(
+            "unwanted",
+            &format!("touch {}\nexec sleep 600", started.display()),
+        );
+        let result = ask_until(&program, std::future::ready(())).await;
+        assert!(
+            matches!(result, Err(Error::ClientHungUp)),
+            "{:?}",
+            result.err()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!started.exists());
+    }
+
+    #[tokio::test]
+    async fn a_prompt_that_ignores_the_interrupt_is_killed() {
+        let _guard = SPAWN_LOCK.lock().await;
+        let asking = test_dir().join("stubborn.asking");
+        let _ = std::fs::remove_file(&asking);
+        let program = fake_pinentry(
+            "stubborn",
+            &format!(
+                "trap '' INT\n\
+                 echo OK\n\
+                 while IFS= read -r line; do\n\
+                 case \"$line\" in\n\
+                 GETPIN) echo $$ > {asking}; exec sleep 600;;\n\
+                 *) echo OK;;\n\
+                 esac\n\
+                 done",
+                asking = asking.display(),
+            ),
+        );
+        let result = ask_until(&program, exists(asking.clone())).await;
+        assert!(
+            matches!(result, Err(Error::ClientHungUp)),
+            "{:?}",
+            result.err()
+        );
+        let pid: i32 = std::fs::read_to_string(&asking)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // gone, and waited for
+        assert!(rustix::process::test_kill_process(
+            rustix::process::Pid::from_raw(pid).unwrap()
+        )
+        .is_err());
     }
 
     async fn ask_to_confirm(

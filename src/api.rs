@@ -1741,6 +1741,20 @@ pub struct Client {
     extra_headers: axum::http::HeaderMap,
 }
 
+// How an SSO login reaches the person logging in. The login opens a
+// browser on the server's SSO page, and sends its address here as well,
+// for them to open it themselves when no browser opens, or one opens on
+// another computer.
+pub struct Sso {
+    notices: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl Sso {
+    pub fn new(notices: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+        Self { notices }
+    }
+}
+
 impl Client {
     pub fn new(
         base_url: &str,
@@ -2013,6 +2027,7 @@ impl Client {
         device_id: &str,
         password_hash: &crate::locked::PasswordHash,
         code: Option<LoginCode<'_>>,
+        sso: &Sso,
     ) -> Result<(String, String, String)> {
         let (two_factor_token, two_factor_provider, new_device_otp) =
             match code {
@@ -2027,7 +2042,7 @@ impl Client {
         let connect_req = match sso_id {
             Some(sso_id) => {
                 let (sso_code, sso_code_verifier, callback_url) =
-                    self.obtain_sso_code(sso_id).await?;
+                    self.obtain_sso_code(sso_id, sso).await?;
 
                 ConnectTokenReq {
                     auth: ConnectTokenAuth::AuthCode(ConnectTokenAuthCode {
@@ -2144,6 +2159,7 @@ impl Client {
     async fn obtain_sso_code(
         &self,
         sso_id: &str,
+        sso: &Sso,
     ) -> Result<(String, String, String)> {
         let state =
             rand::distr::Alphanumeric.sample_string(&mut rand::rng(), 64);
@@ -2155,39 +2171,51 @@ impl Client {
         let code_challenge =
             crate::base64::encode_url_safe_no_pad(hasher.finalize());
 
-        let port = find_free_port(8065, 8070).await?;
+        let listener = bind_sso_listener(8065, 8070).await?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| Error::CreateSSOCallbackServer { err: e })?
+            .port();
+        let callback_url = format!("http://localhost:{port}");
 
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .map_err(|e| Error::CreateSSOCallbackServer { err: e })?;
+        let sso_url = self.ui_url.clone()
+            + "/#/sso?clientId="
+            + "cli"
+            + "&redirectUri="
+            + urlencoding::encode(callback_url.as_str()).as_ref()
+            + "&state="
+            + state.as_str()
+            + "&codeChallenge="
+            + code_challenge.as_str()
+            + "&identifier="
+            + urlencoding::encode(sso_id).as_ref();
 
-        let callback_server =
-            start_sso_callback_server(listener, state.as_str());
+        // the browser may not open, as on a computer without one, or open
+        // on another computer than the agent's, as under WSL: the person
+        // can open the page themselves
+        let _ = sso.notices.send(format!(
+            "Log in with SSO in the browser that opens. If none opens, or \
+             it opens on another computer, open this address:\n  {sso_url}\n\
+             The browser has to reach {callback_url} on this computer to \
+             finish (over SSH, forward the port with ssh -L \
+             {port}:localhost:{port}).\n\
+             Waiting up to {} minutes (Ctrl-C to cancel)…",
+            SSO_TIMEOUT.as_secs() / 60
+        ));
+        // a launcher can wait for the browser it started to exit. Its
+        // error quotes the command, with the address and its state, which
+        // stays out of the log.
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = open::that(&sso_url) {
+                log::warn!(
+                    "failed to open a web browser for the SSO login ({})",
+                    e.kind()
+                );
+            }
+        });
 
-        let callback_url =
-            "http://localhost:".to_string() + port.to_string().as_str();
-
-        open::that(
-            self.ui_url.clone()
-                + "/#/sso?clientId="
-                + "cli"
-                + "&redirectUri="
-                + urlencoding::encode(callback_url.as_str())
-                    .into_owned()
-                    .as_str()
-                + "&state="
-                + state.as_str()
-                + "&codeChallenge="
-                + code_challenge.as_str()
-                + "&identifier="
-                + sso_id,
-        )
-        .map_err(|e| Error::FailedToOpenWebBrowser { err: e })?;
-        // TODO: probably it'd be better to display the URL in the console if the automatic
-        // open operation fails, instead of failing the whole process? E.g. docker container
-        // case
-
-        let sso_code = callback_server.await?;
+        let sso_code =
+            wait_for_sso_code(listener, &state, SSO_TIMEOUT).await?;
 
         Ok((sso_code, sso_code_verifier, callback_url))
     }
@@ -2772,13 +2800,18 @@ impl Client {
     }
 }
 
-async fn find_free_port(bottom: u16, top: u16) -> Result<u16> {
+// The listener for the browser's return from the SSO page, on the first
+// free port of bottom..top: the server only redirects to the ports that
+// Bitwarden's CLI uses.
+async fn bind_sso_listener(
+    bottom: u16,
+    top: u16,
+) -> Result<tokio::net::TcpListener> {
     for port in bottom..top {
-        if tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .is_ok()
+        if let Ok(listener) =
+            tokio::net::TcpListener::bind(("127.0.0.1", port)).await
         {
-            return Ok(port);
+            return Ok(listener);
         }
     }
 
@@ -2787,46 +2820,82 @@ async fn find_free_port(bottom: u16, top: u16) -> Result<u16> {
     })
 }
 
+// How long an SSO login waits for the browser to come back.
+const SSO_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10 * 60);
+
+// The code that the browser brings back from the SSO page, within `limit`.
+// The listener closes on every way out, as does dropping the wait when the
+// client hangs up.
+async fn wait_for_sso_code(
+    listener: tokio::net::TcpListener,
+    state: &str,
+    limit: std::time::Duration,
+) -> Result<String> {
+    let callback = listener.local_addr().map_or_else(
+        |_| "rbw-agent's address".to_string(),
+        |address| format!("http://localhost:{}", address.port()),
+    );
+    tokio::time::timeout(limit, start_sso_callback_server(listener, state))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::SsoTimedOut {
+                minutes: limit.as_secs().div_ceil(60),
+                callback,
+            })
+        })
+}
+
 #[derive(Clone)]
 struct SSOHandlerState {
     state: String,
     sender: tokio::sync::mpsc::Sender<Result<String>>,
 }
 
+// Serves the browser's return from the SSO page until the first one, and
+// returns the code it brings. Every way out stops the server: the listener
+// closes, and the connections it served end once answered.
 async fn start_sso_callback_server(
     listener: tokio::net::TcpListener,
     state: &str,
 ) -> Result<String> {
-    let (shut_sender, shut_receiver) = tokio::sync::mpsc::channel(1);
+    use std::future::IntoFuture as _;
+
     let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
 
     let sso_handler_state = std::sync::Arc::new(SSOHandlerState {
         state: state.to_string(),
-        sender: shut_sender,
+        sender,
     });
 
     let app = axum::Router::new()
         .route("/", axum::routing::get(handle_sso_callback))
         .with_state(sso_handler_state);
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(sso_server_graceful_shutdown(
-            sender,
-            shut_receiver,
-        ))
-        .await
-        .map_err(|e| Error::FailedToProcessSSOCallback {
-            msg: e.to_string(),
-        })?;
+    // axum waits for the shutdown signal in a task of its own, which
+    // outlives the server when this is dropped: dropping `stop` ends it
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = stopped.await;
+        })
+        .into_future();
 
-    receiver.recv().await.unwrap()
-}
-
-async fn sso_server_graceful_shutdown(
-    sender: tokio::sync::mpsc::Sender<Result<String>>,
-    mut receiver: tokio::sync::mpsc::Receiver<Result<String>>,
-) {
-    sender.send(receiver.recv().await.unwrap()).await.unwrap();
+    let result = tokio::select! {
+        received = receiver.recv() => received.unwrap_or_else(|| {
+            Err(Error::FailedToProcessSSOCallback {
+                msg: "the callback server stopped".to_string(),
+            })
+        }),
+        served = server => Err(Error::FailedToProcessSSOCallback {
+            msg: served.err().map_or_else(
+                || "the callback server stopped".to_string(),
+                |e| e.to_string(),
+            ),
+        }),
+    };
+    drop(stop);
+    result
 }
 
 async fn handle_sso_callback(
@@ -2837,55 +2906,83 @@ async fn handle_sso_callback(
         std::collections::HashMap<String, String>,
     >,
 ) -> axum::http::Response<String> {
-    match sso_query_code(&params, state.state.as_str()) {
-        Ok(sso_code) => {
-            state.sender.send(Ok(sso_code)).await.unwrap();
-
-            axum::http::Response::builder().status(axum::http::StatusCode::OK).
-            body(
+    let (status, body) = match sso_callback(&params, state.state.as_str()) {
+        SsoCallback::Code(sso_code) => {
+            // only the first request counts
+            let _ = state.sender.try_send(Ok(sso_code));
+            (
+                axum::http::StatusCode::OK,
                 "<html><head><title>Success | rbw</title></head><body> \
-                  <h1>Successfully authenticated with rbw</h1> \
-                  <p>You may now close this tab and return to the terminal.</p> \
-                  </body></html>".to_string()).unwrap()
+                 <h1>Successfully authenticated with rbw</h1> \
+                 <p>You may now close this tab and return to the terminal.</p> \
+                 </body></html>",
+            )
         }
-        Err(e) => {
-            state.sender.send(Err(e)).await.unwrap();
-
-            axum::http::Response::builder().status(axum::http::StatusCode::BAD_REQUEST).
-            body(
+        SsoCallback::Failed(e) => {
+            let _ = state.sender.try_send(Err(e));
+            (
+                axum::http::StatusCode::BAD_REQUEST,
                 "<html><head><title>Failed | rbw</title></head><body> \
-                  <h1>Something went wrong logging into the rbw</h1> \
-                  <p>You may now close this tab and return to the terminal.</p> \
-                  </body></html>".to_string()).unwrap()
+                 <h1>Something went wrong logging into the rbw</h1> \
+                 <p>You may now close this tab and return to the terminal.</p> \
+                 </body></html>",
+            )
         }
-    }
+        // the login goes on waiting
+        SsoCallback::Stray => (
+            axum::http::StatusCode::BAD_REQUEST,
+            "<html><head><title>rbw</title></head><body> \
+             <p>This address only takes the end of an SSO login.</p> \
+             </body></html>",
+        ),
+    };
+    let mut response = axum::http::Response::new(body.to_string());
+    *response.status_mut() = status;
+    response
 }
 
-fn sso_query_code(
+// What a request to the callback port brings.
+#[derive(Debug)]
+enum SsoCallback {
+    // the code to log in with
+    Code(String),
+    // the end of this login, without a code: the identity provider's error
+    Failed(Error),
+    // a request that isn't the end of this login: without its state, as
+    // any page open in the browser or any program on this computer can
+    // send, or with another one
+    Stray,
+}
+
+fn sso_callback(
     params: &std::collections::HashMap<String, String>,
     state: &str,
-) -> Result<String> {
-    let sso_code =
-        params
-            .get("code")
-            .ok_or(Error::FailedToProcessSSOCallback {
-                msg: "Could not obtain code from the URL".to_string(),
-            })?;
-
-    let received_state =
-        params
-            .get("state")
-            .ok_or(Error::FailedToProcessSSOCallback {
-                msg: "Could not obtain state from the URL".to_string(),
-            })?;
-
-    if received_state.split("_identifier=").next().unwrap() != state {
-        return Err(Error::FailedToProcessSSOCallback {
-            msg: format!("SSO callback states do not match, sent: {state}, received: {received_state}"),
+) -> SsoCallback {
+    // Bitwarden's web vault adds the organization to the state
+    let ours = params.get("state").is_some_and(|received| {
+        received.split("_identifier=").next() == Some(state)
+    });
+    if !ours {
+        return SsoCallback::Stray;
+    }
+    if let Some(error) = params.get("error") {
+        let description = params
+            .get("error_description")
+            .map_or_else(String::new, |description| {
+                format!(": {description}")
+            });
+        return SsoCallback::Failed(Error::FailedToProcessSSOCallback {
+            msg: format!("the SSO login failed with {error}{description}"),
         });
     }
-
-    Ok(sso_code.clone())
+    params.get("code").map_or_else(
+        || {
+            SsoCallback::Failed(Error::FailedToProcessSSOCallback {
+                msg: "the browser came back without a code".to_string(),
+            })
+        },
+        |code| SsoCallback::Code(code.clone()),
+    )
 }
 
 // Whether the identity server's answer says that there is none at its
@@ -4154,5 +4251,137 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    async fn callback_listener() -> (tokio::net::TcpListener, u16) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    // The browser, back from the SSO page.
+    async fn come_back(port: u16, query: &str) -> reqwest::StatusCode {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/?{query}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    async fn port_is_free(port: u16) -> bool {
+        tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .is_ok()
+    }
+
+    const LONG: std::time::Duration = std::time::Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn the_sso_code_comes_back_from_the_browser() {
+        let (listener, port) = callback_listener().await;
+        let wait = tokio::spawn(async move {
+            wait_for_sso_code(listener, "st4te", LONG).await
+        });
+        // Bitwarden's web vault adds the organization to the state
+        assert_eq!(
+            come_back(port, "code=c0de&state=st4te_identifier=org").await,
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(wait.await.unwrap().unwrap(), "c0de");
+        assert!(port_is_free(port).await);
+    }
+
+    #[tokio::test]
+    async fn a_stray_request_to_the_sso_port_doesnt_end_the_login() {
+        let (listener, port) = callback_listener().await;
+        let wait = tokio::spawn(async move {
+            wait_for_sso_code(listener, "st4te", LONG).await
+        });
+        for query in [
+            // as an <img> on any page in the browser could ask
+            "",
+            "code=c0de",
+            "code=c0de&state=forged",
+            "error=access_denied&state=forged",
+            "code=c0de&state=st4tes",
+        ] {
+            assert_eq!(
+                come_back(port, query).await,
+                reqwest::StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!wait.is_finished());
+        assert_eq!(
+            come_back(port, "code=c0de&state=st4te").await,
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(wait.await.unwrap().unwrap(), "c0de");
+        assert!(port_is_free(port).await);
+    }
+
+    #[tokio::test]
+    async fn the_sso_providers_error_ends_the_login() {
+        for (query, message) in [
+            (
+                "error=access_denied&error_description=Denied&state=st4te",
+                "the SSO login failed with access_denied: Denied",
+            ),
+            ("state=st4te", "the browser came back without a code"),
+        ] {
+            let (listener, port) = callback_listener().await;
+            let wait = tokio::spawn(async move {
+                wait_for_sso_code(listener, "st4te", LONG).await
+            });
+            assert_eq!(
+                come_back(port, query).await,
+                reqwest::StatusCode::BAD_REQUEST
+            );
+            let result = wait.await.unwrap();
+            let Err(Error::FailedToProcessSSOCallback { msg }) = &result
+            else {
+                panic!("{result:?}");
+            };
+            assert_eq!(msg, message);
+            assert!(port_is_free(port).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_never_comes_back_times_out() {
+        let (listener, port) = callback_listener().await;
+        let started = std::time::Instant::now();
+        let result = wait_for_sso_code(
+            listener,
+            "st4te",
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let Err(Error::SsoTimedOut { callback, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(callback, format!("http://localhost:{port}"));
+        assert!(port_is_free(port).await);
+    }
+
+    // what the agent does when its client hangs up
+    #[tokio::test]
+    async fn a_dropped_sso_wait_closes_its_port() {
+        let (listener, port) = callback_listener().await;
+        tokio::select! {
+            result = wait_for_sso_code(listener, "st4te", LONG) => {
+                panic!("{result:?}");
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        assert!(port_is_free(port).await);
     }
 }
