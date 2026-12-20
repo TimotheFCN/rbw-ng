@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+* `rbw status --json` says why the vault stopped syncing: `syncError` is
+  `null` when the last sync succeeded, or holds the error code, message and
+  time of the last one that failed, whether the agent synced on its own, a
+  notification from the server started it, or it was `rbw sync` or the sync
+  after a change. The next sync that succeeds clears it. `rbw profiles
+  --json --status` has it for each profile, and `rbw status` adds a line on
+  stderr. It is kept in the local copy of the vault, so `rbw status` still
+  starts no agent and asks no server, and it outlives a restarted agent and
+  a locked vault. A sync that finds the login no longer accepted logs the
+  profile out as before, and its `not_logged_in` error stays until `rbw
+  login`; `not_logged_in` can also come with a profile still logged in, so
+  `status` alone says whether it is.
+
 ## [1.21.0] - 2026-12-19
 
 ### Added

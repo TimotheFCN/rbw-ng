@@ -233,32 +233,44 @@ struct Status {
     user_email: Option<String>,
     last_sync: Option<String>,
     touch_id: bool,
+    sync_error: Option<rbw::db::SyncError>,
 }
 
 // What rbw status says of a vault, which rbw profiles --status says of each
 // profile's: whether it is logged in and unlocked, when it last synced, and
-// whether Touch ID can unlock it.
+// whether Touch ID can unlock it, and why the last sync failed if it did.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultStatus {
     status: &'static str,
     last_sync: Option<String>,
     touch_id: bool,
+    // null when the last sync succeeded, or none was made
+    sync_error: Option<rbw::db::SyncError>,
 }
 
-// From the db of a logged in account, if it is, and from its agent if that
-// is: whether the vault is unlocked, and whether Touch ID can unlock it. A
+// From the db of the account, if there is one, and from its agent if that
+// runs: whether the vault is unlocked, and whether Touch ID can unlock it. A
 // stopped agent means a locked vault.
 fn vault_status(
     db: Option<rbw::db::DbMeta>,
     agent_status: impl FnOnce() -> anyhow::Result<(bool, bool)>,
 ) -> VaultStatus {
-    let Some(db) = db else {
-        return VaultStatus {
-            status: "unauthenticated",
-            last_sync: None,
-            touch_id: false,
-        };
+    let db = match db {
+        Some(db) if !db.needs_login() => db,
+        db => {
+            return VaultStatus {
+                status: "unauthenticated",
+                last_sync: None,
+                touch_id: false,
+                // a profile logged out has no sync to tell of, but for the
+                // one that found that the server no longer accepts its
+                // login, which logged it out
+                sync_error: db
+                    .and_then(|db| db.sync_error)
+                    .filter(|error| error.code() == "not_logged_in"),
+            };
+        }
     };
     let (status, touch_id) = match agent_status() {
         Ok((true, _)) => ("unlocked", false),
@@ -269,6 +281,7 @@ fn vault_status(
         status,
         last_sync: db.last_sync,
         touch_id,
+        sync_error: db.sync_error,
     }
 }
 
@@ -285,8 +298,7 @@ pub fn profile_status(
             rbw::dirs::profile_db_file(profile, &config.server_name(), email)
                 .ok()
         })
-        .and_then(|file| rbw::db::DbMeta::load_from(file).ok())
-        .filter(|db| !db.needs_login());
+        .and_then(|file| rbw::db::DbMeta::load_from(file).ok());
     vault_status(db, || {
         crate::actions::profile_status(&rbw::dirs::profile_socket_file(
             profile,
@@ -296,26 +308,56 @@ pub fn profile_status(
 
 pub fn status(json: bool) -> anyhow::Result<()> {
     let config = rbw::config::Config::load().unwrap_or_default();
-    let vault = vault_status(logged_in_db(&config), || {
+    let db = config.email.as_deref().and_then(|email| {
+        rbw::db::Db::load_meta(&config.server_name(), email).ok()
+    });
+    let vault = vault_status(db, || {
         // not ensure_agent: a stopped agent means a locked vault
         let _ = crate::commands::check_agent_version();
         crate::actions::status()
     });
-    let status = Status {
-        status: vault.status,
-        server_url: config.base_url,
-        user_email: config.email,
-        last_sync: vault.last_sync,
-        touch_id: vault.touch_id,
-    };
+    let status = status_of(config, vault);
     if json {
         serde_json::to_writer(std::io::stdout(), &status)
             .context("failed to write the status")?;
         println!();
     } else {
         println!("{}", status.status);
+        // on stderr, so that the output stays the status alone for the
+        // scripts that compare it
+        if let Some(line) = sync_error_line(&status) {
+            eprintln!("{line}");
+        }
     }
     Ok(())
+}
+
+fn status_of(config: rbw::config::Config, vault: VaultStatus) -> Status {
+    Status {
+        status: vault.status,
+        server_url: config.base_url,
+        user_email: config.email,
+        last_sync: vault.last_sync,
+        touch_id: vault.touch_id,
+        sync_error: vault.sync_error,
+    }
+}
+
+// What rbw status tells a person of a failed sync. A profile logged out has
+// no vault to date, only the reason it was logged out.
+fn sync_error_line(status: &Status) -> Option<String> {
+    let error = status.sync_error.as_ref()?;
+    let since = match (status.status, status.last_sync.as_deref()) {
+        ("unauthenticated", _) => String::new(),
+        (_, None) => " (the vault has never synced)".to_string(),
+        (_, Some(last_sync)) => {
+            format!(" (the vault was last synced at {last_sync})")
+        }
+    };
+    Some(format!(
+        "the last sync, at {}, failed{since}: {}",
+        error.at, error.message
+    ))
 }
 
 // A website's icon from the icon service of the profile's server, as the
@@ -362,33 +404,153 @@ fn icon_host(host: &str) -> anyhow::Result<String> {
 mod test {
     use super::*;
 
+    // the db of a logged in account
+    fn logged_in(
+        last_sync: &str,
+        sync_error: Option<rbw::db::SyncError>,
+    ) -> rbw::db::DbMeta {
+        rbw::db::DbMeta {
+            access_token: Some("access".to_string()),
+            refresh_token: Some("refresh".to_string()),
+            kdf: Some(rbw::api::KdfType::Pbkdf2),
+            iterations: Some(600_000),
+            protected_key: Some("2.key".to_string()),
+            last_sync: Some(last_sync.to_string()),
+            sync_error,
+        }
+    }
+
     #[test]
     fn vault_status_is_the_same_for_status_and_profiles() {
-        let db = || {
-            Some(rbw::db::DbMeta {
-                last_sync: Some("2026-11-26T10:00:00Z".to_string()),
-                ..rbw::db::DbMeta::default()
-            })
-        };
+        let db = || Some(logged_in("2026-11-26T10:00:00Z", None));
         let json =
             |status: VaultStatus| serde_json::to_string(&status).unwrap();
 
         assert_eq!(
             json(vault_status(None, || unreachable!())),
-            r#"{"status":"unauthenticated","lastSync":null,"touchId":false}"#
+            r#"{"status":"unauthenticated","lastSync":null,"touchId":false,"syncError":null}"#
         );
         assert_eq!(
             json(vault_status(db(), || Ok((true, true)))),
-            r#"{"status":"unlocked","lastSync":"2026-11-26T10:00:00Z","touchId":false}"#
+            r#"{"status":"unlocked","lastSync":"2026-11-26T10:00:00Z","touchId":false,"syncError":null}"#
         );
         assert_eq!(
             json(vault_status(db(), || Ok((false, true)))),
-            r#"{"status":"locked","lastSync":"2026-11-26T10:00:00Z","touchId":true}"#
+            r#"{"status":"locked","lastSync":"2026-11-26T10:00:00Z","touchId":true,"syncError":null}"#
         );
         // a stopped agent
         assert_eq!(
             json(vault_status(db(), || Err(anyhow::anyhow!("refused")))),
-            r#"{"status":"locked","lastSync":"2026-11-26T10:00:00Z","touchId":false}"#
+            r#"{"status":"locked","lastSync":"2026-11-26T10:00:00Z","touchId":false,"syncError":null}"#
+        );
+    }
+
+    #[test]
+    fn status_says_why_the_last_sync_failed() {
+        let failed = |error: anyhow::Error| {
+            rbw::db::SyncError::new(
+                &error,
+                &[],
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_798_797_600),
+            )
+        };
+        let db = |sync_error| {
+            Some(logged_in("2026-11-26T10:00:00Z", Some(sync_error)))
+        };
+        let json =
+            |status: VaultStatus| serde_json::to_string(&status).unwrap();
+
+        let unreachable = failed(
+            anyhow::Error::new(rbw::error::Error::RequestFailed {
+                status: 502,
+            })
+            .context("failed to sync database from server"),
+        );
+        assert_eq!(
+            json(vault_status(db(unreachable.clone()), || Ok((
+                false, false
+            )))),
+            r#"{"status":"locked","lastSync":"2026-11-26T10:00:00Z","touchId":false,"syncError":{"code":"server","status":502,"message":"failed to sync database from server: api request returned error: 502","at":"2027-01-01T10:00:00Z"}}"#
+        );
+        // the login is gone: the vault is still there, the sync says why
+        // it doesn't sync
+        let logged_out = failed(
+            anyhow::Error::new(rbw::error::Error::RefreshTokenInvalid)
+                .context("failed to sync database from server"),
+        );
+        assert_eq!(
+            json(vault_status(db(logged_out), || Ok((true, false)))),
+            r#"{"status":"unlocked","lastSync":"2026-11-26T10:00:00Z","touchId":false,"syncError":{"code":"not_logged_in","message":"failed to sync database from server: the server no longer accepts this login, run `rbw login` to log in again","at":"2027-01-01T10:00:00Z"}}"#
+        );
+        // no login, no sync to tell of
+        assert_eq!(
+            json(vault_status(None, || unreachable!())),
+            r#"{"status":"unauthenticated","lastSync":null,"touchId":false,"syncError":null}"#
+        );
+        assert_eq!(
+            json(vault_status(
+                Some(rbw::db::DbMeta {
+                    sync_error: Some(unreachable.clone()),
+                    ..rbw::db::DbMeta::default()
+                }),
+                || unreachable!()
+            )),
+            r#"{"status":"unauthenticated","lastSync":null,"touchId":false,"syncError":null}"#
+        );
+        // but for the sync that found the login gone, and so forgot it
+        let gone = failed(
+            anyhow::Error::new(rbw::error::Error::RefreshTokenInvalid)
+                .context("failed to sync database from server"),
+        );
+        assert_eq!(
+            json(vault_status(
+                Some(rbw::db::DbMeta {
+                    sync_error: Some(gone.clone()),
+                    ..rbw::db::DbMeta::default()
+                }),
+                || unreachable!()
+            )),
+            r#"{"status":"unauthenticated","lastSync":null,"touchId":false,"syncError":{"code":"not_logged_in","message":"failed to sync database from server: the server no longer accepts this login, run `rbw login` to log in again","at":"2027-01-01T10:00:00Z"}}"#
+        );
+
+        // the line on stderr, from the status as rbw status makes it
+        let line = |db: Option<rbw::db::DbMeta>| {
+            let config = rbw::config::Config {
+                email: Some("you@example.com".to_string()),
+                ..rbw::config::Config::default()
+            };
+            sync_error_line(&status_of(
+                config,
+                vault_status(db, || Ok((true, false))),
+            ))
+        };
+        assert_eq!(line(Some(logged_in("2026-11-26T10:00:00Z", None))), None);
+        assert_eq!(
+            line(db(unreachable.clone())).unwrap(),
+            "the last sync, at 2027-01-01T10:00:00Z, failed (the vault was \
+             last synced at 2026-11-26T10:00:00Z): failed to sync database \
+             from server: api request returned error: 502"
+        );
+        let never = rbw::db::DbMeta {
+            last_sync: None,
+            ..logged_in("", Some(unreachable))
+        };
+        assert!(line(Some(never))
+            .unwrap()
+            .contains("failed (the vault has never synced): "));
+        // logged out by the sync that found the login gone: its db still
+        // has a last sync, which a logged out profile has no use for
+        let logged_out = rbw::db::DbMeta {
+            access_token: None,
+            refresh_token: None,
+            ..logged_in("2026-11-26T10:00:00Z", Some(gone))
+        };
+        assert_eq!(
+            line(Some(logged_out)).unwrap(),
+            "the last sync, at 2027-01-01T10:00:00Z, failed: failed to sync \
+             database from server: the server no longer accepts this login, \
+             run `rbw login` to log in again"
         );
     }
 

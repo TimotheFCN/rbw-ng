@@ -3236,8 +3236,8 @@ struct Profile {
     user_email: Option<String>,
     // null for bitwarden.com
     server_url: Option<String>,
-    // with --status: status, lastSync and touchId, as rbw status --json
-    // says them
+    // with --status: status, lastSync, touchId and syncError, as rbw
+    // status --json says them
     #[serde(flatten)]
     status: Option<crate::scripting::VaultStatus>,
 }
