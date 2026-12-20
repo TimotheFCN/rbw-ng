@@ -97,7 +97,7 @@ fn item_json(
             let mut login = json!({
                 "username": open(entry, username.as_deref()),
                 "uris": uris,
-                "hasTotp": totp.is_some(),
+                "hasTotp": entry.has_totp(),
             });
             if secrets {
                 login["password"] = json!(open(entry, password.as_deref()));

@@ -55,6 +55,12 @@ impl Entry {
         !self.archived
     }
 
+    // Whether the entry is a login with an authenticator (TOTP) key, which
+    // tells without decrypting the key.
+    pub fn has_totp(&self) -> bool {
+        matches!(self.data, EntryData::Login { totp: Some(_), .. })
+    }
+
     // The encrypted values that an entry with master password reprompt
     // keeps closed: all but its name and what a list shows of it (a login's
     // username and addresses, a card's brand, an identity's title and names,

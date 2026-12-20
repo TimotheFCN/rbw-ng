@@ -1811,15 +1811,18 @@ pub fn sync() -> anyhow::Result<()> {
 pub struct ListFilter {
     // only the archived entries, which are otherwise left out
     pub archived: bool,
+    // only logins with an authenticator key
+    pub has_totp: bool,
 }
 
 impl ListFilter {
     fn keeps(self, entry: &rbw::db::Entry) -> bool {
-        if self.archived {
+        let archived = if self.archived {
             entry.archived
         } else {
             entry.discoverable()
-        }
+        };
+        archived && (!self.has_totp || entry.has_totp())
     }
 }
 
@@ -6132,12 +6135,51 @@ mod test {
         };
         assert_eq!(kept(ListFilter::default()), vec![live[0].0.id.clone()]);
         assert_eq!(
-            kept(ListFilter { archived: true }),
+            kept(ListFilter {
+                archived: true,
+                ..ListFilter::default()
+            }),
             archived
                 .iter()
                 .map(|(e, _)| e.id.clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn has_totp_keeps_logins_with_a_key_and_combines_with_archived() {
+        let with_key = |name: &str, archived: bool| {
+            let mut entry = make_entry(name, None, None, &[]).0;
+            entry.data = rbw::db::EntryData::Login {
+                username: None,
+                password: None,
+                totp: Some("encrypted key".to_string()),
+                uris: vec![],
+            };
+            entry.archived = archived;
+            entry
+        };
+        let mut note = make_entry("note", None, None, &[]).0;
+        note.data = rbw::db::EntryData::SecureNote;
+        let entries = [
+            with_key("live", false),
+            make_entry("no key", None, None, &[]).0,
+            note,
+            with_key("archived", true),
+        ];
+        let kept = |archived, has_totp| {
+            entries
+                .iter()
+                .filter(|entry| {
+                    ListFilter { archived, has_totp }.keeps(entry)
+                })
+                .map(|entry| entries.iter().position(|e| e == entry).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(false, false), [0, 1, 2]);
+        assert_eq!(kept(false, true), [0]);
+        assert_eq!(kept(true, false), [3]);
+        assert_eq!(kept(true, true), [3]);
     }
 
     #[test]

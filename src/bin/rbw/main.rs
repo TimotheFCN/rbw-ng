@@ -220,6 +220,11 @@ enum Opt {
                 left out"
         )]
         archived: bool,
+        #[arg(
+            long,
+            help = "List only logins that have an authenticator (TOTP) key"
+        )]
+        has_totp: bool,
     },
 
     #[command(about = "Display the password for a given entry")]
@@ -280,6 +285,11 @@ enum Opt {
                 left out"
         )]
         archived: bool,
+        #[arg(
+            long,
+            help = "Search only logins that have an authenticator (TOTP) key"
+        )]
+        has_totp: bool,
     },
 
     #[command(
@@ -1053,7 +1063,12 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             fields,
             raw,
             archived,
-        } => commands::list(&fields, raw, commands::ListFilter { archived }),
+            has_totp,
+        } => commands::list(
+            &fields,
+            raw,
+            commands::ListFilter { archived, has_totp },
+        ),
         Opt::Get {
             find_args,
             field,
@@ -1088,6 +1103,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             collection,
             raw,
             archived,
+            has_totp,
         } => commands::search(
             &term,
             &fields,
@@ -1095,7 +1111,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             org.as_deref(),
             collection.as_deref(),
             raw,
-            commands::ListFilter { archived },
+            commands::ListFilter { archived, has_totp },
         ),
         Opt::Code {
             find_args,

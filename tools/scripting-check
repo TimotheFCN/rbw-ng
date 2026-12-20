@@ -973,6 +973,7 @@ def read_commands(rbw, quiet, server, email, password):
     created = archived_entries(rbw, quiet, call, seal, create)
     created += undecryptable_values(rbw, quiet, seal, create)
     created += custom_fields(rbw, quiet, seal, create)
+    created += with_totp(rbw, quiet, call, seal, create)
     for cipher in created:
         rbw.run("item", "delete", cipher, env=quiet)
     unreadable_folder(rbw, quiet, call, seal, create)
@@ -1150,6 +1151,31 @@ def custom_fields(rbw, quiet, seal, create):
     check("get --list-fields lists them",
           get("Read note", "--list-fields") == "notes\npin\nsecret\nenabled\n")
     return [note, card, login]
+
+
+def with_totp(rbw, quiet, call, seal, create):
+    """list and search --has-totp keep the logins with an authenticator
+    key, with the other filters."""
+    key = seal("JBSWY3DPEHPK3PXP")
+    has = create("Read code one", login={"username": seal("a"), "totp": key})
+    has_not = create("Read code two", login={"username": seal("b")})
+    note = create("Read code note", type=2, secureNote={"type": 0}, notes=seal("x"))
+    archived = create("Read code old", login={"username": seal("c"), "totp": key})
+    call(f"/api/ciphers/{archived}/archive", method="PUT")
+    rbw.run("sync", env=quiet)
+    listed = rbw.run("list", "--has-totp", env=quiet).stdout.splitlines()
+    check("list --has-totp keeps the logins with a key",
+          "Read code one" in listed and "Read code two" not in listed
+          and "Read code note" not in listed and "Read code old" not in listed, str(listed))
+    check("search --has-totp too",
+          rbw.run("search", "--has-totp", "Read code", env=quiet).stdout == "Read code one\n")
+    check("with --archived",
+          rbw.run("list", "--has-totp", "--archived", env=quiet).stdout == "Read code old\n"
+          and rbw.run("search", "--archived", "--has-totp", "Read code",
+                      env=quiet).stdout == "Read code old\n")
+    check("and the search's own filters",
+          rbw.run("search", "--has-totp", "Read code two", env=quiet).stdout == "")
+    return [has, has_not, note, archived]
 
 
 def icons(rbw):

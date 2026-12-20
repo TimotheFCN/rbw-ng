@@ -548,6 +548,11 @@ with an archived `foo` and a live `foobar`, `rbw get foo`, `rbw edit foo`
 and `rbw remove foo` fail instead of acting on `foobar`. The error's code
 stays `other`, as for any name that finds no entry.
 
+`rbw list --has-totp` and `rbw search --has-totp` keep only the logins that
+have an authenticator (TOTP) key, those to which `rbw item list` gives
+`login.hasTotp`, and don't decrypt the keys to tell. The option combines with
+the others, `--archived` included.
+
 `rbw get` and `rbw code` fail, with status 1, when a value they were asked
 to print doesn't decrypt, instead of printing nothing or an empty line. That
 is the value `rbw get NAME` prints (a login's password, a card's number, an

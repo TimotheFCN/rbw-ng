@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+* `--has-totp` on `rbw list` and `rbw search` keeps only the logins that
+  have an authenticator (TOTP) key, the ones `rbw item list` marks with
+  `login.hasTotp`, without decrypting the keys. It combines with the other
+  options, `--archived` included.
+
 ### Changed
 
 * `rbw list`, `rbw search`, and the lookup by name or address of `rbw get`,
