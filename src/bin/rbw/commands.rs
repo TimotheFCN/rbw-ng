@@ -4214,22 +4214,6 @@ fn find_discoverable_entry(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<(rbw::db::Entry, DecryptedSearchCipher)> {
-    // the loosest match of a tier of find_entry_raw: the tier finds no
-    // entry exactly when no entry matches this way
-    let any_match =
-        |entries: &[(rbw::db::Entry, DecryptedSearchCipher)], exact| {
-            entries.iter().any(|(_, decrypted)| {
-                decrypted.matches(
-                    needle,
-                    username,
-                    folder,
-                    ignore_case,
-                    false,
-                    false,
-                    exact,
-                )
-            })
-        };
     // the entries that might match exactly, for all rbw can tell
     let unsure = |found: &Found| {
         let unknown = found.entries.iter().filter(|(_, decrypted)| {
@@ -4256,13 +4240,48 @@ fn find_discoverable_entry(
     let mut hidden = Some(hidden);
     let mut hidden_found = Found::default();
     for exact in [true, false] {
-        if any_match(&found.entries, exact) {
-            break;
+        // the entries that match at this tier settle the lookup, or it
+        // fails: a looser tier would find another entry than one of them
+        let candidates: Vec<_> = found
+            .entries
+            .iter()
+            .filter(|(_, decrypted)| {
+                decrypted.matches(
+                    needle,
+                    username,
+                    folder,
+                    ignore_case,
+                    false,
+                    false,
+                    exact,
+                )
+            })
+            .cloned()
+            .collect();
+        if !candidates.is_empty() {
+            return settle(
+                &candidates,
+                needle,
+                username,
+                folder,
+                ignore_case,
+                exact,
+            );
         }
         if let Some(hidden) = hidden.take() {
             hidden_found = hidden()?;
         }
-        if any_match(&hidden_found.entries, exact) {
+        if hidden_found.entries.iter().any(|(_, decrypted)| {
+            decrypted.matches(
+                needle,
+                username,
+                folder,
+                ignore_case,
+                false,
+                false,
+                exact,
+            )
+        }) {
             return Err(anyhow::anyhow!(
                 "no entry found, but an archived entry matches; archived \
                  entries are found by their id only (`rbw list --archived \
@@ -4277,7 +4296,52 @@ fn find_discoverable_entry(
             }
         }
     }
-    find_entry_raw(&found.entries, needle, username, folder, ignore_case)
+    Err(anyhow::anyhow!("no entry found"))
+}
+
+// The entry that the matches of a tier settle on: the only one, or the only
+// one without a username (or folder) when none was asked for. Otherwise the
+// lookup fails with all of them.
+fn settle(
+    candidates: &[(rbw::db::Entry, DecryptedSearchCipher)],
+    needle: &Needle,
+    username: Option<&str>,
+    folder: Option<&str>,
+    ignore_case: bool,
+    exact: bool,
+) -> anyhow::Result<(rbw::db::Entry, DecryptedSearchCipher)> {
+    let strict = |strict_username, strict_folder| {
+        candidates
+            .iter()
+            .filter(|(_, decrypted)| {
+                decrypted.matches(
+                    needle,
+                    username,
+                    folder,
+                    ignore_case,
+                    strict_username,
+                    strict_folder,
+                    exact,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    if let [only] = strict(true, true)[..] {
+        return Ok(only.clone());
+    }
+    match (&strict(false, true)[..], &strict(true, false)[..]) {
+        ([only], others) | (others, [only]) if others.len() != 1 => {
+            return Ok((*only).clone());
+        }
+        _ => {}
+    }
+    if let [only] = candidates {
+        return Ok(only.clone());
+    }
+    Err(multiple_entries(
+        candidates,
+        crate::text::errors_to_terminal(),
+    ))
 }
 
 fn might_be_unreadable(ids: &[String]) -> anyhow::Error {
@@ -4317,6 +4381,8 @@ fn find_entry(
     Ok((entry, decrypted_entry))
 }
 
+// A lookup among readable entries only, for the tests.
+#[cfg(test)]
 fn find_entry_raw(
     entries: &[(rbw::db::Entry, DecryptedSearchCipher)],
     needle: &Needle,
@@ -4324,58 +4390,17 @@ fn find_entry_raw(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<(rbw::db::Entry, DecryptedSearchCipher)> {
-    let mut matches: Vec<(rbw::db::Entry, DecryptedSearchCipher)> = vec![];
-
-    let find_matches = |strict_username, strict_folder, exact| {
-        entries
-            .iter()
-            .filter(|&(_, decrypted_cipher)| {
-                decrypted_cipher.matches(
-                    needle,
-                    username,
-                    folder,
-                    ignore_case,
-                    strict_username,
-                    strict_folder,
-                    exact,
-                )
-            })
-            .cloned()
-            .collect()
-    };
-
-    for exact in [true, false] {
-        matches = find_matches(true, true, exact);
-        if matches.len() == 1 {
-            return Ok(matches[0].clone());
-        }
-
-        let strict_folder_matches = find_matches(false, true, exact);
-        let strict_username_matches = find_matches(true, false, exact);
-        if strict_folder_matches.len() == 1
-            && strict_username_matches.len() != 1
-        {
-            return Ok(strict_folder_matches[0].clone());
-        } else if strict_folder_matches.len() != 1
-            && strict_username_matches.len() == 1
-        {
-            return Ok(strict_username_matches[0].clone());
-        }
-
-        matches = find_matches(false, false, exact);
-        if matches.len() == 1 {
-            return Ok(matches[0].clone());
-        }
-    }
-
-    if matches.is_empty() {
-        Err(anyhow::anyhow!("no entry found"))
-    } else {
-        Err(multiple_entries(
-            &matches,
-            crate::text::errors_to_terminal(),
-        ))
-    }
+    find_discoverable_entry(
+        &Found {
+            entries: entries.to_vec(),
+            unreadable: vec![],
+        },
+        || Ok(Found::default()),
+        needle,
+        username,
+        folder,
+        ignore_case,
+    )
 }
 
 // The error for a search that finds several entries. It names them, and the
@@ -6531,8 +6556,40 @@ mod test {
         entry
     }
 
+    // A login named `name`, with `username` and `uris`, as the vault has
+    // them (see stored_entry).
+    fn stored_login(
+        name: &str,
+        username: Option<&str>,
+        folder: Option<&str>,
+        uris: &[&str],
+    ) -> rbw::db::Entry {
+        let mut entry = stored_entry(name, folder);
+        entry.data = rbw::db::EntryData::Login {
+            username: username.map(str::to_string),
+            password: None,
+            totp: None,
+            uris: uris
+                .iter()
+                .map(|uri| rbw::db::Uri {
+                    uri: (*uri).to_string(),
+                    match_type: None,
+                    uri_checksum: None,
+                })
+                .collect(),
+        };
+        entry
+    }
+
+    fn stored_note(name: &str) -> rbw::db::Entry {
+        let mut entry = stored_entry(name, None);
+        entry.data = rbw::db::EntryData::SecureNote;
+        entry
+    }
+
     // stands in for the agent: a cipherstring decrypts to itself, except
-    // one that starts with "old", which is in a format rbw doesn't decrypt
+    // one that starts with "old", which is in a format rbw doesn't decrypt,
+    // and one that starts with "bad", which doesn't decrypt
     #[allow(clippy::unnecessary_wraps)]
     fn old_format_agent(
         items: Vec<rbw::protocol::DecryptItem>,
@@ -6541,7 +6598,12 @@ mod test {
         Ok(items
             .into_iter()
             .map(|item| {
-                if item.cipherstring.starts_with("old") {
+                if item.cipherstring.starts_with("bad") {
+                    Err(rbw::protocol::DecryptError {
+                        error: "invalid mac".to_string(),
+                        code: None,
+                    })
+                } else if item.cipherstring.starts_with("old") {
                     Err(rbw::protocol::DecryptError {
                         error: "cipherstring type 0 too old\n\nPlease \
                                 rotate your account encryption key"
@@ -6562,6 +6624,15 @@ mod test {
         needle: &str,
         folder: Option<&str>,
     ) -> anyhow::Result<rbw::db::Entry> {
+        find_stored_as(entries, needle, None, folder)
+    }
+
+    fn find_stored_as(
+        entries: &[rbw::db::Entry],
+        needle: &str,
+        username: Option<&str>,
+        folder: Option<&str>,
+    ) -> anyhow::Result<rbw::db::Entry> {
         let mut db = crate::orgs::test::db();
         db.entries = entries.to_vec();
         let names = crate::orgs::test::names(&db);
@@ -6570,7 +6641,7 @@ mod test {
         find_db_entry_with(
             &db,
             parse_needle(needle).unwrap(),
-            None,
+            username,
             folder,
             &scope,
             false,
@@ -6620,6 +6691,35 @@ mod test {
             find_stored(std::slice::from_ref(&enterprise), "GitHub", None)
                 .unwrap(),
             enterprise
+        );
+    }
+
+    #[test]
+    fn several_exact_matches_never_fall_through_to_a_partial_one() {
+        // rbw remove GitHub must not remove the note
+        let alice = stored_login("GitHub", Some("alice"), None, &[]);
+        let bob = stored_login("GitHub", Some("bob"), None, &[]);
+        let note = stored_note("GitHub recovery codes");
+        let entries = [alice.clone(), bob.clone(), note.clone()];
+        let error = find_stored(&entries, "GitHub", None).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("multiple entries found"), "{message}");
+        assert!(!message.contains("recovery"), "{message}");
+        assert_eq!(
+            rbw::error::code(&error),
+            rbw::error::code(&anyhow::anyhow!("no entry found"))
+        );
+        // a username still settles it, and the partial match is found
+        // when nothing matches exactly
+        assert_eq!(
+            find_stored_as(&entries, "GitHub", Some("bob"), None).unwrap(),
+            bob
+        );
+        assert_eq!(find_stored(&entries, "recovery", None).unwrap(), note);
+        // and so are partial matches that a filter settles
+        assert_eq!(
+            find_stored_as(&entries, "Git", Some("alice"), None).unwrap(),
+            alice
         );
     }
 

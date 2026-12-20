@@ -81,6 +81,12 @@
   `rbw search` and every lookup by name or address (`rbw get NAME` and the
   like) fail: it is left out of the search, with one warning for the entry
   on stderr.
+* A lookup by name whose exact matches the username or folder didn't
+  settle went on to the entries whose name only holds it, and could act
+  on one of those: with two `GitHub` logins (alice and bob) and a secure
+  note `GitHub recovery codes`, `rbw get GitHub` printed the note and
+  `rbw remove GitHub` deleted it, with status 0. Such a lookup now fails as
+  ambiguous, naming the exact matches.
 * A value in a format `rbw` can't decrypt, such as the AES-CBC format
   without a MAC (cipher string type 0) of very old accounts, in any entry,
   no longer makes `rbw list`, `rbw search`, `rbw item list` and every

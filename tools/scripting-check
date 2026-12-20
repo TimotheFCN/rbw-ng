@@ -378,6 +378,29 @@ def old_cipher_format(rbw, quiet, server, email, password):
         rbw.run("sync", env=quiet)
 
 
+def ambiguous_names(rbw, quiet):
+    """A name that several entries have exactly fails as ambiguous, rather
+    than find an entry whose name only holds it."""
+    created = [rbw.json("item", "create", env=quiet, stdin=json.dumps(item))["id"]
+               for item in ({"type": 1, "name": "Forge", "login": {"username": "alice"}},
+                            {"type": 1, "name": "Forge", "login": {"username": "bob",
+                                                                  "password": "bob's"}},
+                            {"type": 2, "name": "Forge recovery codes", "notes": "codes",
+                             "secureNote": {"type": 0}})]
+    for command in ("get", "remove"):
+        error = rbw.error(command, "Forge")
+        check(f"rbw {command} of a name two entries have fails as ambiguous",
+              error["code"] == "other" and "multiple entries found" in error["message"]
+              and "recovery" not in error["message"], str(error))
+    rbw.run("sync", env=quiet)
+    check("and removes nothing",
+          rbw.json("item", "get", created[2], env=quiet)["notes"] == "codes")
+    check("a username settles it",
+          rbw.run("get", "Forge", "bob", env=quiet).stdout == "bob's\n")
+    for cipher in created:
+        rbw.run("item", "delete", cipher, env=quiet)
+
+
 def folders(rbw, quiet):
     """Folders, also empty ones, and entries in them."""
     folder = rbw.json("folder", "create", "Travel", env=quiet)
@@ -2126,6 +2149,7 @@ def scenario(server, password):
         kinds(rbw, quiet)
         ssh_key_types(rbw, quiet)
         old_cipher_format(rbw, quiet, server, email, password)
+        ambiguous_names(rbw, quiet)
         editor(rbw, quiet)
         organizations(rbw, quiet, shared_id, server, email, password)
         folders(rbw, quiet)

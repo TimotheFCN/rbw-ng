@@ -628,7 +628,12 @@ handed out. Its id still finds it, in every command that takes one.
 and only them: `rbw list --archived --fields id,name` gives their ids.
 
 A lookup by name tries exact names first, then names that hold what was
-typed. When an archived entry matches at a step where no live one does, the
+typed. The first step that matches any entry decides: it finds the one
+entry that matches, or the one without a username (or folder) when none
+was asked for, and otherwise fails as ambiguous (`multiple entries found`),
+naming the matches. It never goes on to the next step, where another
+entry could be found: with two `GitHub` logins and a note `GitHub
+recovery codes`, `rbw remove GitHub` fails. When an archived entry matches at a step where no live one does, the
 lookup stops there and fails with an error that says an archived entry
 matches, rather than going on to a live entry that matches less closely:
 with an archived `foo` and a live `foobar`, `rbw get foo`, `rbw edit foo`
