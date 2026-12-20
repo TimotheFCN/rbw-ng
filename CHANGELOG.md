@@ -4,6 +4,18 @@
 
 ### Added
 
+* `rbw status --json` says why the vault stopped syncing: `syncError` is
+  `null` when the last sync succeeded, or holds the error code, message and
+  time of the last one that failed, whether the agent synced on its own, a
+  notification from the server started it, or it was `rbw sync` or the sync
+  after a change. The next sync that succeeds clears it. `rbw profiles
+  --json --status` has it for each profile, and `rbw status` adds a line on
+  stderr. It is kept in the local copy of the vault, so `rbw status` still
+  starts no agent and asks no server, and it outlives a restarted agent and
+  a locked vault. A sync that finds the login no longer accepted logs the
+  profile out as before, and its `not_logged_in` error stays until `rbw
+  login`; `not_logged_in` can also come with a profile still logged in, so
+  `status` alone says whether it is.
 * Man pages: `man rbw`, a page for each command (`man rbw-get`,
   `man rbw-item-get`) and `man rbw-agent`, made from the same definitions
   as `--help`. The release archives, the `.deb` packages, Homebrew and the
@@ -35,6 +47,17 @@
   .envrc's exports from, and kept it, so direnv waited until the agent
   stopped. `rbw` no longer passes those files on to the agent it starts.
 * `rbw add --help` no longer breaks a line of its description in two.
+* `rbw edit` lost every line of a login's or secure note's notes that
+  started with `#`, as Markdown headings written in another Bitwarden
+  client do, even when the person changed only the password or changed
+  nothing: notes that were only `# Recovery` came back empty. It also saved
+  the entry when nothing had changed, giving it a new revision. Now only
+  the help text that `rbw` puts in the editor is removed. When the password
+  and the notes are unchanged, nothing is sent and `rbw edit` says so and
+  exits with status 0, and a value that didn't change is kept exactly as
+  the server had it, blank lines, trailing spaces and all. `rbw add` keeps
+  `#` lines in a new entry's notes too, and input piped to either command
+  follows the same rules.
 
 ## [1.21.0] - 2026-12-19
 

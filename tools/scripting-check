@@ -370,6 +370,104 @@ def opens_with(key, cipherstring):
     return True
 
 
+def editor_script(folder, name, body):
+    """An $EDITOR that runs the given shell commands on the file, "$1"."""
+    path = os.path.join(folder, name)
+    with open(path, "w") as f:
+        f.write(f"#!/bin/sh\nset -e\n{body}\n")
+    os.chmod(path, 0o700)
+    return path
+
+
+MARKDOWN_NOTES = "# Recovery\n\ncodes:  \n## Old\n\n\nnone\n"
+
+
+def editor_edits(rbw, quiet, entry_id, what, server_notes=None):
+    """`rbw edit` of a login in the editor: saving it as shown sends nothing,
+    and a new password leaves the notes as they were. server_notes reads the
+    notes as the server has them, apart from rbw."""
+    scripts = tempfile.mkdtemp(prefix="rbw-editors-")
+    try:
+        editor_edits_with(rbw, quiet, entry_id, what, server_notes, scripts)
+    finally:
+        shutil.rmtree(scripts, ignore_errors=True)
+
+
+def editor_edits_with(rbw, quiet, entry_id, what, server_notes, scripts):
+    before = rbw.json("item", "get", entry_id, env=quiet)
+    name, notes = before["name"], before["notes"]
+    unchanged = {
+        "as shown": editor_script(scripts, "keep", 'touch "$1"'),
+        "without the last line break": editor_script(
+            scripts, "chomp", 'printf %s "$(cat "$1")" > "$1.new"; cat "$1.new" > "$1"'),
+    }
+    for how, editor in unchanged.items():
+        result = rbw.in_terminal(editor, "edit", name, env=quiet)
+        rbw.run("sync", env=quiet)
+        after = rbw.json("item", "get", entry_id, env=quiet)
+        check(f"rbw edit of {what} saved {how} sends nothing",
+              "unchanged, nothing to save" in result.stderr
+              and after["revisionDate"] == before["revisionDate"]
+              and after == before, f"{result.stderr!r} {after}")
+    rbw.run("edit", name, env=quiet,
+            stdin=f"{before['login']['password']}\n\n{notes}\n")
+    rbw.run("sync", env=quiet)
+    after = rbw.json("item", "get", entry_id, env=quiet)
+    check("and piped unchanged, nothing either",
+          after["revisionDate"] == before["revisionDate"], str(after))
+
+    editor = editor_script(scripts, "password", "sed -i '1s/.*/editor-password/' \"$1\"")
+    rbw.in_terminal(editor, "edit", name, env=quiet)
+    rbw.run("sync", env=quiet)
+    after = rbw.json("item", "get", entry_id, env=quiet)
+    check(f"rbw edit of the password of {what} keeps its notes",
+          after["login"]["password"] == "editor-password" and after["notes"] == notes
+          and after["passwordHistory"][0]["password"] == before["login"]["password"]
+          and after["revisionDate"] > before["revisionDate"], str(after))
+    if server_notes:
+        check("as the server has them", server_notes() == notes, str(server_notes()))
+
+
+def editor(rbw, quiet):
+    """`rbw edit` and `rbw add` in the editor keep lines starting with #."""
+    login = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+        "type": 1, "name": "Markdown login", "notes": MARKDOWN_NOTES,
+        "login": {"username": "md", "password": "md-password"}}))
+    editor_edits(rbw, quiet, login["id"], "a login with markdown notes")
+
+    scripts = tempfile.mkdtemp(prefix="rbw-editors-")
+    try:
+        note = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 2, "name": "Recovery note", "notes": "# Recovery",
+            "secureNote": {"type": 0}}))
+        keep = editor_script(scripts, "keep", 'touch "$1"')
+        result = rbw.in_terminal(keep, "edit", "Recovery note", env=quiet)
+        rbw.run("sync", env=quiet)
+        after = rbw.json("item", "get", note["id"], env=quiet)
+        check("rbw edit of a note that is only a # line saves nothing and keeps it",
+              "unchanged" in result.stderr and after["notes"] == "# Recovery"
+              and after["revisionDate"] == note["revisionDate"], str(after))
+        append = editor_script(scripts, "append", "printf 'Second line\\n' >> \"$1\"")
+        rbw.in_terminal(append, "edit", "Recovery note", env=quiet)
+        rbw.run("sync", env=quiet)
+        check("a line added to it keeps the # line",
+              rbw.json("item", "get", note["id"], env=quiet)["notes"]
+              == "# Recovery\nSecond line")
+
+        prepend = editor_script(
+            scripts, "prepend",
+            "{ printf 'add-password\\n\\n# Heading\\nbody\\n'; cat \"$1\"; } > \"$1.new\"\n"
+            "cat \"$1.new\" > \"$1\"")
+        rbw.in_terminal(prepend, "add", "Markdown add", "someone", env=quiet)
+    finally:
+        shutil.rmtree(scripts, ignore_errors=True)
+    added = next(i for i in rbw.json("item", "list", "--secrets", env=quiet)
+                 if i["name"] == "Markdown add")
+    check("rbw add keeps # lines in the notes",
+          added["notes"] == "# Heading\nbody"
+          and added["login"]["password"] == "add-password", str(added))
+
+
 def organizations(rbw, quiet, shared_id, server, email, password):
     """An entry shared through an organization: read, edited, deleted; and
     new entries made in it."""
@@ -419,6 +517,13 @@ def organizations(rbw, quiet, shared_id, server, email, password):
           and saved["collectionIds"] == [collection_id], str(saved))
     check("and reads back", rbw.run("item", "get", made["id"], "--field", "password",
                                     env=quiet).stdout == "wifi-password\n")
+    markdown = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+        "type": 1, "name": "Family markdown", "organizationId": org_id,
+        "collectionIds": [collection_id], "notes": MARKDOWN_NOTES,
+        "login": {"username": "family", "password": "family-password"}}))
+    editor_edits(rbw, quiet, markdown["id"], "an organization's login",
+                 lambda: decrypt(org_keys[org_id][:32], org_keys[org_id][32:],
+                                 call(f"/api/ciphers/{markdown['id']}")["notes"]).decode())
     for collection_ids, code, what in (
             ([], "invalid_input", "no collection"),
             (["00000000-0000-0000-0000-000000000000"], "not_found", "an unknown collection")):
@@ -1513,6 +1618,28 @@ class Rbw:
             )
         return result
 
+    def in_terminal(self, editor, *args, env=None):
+        """rbw with a terminal on stdin, as a person runs it, and the given
+        script as $EDITOR."""
+        primary, secondary = os.openpty()
+        try:
+            result = subprocess.run(
+                [os.path.join(BIN, "rbw"), *args],
+                stdin=secondary,
+                capture_output=True,
+                text=True,
+                env={**self.env, **(env or {}), "EDITOR": editor},
+                timeout=120,
+            )
+        finally:
+            os.close(secondary)
+            os.close(primary)
+        if result.returncode != 0:
+            raise AssertionError(
+                f"rbw {' '.join(args)} failed: {result.stderr.strip()}"
+            )
+        return result
+
     def json(self, *args, **kwargs):
         return json.loads(self.run(*args, **kwargs).stdout)
 
@@ -1606,6 +1733,7 @@ def scenario(server, password):
         check("create takes base64 JSON", mail["login"]["uris"][0]["match"] == 3)
 
         kinds(rbw, quiet)
+        editor(rbw, quiet)
         organizations(rbw, quiet, shared_id, server, email, password)
         folders(rbw, quiet)
         favorites(rbw, quiet)
@@ -1720,7 +1848,7 @@ def scenario(server, password):
         status = rbw.json("status", "--json")
         expected = [{"profile": "scripting-check", "userEmail": email, "serverUrl": server,
                      "status": "unlocked", "lastSync": status["lastSync"],
-                     "touchId": status["touchId"]}]
+                     "touchId": status["touchId"], "syncError": None}]
         listed = rbw.json("profiles", "--json", "--status")
         check("profiles --status says what status says",
               status["status"] == "unlocked" and listed == expected, str(listed))
@@ -2043,6 +2171,11 @@ def scenario_v2(server, password):
               and content["typeData"]["uris"] == [{"uri": "https://new.example", "match": 3}]
               and content["fields"] == [{"name": "pin", "value": "4321", "type": 1,
                                          "linkedId": None}], str(content))
+        markdown = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 1, "name": "Sealed markdown", "notes": MARKDOWN_NOTES,
+            "login": {"username": "md", "password": "md-password"}}))
+        editor_edits(rbw, quiet, markdown["id"], "a sealed login with a key of its own",
+                     lambda: server_item(call, user_key, markdown["id"])[1]["notes"])
         rbw.run("generate", "20", "Generated", env=quiet)
         generated = next(i for i in rbw.json("item", "list", env=quiet)
                          if i["name"] == "Generated")
@@ -2897,6 +3030,253 @@ def ssh_device_unlock(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+class Outage:
+    """A forwarder to the server on a port of its own, which can go down
+    and come back: while it is down, connections to it are refused, as when
+    the server can't be reached, and the open ones are cut. The port stays
+    the forwarder's throughout: while it is down, a socket bound to it that
+    doesn't listen holds it."""
+
+    def __init__(self, server):
+        import threading
+        import urllib.parse
+
+        url = urllib.parse.urlsplit(server)
+        self.target = (url.hostname, url.port or 80)
+        self.lock = threading.Lock()
+        self.open = set()
+        self.listener = None
+        self.holder = None
+        self.port = 0
+        self.up()
+        self.url = f"http://127.0.0.1:{self.port}{url.path}"
+
+    def _socket(self):
+        import socket
+
+        sock = socket.socket()
+        # so that the listener and the holder can share the port
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sock.bind(("127.0.0.1", self.port))
+        self.port = sock.getsockname()[1]
+        return sock
+
+    def up(self):
+        import threading
+
+        listener = self._socket()
+        listener.listen()
+        with self.lock:
+            self.listener = listener
+            holder, self.holder = self.holder, None
+        if holder:
+            holder.close()
+        threading.Thread(target=self._accept, args=(listener,), daemon=True).start()
+
+    def down(self):
+        holder = self._socket()
+        with self.lock:
+            # no listener from here on: the accept thread closes what it
+            # accepts now
+            listener, self.listener = self.listener, None
+            conns, self.open = self.open, set()
+            self.holder = holder
+        if listener:
+            self._close(listener)
+        for conn in conns:
+            self._close(conn)
+
+    def stop(self):
+        self.down()
+        with self.lock:
+            holder, self.holder = self.holder, None
+        holder.close()
+
+    @staticmethod
+    def _close(sock):
+        import socket
+
+        # shutdown wakes an accept that waits on the socket, and cuts a
+        # connection at once
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        sock.close()
+
+    def _keep(self, listener, *conns):
+        """Counts the connections as open, unless the forwarder went down
+        since it accepted them: then closes them, and says so."""
+        with self.lock:
+            if self.listener is listener:
+                self.open.update(conns)
+                return True
+        for conn in conns:
+            self._close(conn)
+        return False
+
+    def _accept(self, listener):
+        import socket
+        import threading
+
+        while True:
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                return
+            if not self._keep(listener, client):
+                return
+            try:
+                server = socket.create_connection(self.target)
+            except OSError:
+                self._close(client)
+                continue
+            if not self._keep(listener, server):
+                self._close(client)
+                return
+            for src, dst in ((client, server), (server, client)):
+                threading.Thread(target=self._pump, args=(src, dst), daemon=True).start()
+
+    @staticmethod
+    def _pump(src, dst):
+        import socket
+
+        try:
+            while data := src.recv(65536):
+                dst.sendall(data)
+        except OSError:
+            pass
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def sync_errors(server, password):
+    """A sync that fails, in the background or not, shows in rbw status as
+    syncError until one succeeds."""
+    if not server.startswith("http://"):
+        print("skip sync errors: they need a server over plain http")
+        return
+    email = f"scripting-outage-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    outage = rbw = None
+    try:
+        outage = Outage(server)
+        rbw = Rbw(home, outage.url, email)
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        status = rbw.json("status", "--json")
+        check("a vault that synced has no sync error",
+              status["status"] == "unlocked" and "syncError" in status
+              and status["syncError"] is None, str(status))
+        synced = status["lastSync"]
+
+        outage.down()
+        error = rbw.error("sync")
+        check("a sync fails when the server can't be reached",
+              error["code"] == "network", str(error))
+        status = rbw.json("status", "--json")
+        sync_error = status["syncError"] or {}
+        check("and status says why, with the code that rbw sync failed with",
+              status["status"] == "unlocked" and status["lastSync"] == synced
+              and sync_error.get("code") == "network"
+              and sync_error.get("at", "").endswith("Z")
+              and sync_error.get("at") >= synced
+              and outage.url.rstrip("/") in sync_error.get("message", ""), str(status))
+        plain = rbw.run("status")
+        check("rbw status prints the status alone, and the failure on stderr",
+              plain.stdout == "unlocked\n" and "the last sync, at" in plain.stderr
+              and "failed" in plain.stderr, repr((plain.stdout, plain.stderr)))
+        profiles = rbw.json("profiles", "--json", "--status")
+        check("rbw profiles --status says it too",
+              [p["syncError"] for p in profiles] == [status["syncError"]], str(profiles))
+
+        # the agent's own syncs: the one the timer starts
+        rbw.run("config", "set", "sync_interval", "1")
+        for _ in range(100):
+            later = rbw.json("status", "--json")["syncError"]
+            if later and later["at"] > sync_error["at"]:
+                break
+            time.sleep(0.1)
+        check("a background sync that fails shows too",
+              later and later["at"] > sync_error["at"] and later["code"] == "network",
+              str(later))
+        rbw.run("config", "set", "sync_interval", "0")
+
+        # a locked vault and a stopped agent still say it
+        rbw.run("lock")
+        rbw.stop()
+        status = rbw.json("status", "--json")
+        check("a locked vault, whose agent stopped, still says why it didn't sync",
+              status["status"] == "locked"
+              and (status["syncError"] or {}).get("code") == "network", str(status))
+
+        outage.up()
+        time.sleep(1)
+        rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+        rbw.run("sync", env=quiet)
+        status = rbw.json("status", "--json")
+        check("a sync that succeeds clears it",
+              status["syncError"] is None and status["lastSync"] > synced, str(status))
+        plain = rbw.run("status")
+        check("and rbw status no longer mentions it",
+              plain.stdout == "unlocked\n" and plain.stderr == "", repr(plain.stderr))
+
+        # another client ends every session of the account: the login is
+        # gone, and the vault on this computer says so until rbw login
+        call, master_hash = api(server, email, password)
+        call("/api/accounts/security-stamp", {"masterPasswordHash": master_hash})
+        error = rbw.error("sync")
+        check("a sync whose login is gone fails with not_logged_in",
+              error["code"] == "not_logged_in", str(error))
+        status = rbw.json("status", "--json")
+        check("and status says that this is why the profile is logged out",
+              status["status"] == "unauthenticated"
+              and (status["syncError"] or {}).get("code") == "not_logged_in"
+              and "rbw login" in status["syncError"]["message"], str(status))
+        plain = rbw.run("status")
+        check("rbw status says why on stderr, with no date for a vault logged out",
+              plain.stdout == "unauthenticated\n"
+              and plain.stderr.startswith(f"the last sync, at {status['syncError']['at']}, failed: ")
+              and "rbw login" in plain.stderr and "synced" not in plain.stderr,
+              repr((plain.stdout, plain.stderr)))
+        # rbw sync says not_logged_in without asking the agent, but the
+        # agent's timer still syncs, and fails for want of a login
+        failed = agent_failed_syncs(home)
+        rbw.run("config", "set", "sync_interval", "1")
+        for _ in range(100):
+            if agent_failed_syncs(home) > failed:
+                break
+            time.sleep(0.1)
+        rbw.run("config", "set", "sync_interval", "0")
+        later = rbw.json("status", "--json")
+        check("which a sync that can't start for want of a login doesn't hide",
+              agent_failed_syncs(home) > failed
+              and later["syncError"] == status["syncError"], str(later))
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        status = rbw.json("status", "--json")
+        check("logging in again syncs, and clears it",
+              status["status"] == "unlocked" and status["syncError"] is None, str(status))
+    finally:
+        if rbw:
+            rbw.stop()
+        if outage:
+            outage.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def agent_failed_syncs(home):
+    """How many syncs the agents under this HOME logged as failed."""
+    failed = 0
+    for folder, _, files in os.walk(home):
+        if "agent.err" in files:
+            with open(os.path.join(folder, "agent.err"), errors="replace") as f:
+                failed += f.read().count("failed to sync:")
+    return failed
+
+
 def wrong_server(server, password):
     """A server address that leads to no Bitwarden server."""
     home = tempfile.mkdtemp(prefix="rbw-scripting-")
@@ -2991,6 +3371,7 @@ def main():
         device_unlock(args.server, args.password)
         ssh_device_unlock(args.server, args.password)
         wrong_server(args.server, args.password)
+        sync_errors(args.server, args.password)
         cold_start(args.server)
         if args.v2:
             scenario_v2(args.server, args.password)

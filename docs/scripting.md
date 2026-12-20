@@ -94,9 +94,9 @@ contain `/`.
 `rbw profiles --json` lists the profiles on this computer, as
 `[{"profile":"work","userEmail":"you@example.com","serverUrl":null}]`, with a
 `null` profile for the default one. With `--status`, each profile also has
-`status`, `lastSync` and `touchId`, as `rbw status --json` says them (see
-[Status](#status)), so that one command polls every account; it starts no
-agent, and a profile whose agent doesn't run is `locked`. `rbw purge --all` removes the profile
+`status`, `lastSync`, `touchId` and `syncError`, as `rbw status --json`
+says them (see [Status](#status)), so that one command polls every account;
+it starts no agent, and a profile whose agent doesn't run is `locked`. `rbw purge --all` removes the profile
 `RBW_PROFILE` selects: its local vault, its configuration, every other file
 it keeps and its SSH agent service.
 
@@ -429,6 +429,38 @@ means a locked vault.
 also when the agent synced on its own; when it changes, the entries may have
 changed. `touchId` says whether `rbw unlock --touch-id` can unlock the vault
 now.
+
+`syncError` is `null` when the most recent sync succeeded, or when none was
+made. When it failed, the entries are as of `lastSync`, and `syncError` says
+why:
+
+```json
+{"status":"unlocked","serverUrl":"https://vault.example.com","userEmail":"you@example.com","lastSync":"2026-11-24T09:41:07Z","touchId":false,"syncError":{"code":"network","message":"failed to sync database from server: error making api request: error sending request for url (https://vault.example.com/api/sync): client error (Connect): tcp connect error: Connection refused (os error 111)","at":"2026-11-24T10:41:07Z"}}
+```
+
+Its `code` is the one `RBW_ERROR_FORMAT=json` gives for that failure (see
+[Errors](#errors)), with the same extra fields, such as `status` for
+`server`; `message` is for people, and leaves out the login's tokens and
+the credentials and query of addresses; `at` is when the sync failed, in the
+format of `lastSync`. Any sync counts: the agent's own, every
+`sync_interval` and on the server's notifications, `rbw sync`, and the sync
+after a change. The next one that succeeds sets `syncError` back to `null`;
+nothing retries a failed sync sooner than it would have run anyway.
+
+It is kept with the local copy of the vault, so `rbw status` reads it
+without the agent: it stays after the agent restarts, while the vault is
+locked, and for profiles other than the current one.
+
+Read `status` for whether the profile is logged in, never the code. A sync
+that fails with `not_logged_in` most often found that the server no longer
+accepts the login: rbw then forgets the login, `status` is
+`unauthenticated`, and `syncError` stays until `rbw login`. But the server
+can also refuse a sync while the login stays, so `not_logged_in` comes with
+`locked` or `unlocked` too. An `unauthenticated` profile has no sync error
+but `not_logged_in`, and none at all after `rbw purge`.
+
+Without `--json`, `rbw status` prints the status alone on stdout, and when
+the last sync failed, a line on stderr that says when and why.
 
 `rbw status --json` takes a few milliseconds, so a program can poll it every
 second or two to notice when the vault locks, unlocks or syncs.

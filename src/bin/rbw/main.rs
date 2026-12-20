@@ -128,8 +128,10 @@ enum Opt {
     #[command(
         about = "Show whether rbw is logged in and unlocked",
         long_about = "Show whether rbw is logged in and unlocked\n\n\
-            Prints unauthenticated, locked or unlocked, or with --json an \
-            object with status, serverUrl, userEmail, lastSync and touchId."
+            Prints unauthenticated, locked or unlocked, and on stderr why \
+            the last sync failed if it did; or with --json an object with \
+            status, serverUrl, userEmail, lastSync, touchId and syncError, \
+            why the last sync failed or null."
     )]
     Status {
         #[arg(long, help = "Display output as JSON")]
@@ -284,7 +286,9 @@ enum Opt {
             the password and notes. The editor to use is determined \
             by the value of the $VISUAL or $EDITOR environment variables. \
             The first line will be saved as the password and the \
-            remainder will be saved as a note."
+            remainder will be saved as a note. Only the help text that \
+            rbw adds to the file is removed; lines starting with # are \
+            kept."
     )]
     Add {
         #[arg(help = "Name of the password entry")]
@@ -471,7 +475,9 @@ enum Opt {
             The editor to use is determined  by the value of the \
             $VISUAL or $EDITOR environment variables. The first line \
             will be saved as the password and the remainder will be saved \
-            as a note.\n\n\
+            as a note. Only the help text that rbw adds to the file is \
+            removed; lines starting with # are kept. If the password and \
+            the notes are unchanged, nothing is saved.\n\n\
             With --field, only that field is edited: the entry name, \
             notes, a login's username, password, totp or uris (one per \
             line), or a custom field. When stdin is not a terminal, the \
@@ -541,8 +547,8 @@ enum Opt {
             Prints each profile's name, the RBW_PROFILE that selects it, and \
             its email, or with --json an array of objects with profile \
             (null for the default profile), userEmail and serverUrl. With \
-            --status, each object also has status, lastSync and touchId, as \
-            rbw status --json prints them."
+            --status, each object also has status, lastSync, touchId and \
+            syncError, as rbw status --json prints them."
     )]
     Profiles {
         #[arg(long, help = "Display output as JSON")]

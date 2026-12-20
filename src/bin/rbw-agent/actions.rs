@@ -1087,7 +1087,15 @@ pub async fn sync(
     let sync_flight = state.lock().await.sync_flight.clone();
     // boxed: the request and the answer it parses are large, and every
     // caller's future would carry them
-    sync_flight.run(Box::pin(sync_once(state))).await?;
+    sync_flight
+        .run(Box::pin(async {
+            let res = sync_once(state.clone()).await;
+            if let Err(e) = &res {
+                keep_sync_error(&state, e).await;
+            }
+            res
+        }))
+        .await?;
 
     if let Some(sock) = sock {
         respond_ack(sock).await?;
@@ -1146,6 +1154,53 @@ async fn sync_once(
     }
 
     Ok(())
+}
+
+// Keeps why a sync failed in the local copy of the vault, where rbw status
+// reads it without asking the agent, and where it outlives the agent and
+// the unlock; the next sync that succeeds clears it (see learn_sync).
+async fn keep_sync_error(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    error: &anyhow::Error,
+) {
+    // as a sync that succeeds writes the db: with the state locked, to the
+    // db as it is on disk now
+    let _locked = state.lock().await;
+    let Ok(mut db) = load_db().await else {
+        return;
+    };
+    if !note_sync_error(&mut db, error, std::time::SystemTime::now()) {
+        return;
+    }
+    if let Err(e) = save_db(&db).await {
+        log::warn!("failed to keep why the sync failed: {e:#}");
+    }
+}
+
+// Puts why a sync failed in the local copy of the vault, `db`, which the
+// caller then writes if this returns true. The message leaves out the
+// login's tokens. A profile that isn't logged in has no sync to tell of,
+// but for the sync that found that the server no longer accepts its login:
+// that sync forgot the tokens, and the error says why the profile is now
+// logged out.
+fn note_sync_error(
+    db: &mut rbw::db::Db,
+    error: &anyhow::Error,
+    at: std::time::SystemTime,
+) -> bool {
+    if db.needs_login()
+        && rbw::error::code(error) != rbw::protocol::ErrorCode::NotLoggedIn
+    {
+        return false;
+    }
+    let secrets: Vec<&str> =
+        [db.access_token.as_deref(), db.refresh_token.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+    let sync_error = rbw::db::SyncError::new(error, &secrets, at);
+    db.sync_error = Some(sync_error);
+    true
 }
 
 // What a sync leaves the unlocked agent to do once the local copy of the
@@ -1272,6 +1327,7 @@ fn learn_sync(
     }
     db.last_sync =
         Some(rbw::api::format_rfc3339(std::time::SystemTime::now()));
+    db.sync_error = None;
     Ok(Learned {
         keys,
         #[cfg(target_os = "macos")]
@@ -3120,5 +3176,86 @@ mod test {
         assert!(tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_failed_sync_is_kept_until_one_succeeds() {
+        let at = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_798_797_600);
+        let failed = |message: String| {
+            anyhow::Error::new(rbw::error::Error::RequestUnauthorized)
+                .context(message)
+                .context("failed to sync database from server")
+        };
+
+        // nothing to tell of a profile that isn't logged in
+        let mut db = rbw::db::Db::new();
+        assert!(!note_sync_error(
+            &mut db,
+            &anyhow::anyhow!("failed to find access token in db"),
+            at
+        ));
+        assert_eq!(db.sync_error, None);
+        // but for the sync that found its login gone, and forgot it
+        assert!(note_sync_error(
+            &mut db,
+            &anyhow::Error::new(rbw::error::Error::RefreshTokenInvalid),
+            at
+        ));
+        assert_eq!(db.sync_error.unwrap().code(), "not_logged_in");
+
+        let mut db = rbw::db::Db {
+            access_token: Some("access-token".to_string()),
+            refresh_token: Some("refresh-token".to_string()),
+            kdf: Some(rbw::api::KdfType::Pbkdf2),
+            iterations: Some(600_000),
+            protected_key: Some("2.key".to_string()),
+            last_sync: Some("2026-11-26T10:00:00Z".to_string()),
+            ..rbw::db::Db::new()
+        };
+        assert!(note_sync_error(
+            &mut db,
+            &failed("sent access-token and refresh-token".to_string()),
+            at
+        ));
+        let error = db.sync_error.clone().unwrap();
+        assert_eq!(error.code(), "not_logged_in");
+        assert_eq!(error.at, "2027-01-01T10:00:00Z");
+        assert_eq!(
+            error.message,
+            "failed to sync database from server: sent [redacted] and \
+             [redacted]: api request unauthorized"
+        );
+        // the last success stays as it was
+        assert_eq!(db.last_sync.as_deref(), Some("2026-11-26T10:00:00Z"));
+
+        // a later failure replaces it
+        let later = at + std::time::Duration::from_secs(60);
+        assert!(note_sync_error(
+            &mut db,
+            &rbw::error::coded(
+                rbw::protocol::ErrorCode::Network,
+                "the server can't be reached"
+            ),
+            later
+        ));
+        assert_eq!(db.sync_error.as_ref().unwrap().code(), "network");
+        assert_eq!(
+            db.sync_error.as_ref().unwrap().at,
+            "2027-01-01T10:01:00Z"
+        );
+
+        // and a sync that succeeds clears it
+        let state = crate::state::State::unlocked_for_test(keys());
+        let _learned = learn_sync(
+            &state,
+            &mut db,
+            None,
+            v1_sync("account"),
+            &no_known(),
+        )
+        .unwrap();
+        assert_eq!(db.sync_error, None);
+        assert_ne!(db.last_sync.as_deref(), Some("2026-11-26T10:00:00Z"));
     }
 }
