@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+* Man pages: `man rbw`, a page for each command (`man rbw-get`,
+  `man rbw-item-get`) and `man rbw-agent`, made from the same definitions
+  as `--help`. The release archives, the `.deb` packages, Homebrew and the
+  AUR package install them. `rbw gen-man DIR` writes them, for an install
+  with `cargo install` or `cargo binstall`.
+
 ### Fixed
 
 * An SSO login (`sso_id` set) no longer waits forever for the browser to
@@ -26,6 +34,7 @@
   stdout and stderr, such as the pipe at fd 3 that direnv reads an
   .envrc's exports from, and kept it, so direnv waited until the agent
   stopped. `rbw` no longer passes those files on to the agent it starts.
+* `rbw add --help` no longer breaks a line of its description in two.
 
 ## [1.21.0] - 2026-12-19
 
