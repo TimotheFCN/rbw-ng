@@ -498,6 +498,51 @@ impl SshSession {
     }
 }
 
+// Why the agent can't sign with a key of this type, if it can't: such a key
+// stays out of the list it gives (see actions::get_ssh_public_keys), so that
+// ssh doesn't offer it to a server only to fail. A security key signs on its
+// authenticator, which ssh reaches without an agent.
+pub fn unusable_key(
+    key: &ssh_agent_lib::ssh_key::public::KeyData,
+) -> Option<String> {
+    use ssh_agent_lib::ssh_key::public::KeyData;
+    match key {
+        KeyData::Ed25519(_) | KeyData::Ecdsa(_) | KeyData::Rsa(_) => None,
+        KeyData::SkEd25519(_) | KeyData::SkEcdsaSha2NistP256(_) => Some(
+            "it is a security key, which signs on its authenticator: ssh \
+             uses it without the agent, from its key file"
+                .to_string(),
+        ),
+        other => Some(format!(
+            "the agent doesn't sign with {} keys",
+            other.algorithm()
+        )),
+    }
+}
+
+// Why the agent refuses a signature before looking for its key, if it does.
+// An RSA signature with SHA-1 (ssh-rsa), which a server too old for
+// rsa-sha2-256 asks for, can't be passed on through ssh-agent-lib.
+fn refusal(
+    key: &ssh_agent_lib::ssh_key::public::KeyData,
+    flags: u32,
+) -> Option<String> {
+    if let Some(why) = unusable_key(key) {
+        return Some(why);
+    }
+    if matches!(key, ssh_agent_lib::ssh_key::public::KeyData::Rsa(_))
+        && flags & (SSH_AGENT_RSA_SHA2_256 | SSH_AGENT_RSA_SHA2_512) == 0
+    {
+        return Some(
+            "the agent signs with RSA keys only with rsa-sha2-256 or \
+             rsa-sha2-512, not with SHA-1 (ssh-rsa), which the server \
+             asked for; use an Ed25519 or ECDSA key with this server"
+                .to_string(),
+        );
+    }
+    None
+}
+
 // The SHA256 fingerprint of a host key, from its wire encoding.
 fn fingerprint(blob: &[u8]) -> Option<String> {
     let key = ssh_agent_lib::ssh_key::PublicKey::from_bytes(blob).ok()?;
@@ -781,6 +826,20 @@ impl ssh_agent_lib::agent::Session for SshSession {
                 self.request_identities().await?,
             )),
             Request::SignRequest(request) => {
+                // refused before anything is unlocked or asked, with a
+                // reason that names the key: ssh only says "agent refused
+                // operation"
+                if let Some(why) = refusal(&request.pubkey, request.flags) {
+                    log::warn!(
+                        "refused to sign with {}: {why}",
+                        ssh_agent_lib::ssh_key::PublicKey::new(
+                            request.pubkey,
+                            ""
+                        )
+                        .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+                    );
+                    return Ok(Response::Failure);
+                }
                 Ok(Response::SignResponse(self.sign(request).await?))
             }
             Request::Extension(extension) => match extension.name.as_str() {
@@ -881,65 +940,82 @@ impl ssh_agent_lib::agent::Session for SshSession {
             .to_string();
         self.confirm_sign(&key_name, &key, &request.data).await?;
 
-        match private_key.key_data() {
-            ssh_agent_lib::ssh_key::private::KeypairData::Ed25519(key) => key
-                .try_sign(&request.data)
-                .map_err(ssh_agent_lib::error::AgentError::other),
+        signature(&private_key, &key_name, &request.data, request.flags)
+    }
+}
 
-            ssh_agent_lib::ssh_key::private::KeypairData::Rsa(key) => {
-                let p = rsa::BigUint::from_bytes_be(key.private.p.as_bytes());
-                let q = rsa::BigUint::from_bytes_be(key.private.q.as_bytes());
-                let e = rsa::BigUint::from_bytes_be(key.public.e.as_bytes());
-                let rsa_key = rsa::RsaPrivateKey::from_p_q(p, q, e)
+// A signature of the data with the private key, as an SSH agent answers it.
+// `name` is the entry's, for the error. refusal() turned down what the
+// agent doesn't sign with.
+fn signature(
+    private_key: &ssh_agent_lib::ssh_key::PrivateKey,
+    name: &str,
+    data: &[u8],
+    flags: u32,
+) -> Result<ssh_agent_lib::ssh_key::Signature, ssh_agent_lib::error::AgentError>
+{
+    match private_key.key_data() {
+        ssh_agent_lib::ssh_key::private::KeypairData::Ed25519(key) => key
+            .try_sign(data)
+            .map_err(ssh_agent_lib::error::AgentError::other),
+
+        ssh_agent_lib::ssh_key::private::KeypairData::Rsa(key) => {
+            let p = rsa::BigUint::from_bytes_be(key.private.p.as_bytes());
+            let q = rsa::BigUint::from_bytes_be(key.private.q.as_bytes());
+            let e = rsa::BigUint::from_bytes_be(key.public.e.as_bytes());
+            let rsa_key = rsa::RsaPrivateKey::from_p_q(p, q, e)
+                .map_err(ssh_agent_lib::error::AgentError::other)?;
+
+            let mut rng = rand_8::rngs::OsRng;
+
+            let (algorithm, sig_bytes) = if flags & SSH_AGENT_RSA_SHA2_512
+                != 0
+            {
+                let signing_key =
+                    rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(rsa_key);
+                let signature = signing_key
+                    .try_sign_with_rng(&mut rng, data)
                     .map_err(ssh_agent_lib::error::AgentError::other)?;
 
-                let mut rng = rand_8::rngs::OsRng;
+                ("rsa-sha2-512", signature.to_bytes())
+            } else {
+                // refusal() turned down SHA-1 already
+                let signing_key =
+                    rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(rsa_key);
+                let signature = signing_key
+                    .try_sign_with_rng(&mut rng, data)
+                    .map_err(ssh_agent_lib::error::AgentError::other)?;
 
-                let (algorithm, sig_bytes) = if request.flags
-                    & SSH_AGENT_RSA_SHA2_512
-                    != 0
-                {
-                    let signing_key =
-                        rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(
-                            rsa_key,
-                        );
-                    let signature = signing_key
-                        .try_sign_with_rng(&mut rng, &request.data)
-                        .map_err(ssh_agent_lib::error::AgentError::other)?;
+                ("rsa-sha2-256", signature.to_bytes())
+            };
 
-                    ("rsa-sha2-512", signature.to_bytes())
-                } else if request.flags & SSH_AGENT_RSA_SHA2_256 != 0 {
-                    let signing_key =
-                        rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(
-                            rsa_key,
-                        );
-                    let signature = signing_key
-                        .try_sign_with_rng(&mut rng, &request.data)
-                        .map_err(ssh_agent_lib::error::AgentError::other)?;
-
-                    ("rsa-sha2-256", signature.to_bytes())
-                } else {
-                    let signing_key = rsa::pkcs1v15::SigningKey::<sha1::Sha1>::new_unprefixed(rsa_key);
-                    let signature = signing_key
-                        .try_sign_with_rng(&mut rng, &request.data)
-                        .map_err(ssh_agent_lib::error::AgentError::other)?;
-
-                    ("ssh-rsa", signature.to_bytes())
-                };
-
-                Ok(ssh_agent_lib::ssh_key::Signature::new(
-                    ssh_agent_lib::ssh_key::Algorithm::new(algorithm)
-                        .map_err(ssh_agent_lib::error::AgentError::other)?,
-                    sig_bytes,
-                )
-                .map_err(ssh_agent_lib::error::AgentError::other)?)
-            }
-
-            // TODO: Check which other key types are supported by bitwarden
-            other => Err(ssh_agent_lib::error::AgentError::Other(
-                format!("Unsupported key type: {other:?}").into(),
-            )),
+            Ok(ssh_agent_lib::ssh_key::Signature::new(
+                ssh_agent_lib::ssh_key::Algorithm::new(algorithm)
+                    .map_err(ssh_agent_lib::error::AgentError::other)?,
+                sig_bytes,
+            )
+            .map_err(ssh_agent_lib::error::AgentError::other)?)
         }
+
+        // with SHA-256, SHA-384 or SHA-512 for P-256, P-384 or P-521,
+        // as OpenSSH's ecdsa-sha2-* names say
+        ssh_agent_lib::ssh_key::private::KeypairData::Ecdsa(key) => key
+            .try_sign(data)
+            .map_err(ssh_agent_lib::error::AgentError::other),
+
+        // refusal() turned down the other types already; this is for a
+        // private key of another type than its entry's public key
+        other => Err(ssh_agent_lib::error::AgentError::Other(
+            format!(
+                "the private key of {name} is a {} key, which the \
+                 agent doesn't sign with",
+                other.algorithm().map_or_else(
+                    |_| "unknown".to_string(),
+                    |algorithm| algorithm.to_string()
+                )
+            )
+            .into(),
+        )),
     }
 }
 
@@ -1674,5 +1750,106 @@ mod tests {
         );
         assert!(!text.contains("no prompt for"), "{text}");
         assert_eq!(shown, 0);
+    }
+
+    fn random_key(
+        algorithm: ssh_agent_lib::ssh_key::Algorithm,
+    ) -> ssh_agent_lib::ssh_key::PrivateKey {
+        ssh_agent_lib::ssh_key::PrivateKey::random(
+            &mut rand_8::rngs::OsRng,
+            algorithm,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ecdsa_keys_with_a_short_scalar_sign() {
+        use signature::Verifier as _;
+
+        // keys whose scalar OpenSSH writes shorter than the curve's size
+        // (see rbw::ssh), as find_ssh_private_key reads them
+        for private in [
+            include_str!("../../testdata/ssh/ecdsa-p256-short"),
+            include_str!("../../testdata/ssh/ecdsa-p384-short"),
+            include_str!("../../testdata/ssh/ecdsa-p521-short"),
+        ] {
+            let key = rbw::ssh::private_key_from_openssh(private).unwrap();
+            let signed = signature(&key, "Deploy key", b"data", 0).unwrap();
+            key.public_key()
+                .key_data()
+                .verify(b"data", &signed)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn ecdsa_keys_sign_with_the_hash_of_their_curve() {
+        use signature::Verifier as _;
+        use ssh_agent_lib::ssh_key::{Algorithm, EcdsaCurve};
+
+        for curve in [
+            EcdsaCurve::NistP256,
+            EcdsaCurve::NistP384,
+            EcdsaCurve::NistP521,
+        ] {
+            let key = random_key(Algorithm::Ecdsa { curve });
+            assert_eq!(refusal(key.public_key().key_data(), 0), None);
+            let signed = signature(&key, "Deploy key", b"data", 0).unwrap();
+            assert_eq!(signed.algorithm(), Algorithm::Ecdsa { curve });
+            key.public_key()
+                .key_data()
+                .verify(b"data", &signed)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn rsa_keys_sign_only_with_sha2() {
+        use signature::Verifier as _;
+        use ssh_agent_lib::ssh_key::{Algorithm, HashAlg};
+
+        // the smallest size ssh-key makes, which is quicker to make
+        let key = ssh_agent_lib::ssh_key::PrivateKey::from(
+            ssh_agent_lib::ssh_key::private::RsaKeypair::random(
+                &mut rand_8::rngs::OsRng,
+                2048,
+            )
+            .unwrap(),
+        );
+        let public = key.public_key().key_data();
+        assert!(refusal(public, 0).unwrap().contains("SHA-1"));
+        for (flags, hash) in [
+            (SSH_AGENT_RSA_SHA2_256, HashAlg::Sha256),
+            (SSH_AGENT_RSA_SHA2_512, HashAlg::Sha512),
+        ] {
+            assert_eq!(refusal(public, flags), None);
+            let signed =
+                signature(&key, "Old server", b"data", flags).unwrap();
+            assert_eq!(
+                signed.algorithm(),
+                Algorithm::Rsa { hash: Some(hash) }
+            );
+            key.public_key()
+                .key_data()
+                .verify(b"data", &signed)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn security_keys_are_left_to_their_authenticator() {
+        use ssh_agent_lib::ssh_key::public::{
+            Ed25519PublicKey, KeyData, SkEd25519,
+        };
+
+        let key = KeyData::SkEd25519(SkEd25519::new(
+            Ed25519PublicKey([7; 32]),
+            "ssh:".to_string(),
+        ));
+        let why = unusable_key(&key).unwrap();
+        assert!(why.contains("security key"), "{why}");
+        assert_eq!(refusal(&key, SSH_AGENT_RSA_SHA2_512), Some(why));
+        let ed25519 = random_key(ssh_agent_lib::ssh_key::Algorithm::Ed25519);
+        assert_eq!(unusable_key(ed25519.public_key().key_data()), None);
     }
 }

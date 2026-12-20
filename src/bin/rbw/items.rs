@@ -410,9 +410,25 @@ pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
                 && ty.is_none_or(|ty| type_id(&entry.data) == ty.id())
         })
         .collect();
-    let mut items = each_item_json(&entries, secrets)?;
-    // entries that ask for the master password again and aren't open are
-    // listed without their secrets
+    let items = each_item_json(&entries, secrets)?;
+    print_json(&Value::Array(listed(&entries, items, |without| {
+        each_item_json(without, false)
+    })?))
+}
+
+// The items of rbw item list, from the result for each entry. Entries that
+// ask for the master password again and aren't open are listed without
+// their secrets, which `without` gives. Then an entry with a value rbw
+// can't decrypt is left out, as in commands::batch_decrypt_readable,
+// rather than failing the list: one whose secrets are closed is only found
+// out once it is decrypted without them.
+fn listed(
+    entries: &[&rbw::db::Entry],
+    mut items: Vec<anyhow::Result<Value>>,
+    without: impl FnOnce(
+        &[&rbw::db::Entry],
+    ) -> anyhow::Result<Vec<anyhow::Result<Value>>>,
+) -> anyhow::Result<Vec<Value>> {
     let closed: Vec<_> = items
         .iter()
         .enumerate()
@@ -424,15 +440,28 @@ pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
         .map(|(i, _)| i)
         .collect();
     if !closed.is_empty() {
-        let without: Vec<_> = closed.iter().map(|&i| entries[i]).collect();
-        for (i, item) in closed.into_iter().zip(items_json(&without, false)?)
-        {
-            items[i] = Ok(item);
+        let closed_entries: Vec<_> =
+            closed.iter().map(|&i| entries[i]).collect();
+        for (i, item) in closed.into_iter().zip(without(&closed_entries)?) {
+            items[i] = item;
         }
     }
-    print_json(&Value::Array(
-        items.into_iter().collect::<anyhow::Result<_>>()?,
-    ))
+    let mut left_out = vec![];
+    let listed = entries
+        .iter()
+        .zip(items)
+        .filter_map(|(entry, item)| match item {
+            Err(e) if rbw::error::code(&e) == ErrorCode::Unsupported => {
+                left_out.push((entry.id.as_str(), e));
+                None
+            }
+            item => Some(item),
+        })
+        .collect();
+    crate::commands::warn_left_out(
+        left_out.iter().map(|(id, error)| (*id, error)),
+    );
+    listed
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -931,10 +960,10 @@ fn ssh_public_key(private_key: &str) -> anyhow::Result<(String, String)> {
     if private_key.trim().is_empty() {
         return Err(invalid("an SSH key needs its private key"));
     }
-    let key = ssh_agent_lib::ssh_key::PrivateKey::from_openssh(private_key)
-        .map_err(|_| {
-        invalid("the private key isn't an OpenSSH private key")
-    })?;
+    let key =
+        rbw::ssh::private_key_from_openssh(private_key).map_err(|_| {
+            invalid("the private key isn't an OpenSSH private key")
+        })?;
     if key.is_encrypted() {
         return Err(invalid(
             "the private key has a passphrase; the SSH agent needs it without",
@@ -1657,5 +1686,34 @@ hR+hluo6BxMgeaE3LFX2AAAACHRlc3RAcmJ3AQIDBAU=
             let error = ssh_public_key(invalid).unwrap_err();
             assert_eq!(rbw::error::code(&error), ErrorCode::InvalidInput);
         }
+    }
+
+    #[test]
+    fn item_list_leaves_out_a_closed_entry_it_cant_read() {
+        let entries = entries();
+        let entries: Vec<_> = entries.iter().take(3).collect();
+        let fails = |code| -> anyhow::Result<Value> {
+            Err(coded(code, "cipherstring type 0 too old"))
+        };
+        // open: the first, closed: the other two, and once decrypted
+        // without its secrets, the second has a username rbw can't read
+        let items = vec![
+            Ok(json!(0)),
+            fails(ErrorCode::RepromptRequired),
+            fails(ErrorCode::RepromptRequired),
+        ];
+        let kept = listed(&entries, items, |without| {
+            assert_eq!(without, &entries[1..]);
+            Ok(vec![fails(ErrorCode::Unsupported), Ok(json!(2))])
+        })
+        .unwrap();
+        assert_eq!(kept, [json!(0), json!(2)]);
+
+        // any other failure still fails the list
+        let items = vec![Ok(json!(0)), fails(ErrorCode::RepromptRequired)];
+        assert!(listed(&entries[..2], items, |_| Ok(vec![fails(
+            ErrorCode::Other
+        )]))
+        .is_err());
     }
 }

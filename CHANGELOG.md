@@ -81,6 +81,35 @@
   `rbw search` and every lookup by name or address (`rbw get NAME` and the
   like) fail: it is left out of the search, with one warning for the entry
   on stderr.
+* A lookup by name whose exact matches the username or folder didn't
+  settle went on to the entries whose name only holds it, and could act
+  on one of those: with two `GitHub` logins (alice and bob) and a secure
+  note `GitHub recovery codes`, `rbw get GitHub` printed the note and
+  `rbw remove GitHub` deleted it, with status 0. Such a lookup now fails as
+  ambiguous, naming the exact matches.
+* A value in a format `rbw` can't decrypt, such as the AES-CBC format
+  without a MAC (cipher string type 0) of very old accounts, in any entry,
+  no longer makes `rbw list`, `rbw search`, `rbw item list` and every
+  lookup by name or address (`rbw get NAME` and the like) fail with
+  `unsupported`. An entry that they can't read for it (its name, or a value
+  that `rbw item list` shows) is left out, with one warning line for all
+  such entries on stderr and how to fix them once. A folder name in that
+  format leaves its entries in a folder `rbw` doesn't know. The entry is
+  still read by its id, and fails with `unsupported` where the command
+  needs the value, as for any value that doesn't decrypt.
+* A lookup by name or address no longer acts on another entry because of
+  one it can't read. An entry might be the one meant when its name is in
+  a format `rbw` can't decrypt, or when its folder (with `--folder`), its
+  username (with a username) or, for an address, one of its addresses
+  can't be read; before, such an entry was passed over, and a lookup could
+  find another: with an unreadable address on `GitHub`, `rbw get
+  https://github.com/login` found an entry for `https://github.com/enterprise`.
+  Now, when such an entry might match and the lookup would otherwise find
+  an entry, it fails, with the code of what can't be read, naming up to
+  five such entries and saying to give the id: with an unreadable `GitHub`
+  and a `GitHub Enterprise`, `rbw remove GitHub` removes nothing. When
+  nothing that `rbw` can read matches, it fails as before as finding no
+  entry, and names them.
 * `rbw get --full` shows the custom fields of secure notes, cards and
   identities, as it did for logins and SSH keys. A linked field says which
   value of the entry it shows, as `(linked to password)`, instead of an
@@ -97,6 +126,23 @@
   the server had it, blank lines, trailing spaces and all. `rbw add` keeps
   `#` lines in a new entry's notes too, and input piped to either command
   follows the same rules.
+* The SSH agent signs with ECDSA keys (P-256, P-384 and P-521). It listed
+  them, but every signature failed, so `ssh` said "agent refused operation".
+  `rbw item create` and the agent also read the ECDSA keys whose private
+  value OpenSSH writes shorter than the curve's size, as it does for a
+  quarter of P-521 keys and one in 512 of the others: `rbw item create`
+  refused them as no OpenSSH private key, and the agent couldn't sign with
+  them.
+* The SSH agent no longer lists security keys (`sk-ssh-ed25519@openssh.com`,
+  `sk-ecdsa-sha2-nistp256@openssh.com`) kept in the vault. It can't sign
+  with them, and listing them made `ssh` ask it instead of the security key:
+  now `ssh` uses the key from its key file. The agent's log says which
+  entries it leaves out, and why.
+* The SSH agent says in its log why it refuses an RSA signature with SHA-1
+  (`ssh-rsa`), which a server too old for `rsa-sha2-256` asks for, instead
+  of `Encoding(Length)`, and refuses it before unlocking the vault or asking
+  for confirmation. An entry whose private key can't be read no longer
+  stops the agent from signing with another entry that has the same key.
 
 ## [1.21.0] - 2026-12-19
 

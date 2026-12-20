@@ -206,6 +206,212 @@ def kinds(rbw, quiet):
     check("a broken SSH key is refused", error["code"] == "invalid_input", str(error))
 
 
+def security_key_file():
+    """The OpenSSH private key file of a security key (sk-ssh-ed25519), whose
+    key handle only its authenticator could use."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    kind = b"sk-ssh-ed25519@openssh.com"
+    raw = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    public = ssh_string(kind) + ssh_string(raw) + ssh_string(b"ssh:")
+    check_int = secrets.token_bytes(4)
+    private = (check_int + check_int + public + bytes([1])
+               + ssh_string(secrets.token_bytes(64)) + ssh_string(b"")
+               + ssh_string(b"security key"))
+    private += bytes(range(1, 8 - len(private) % 8 + 1)) if len(private) % 8 else b""
+    body = (b"openssh-key-v1\0" + ssh_string(b"none") + ssh_string(b"none")
+            + ssh_string(b"") + (1).to_bytes(4, "big") + ssh_string(public)
+            + ssh_string(private))
+    text = base64.b64encode(body).decode()
+    lines = "\n".join(text[i:i + 70] for i in range(0, len(text), 70))
+    return ("-----BEGIN OPENSSH PRIVATE KEY-----\n" + lines
+            + "\n-----END OPENSSH PRIVATE KEY-----\n")
+
+
+def ssh_key_types(rbw, quiet):
+    """The SSH agent signs with ECDSA keys of every curve, also those whose
+    private scalar OpenSSH writes short, leaves security keys out, and
+    refuses RSA with SHA-1 without failing the other keys."""
+    if not shutil.which("ssh-add") or not shutil.which("ssh-keygen"):
+        return
+    folder = tempfile.mkdtemp(dir=rbw.env["TMPDIR"])
+    socket_path = os.path.join(
+        rbw.env["XDG_RUNTIME_DIR"], "rbw-scripting-check", "ssh-agent-socket")
+    env = {**rbw.env, "SSH_AUTH_SOCK": socket_path}
+    # the ECDSA keys are the fixed ones of the unit tests, whose scalar
+    # starts with a zero byte; RSA keys have nothing of the kind
+    testdata = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "..", "src", "testdata", "ssh")
+    names = ("ecdsa256", "ecdsa384", "ecdsa521", "rsa3072")
+    for name in names[:3]:
+        for suffix in ("", ".pub"):
+            shutil.copy(os.path.join(testdata, f"ecdsa-p{name[5:]}-short{suffix}"),
+                        os.path.join(folder, name + suffix))
+    subprocess.run(["ssh-keygen", "-q", "-t", "rsa", "-b", "3072", "-N", "",
+                    "-C", "rsa3072", "-f", os.path.join(folder, "rsa3072")],
+                   check=True, timeout=60)
+    public_keys = {}
+    for name in names:
+        path = os.path.join(folder, name)
+        with open(path) as file:
+            created = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+                "type": 5, "name": name, "sshKey": {"privateKey": file.read()}}))
+        # only the agent signs
+        os.remove(path)
+        with open(path + ".pub") as file:
+            public_keys[name] = file.read().split()[1]
+        check(f"create reads the {name} key",
+              created["sshKey"]["publicKey"].split()[1] == public_keys[name], str(created))
+    security = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+        "type": 5, "name": "Security key", "sshKey": {"privateKey": security_key_file()}}))
+    listed = subprocess.run(["ssh-add", "-L"], capture_output=True, text=True, env=env,
+                            timeout=60).stdout
+    check("the SSH agent lists ECDSA and RSA keys",
+          all(key in listed for key in public_keys.values()), listed)
+    check("and leaves security keys out",
+          security["sshKey"]["publicKey"].split()[1] not in listed, listed)
+    message = os.path.join(folder, "message")
+    with open(message, "w") as file:
+        file.write("signed by the SSH agent\n")
+    for name in names:
+        public = os.path.join(folder, name + ".pub")
+        signed = subprocess.run(["ssh-keygen", "-Y", "sign", "-n", "file", "-f", public,
+                                 message], capture_output=True, text=True, env=env,
+                                timeout=60)
+        allowed = os.path.join(folder, "allowed")
+        with open(public) as key, open(allowed, "w") as file:
+            file.write("me@example.com " + key.read())
+        with open(message) as stdin:
+            verified = subprocess.run(
+                ["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", "me@example.com",
+                 "-n", "file", "-s", message + ".sig"], stdin=stdin,
+                capture_output=True, text=True, timeout=60)
+        check(f"the SSH agent signs with {name}", signed.returncode == 0
+              and verified.returncode == 0, signed.stderr + verified.stdout + verified.stderr)
+        os.remove(message + ".sig")
+    rsa_blob = base64.b64decode(public_keys["rsa3072"])
+    sign = lambda flags: (bytes([13]) + ssh_string(rsa_blob) + ssh_string(b"data")
+                          + flags.to_bytes(4, "big"))
+    # SSH_AGENT_FAILURE (5) for SHA-1, SSH_AGENT_SIGN_RESPONSE (14) for SHA-2
+    check("an RSA signature with SHA-1 is refused, and the agent goes on",
+          ssh_agent_answers(socket_path, sign(0), sign(2), sign(4)) == [5, 14, 14])
+    shutil.rmtree(folder)
+
+
+def old_cipher_format(rbw, quiet, server, email, password):
+    """An entry with a value in the AES-CBC format without a MAC of very old
+    accounts (cipher string type 0) fails alone, with `unsupported`, and the
+    rest of the vault reads. A lookup by name that it might be meant by
+    stops there, rather than act on another entry."""
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    call, user_key, _ = vault_keys(server, email, password)
+    user_id = call("/api/accounts/profile")["id"]
+    seal = lambda text: encrypt(user_key[:32], user_key[32:], text.encode())
+
+    def type_0(text):
+        iv = secrets.token_bytes(16)
+        padder = padding.PKCS7(128).padder()
+        padded = padder.update(text.encode()) + padder.finalize()
+        encryptor = Cipher(algorithms.AES(user_key[:32]), modes.CBC(iv)).encryptor()
+        return "0." + b64(iv) + "|" + b64(encryptor.update(padded) + encryptor.finalize())
+
+    def create(**item):
+        return call("/api/ciphers", {**item, "encryptedFor": user_id})["id"]
+
+    old_id = create(type=2, name=type_0("Gitea"), secureNote={"type": 0})
+    # asks for the master password again: its username is read only once
+    # item list --secrets lists it without its secrets
+    closed = create(type=1, name=seal("Old closed"), reprompt=1, login={
+        "username": type_0("old user"), "password": seal("x")})
+    enterprise = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+        "type": 2, "name": "Gitea Enterprise", "notes": "x"}))["id"]
+    rbw.run("sync", env=quiet)
+
+    result = rbw.run("item", "list", env=quiet)
+    listed = [item["id"] for item in json.loads(result.stdout)]
+    check("an entry in a format too old is left out of item list",
+          old_id not in listed and closed not in listed and len(listed) > 0, str(listed))
+    check("with one line for them, and how to fix it once",
+          result.stderr.count("left out 2 entries") == 1
+          and old_id in result.stderr and closed in result.stderr
+          and result.stderr.count("rotate your account encryption key") == 1, result.stderr)
+    listed = [item["id"] for item in rbw.json("item", "list", "--secrets", env=quiet)]
+    check("item list --secrets leaves out a closed entry with a value too old",
+          closed not in listed and enterprise in listed, str(listed))
+    check("and of list, while the others read",
+          "GitHub" in rbw.run("list", env=quiet).stdout.splitlines())
+    error = rbw.error("item", "get", old_id)
+    check("reading it fails with unsupported", error["code"] == "unsupported"
+          and "type 0" in error["message"], str(error))
+
+    for command in [("get",), ("remove",)]:
+        error = rbw.error(*command, "Gitea")
+        check(f"rbw {command[0]} by a name the old entry may have stops there",
+              error["code"] == "unsupported" and old_id in error["message"]
+              and "exact name, or give its id" in error["message"], str(error))
+    error = rbw.error("get", "Gitee")
+    check("a name nothing matches finds no entry, and says what can't be read",
+          error["code"] == "other" and "no entry found" in error["message"]
+          and old_id in error["message"], str(error))
+    rbw.run("sync", env=quiet)
+    check("and removes nothing",
+          rbw.json("item", "get", enterprise, env=quiet)["name"] == "Gitea Enterprise")
+    for cipher in (old_id, closed, enterprise):
+        call(f"/api/ciphers/{cipher}", method="DELETE")
+
+    folder = call("/api/folders", {"name": type_0("Old folder")})["id"]
+    in_folder = create(type=2, name=seal("Old folder note"), notes=seal("kept"),
+                       secureNote={"type": 0}, folderId=folder)
+    work = call("/api/folders", {"name": seal("Work")})["id"]
+    in_work = create(type=2, name=seal("Old folder note 2"), notes=seal("work"),
+                     secureNote={"type": 0}, folderId=work)
+    try:
+        rbw.run("sync", env=quiet)
+        listed = rbw.run("list", "--fields", "name,folder", env=quiet).stdout.splitlines()
+        check("an entry in a folder whose name is too old is listed, in no folder",
+              "Old folder note\t" in listed, str(listed))
+        check("and found by name", rbw.run("get", "Old folder note", env=quiet).stdout == "kept\n")
+        error = rbw.error("get", "Old folder note", "--folder", "Work")
+        check("but not guessed at with --folder, rather than find another entry",
+              error["code"] == "unsupported" and in_folder in error["message"], str(error))
+        error = rbw.error("get", "Old folder note", "--folder", "Travel")
+        check("and a folder nothing is in finds no entry",
+              error["code"] == "other" and in_folder in error["message"], str(error))
+    finally:
+        for cipher in (in_folder, in_work):
+            call(f"/api/ciphers/{cipher}", method="DELETE")
+        for gone in (folder, work):
+            call(f"/api/folders/{gone}", method="DELETE")
+        rbw.run("sync", env=quiet)
+
+
+def ambiguous_names(rbw, quiet):
+    """A name that several entries have exactly fails as ambiguous, rather
+    than find an entry whose name only holds it."""
+    created = [rbw.json("item", "create", env=quiet, stdin=json.dumps(item))["id"]
+               for item in ({"type": 1, "name": "Forge", "login": {"username": "alice"}},
+                            {"type": 1, "name": "Forge", "login": {"username": "bob",
+                                                                  "password": "bob's"}},
+                            {"type": 2, "name": "Forge recovery codes", "notes": "codes",
+                             "secureNote": {"type": 0}})]
+    for command in ("get", "remove"):
+        error = rbw.error(command, "Forge")
+        check(f"rbw {command} of a name two entries have fails as ambiguous",
+              error["code"] == "other" and "multiple entries found" in error["message"]
+              and "recovery" not in error["message"], str(error))
+    rbw.run("sync", env=quiet)
+    check("and removes nothing",
+          rbw.json("item", "get", created[2], env=quiet)["notes"] == "codes")
+    check("a username settles it",
+          rbw.run("get", "Forge", "bob", env=quiet).stdout == "bob's\n")
+    for cipher in created:
+        rbw.run("item", "delete", cipher, env=quiet)
+
+
 def folders(rbw, quiet):
     """Folders, also empty ones, and entries in them."""
     folder = rbw.json("folder", "create", "Travel", env=quiet)
@@ -1952,6 +2158,9 @@ def scenario(server, password):
         check("create takes base64 JSON", mail["login"]["uris"][0]["match"] == 3)
 
         kinds(rbw, quiet)
+        ssh_key_types(rbw, quiet)
+        old_cipher_format(rbw, quiet, server, email, password)
+        ambiguous_names(rbw, quiet)
         editor(rbw, quiet)
         organizations(rbw, quiet, shared_id, server, email, password)
         folders(rbw, quiet)

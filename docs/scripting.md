@@ -411,6 +411,28 @@ seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
 `ssh_confirm_ttl` or `ssh_unlock_with_device` applies to a running agent at
 once, without locking the vault; any other change stops the agent.
 
+### Proxies
+
+`rbw` and the agent send their requests through the proxy that
+`HTTPS_PROXY` (for an `https` server), `HTTP_PROXY` (for an `http` server)
+or `ALL_PROXY` names, in upper or lower case, except to the hosts that
+`NO_PROXY` lists. The proxy must be an HTTP proxy: a SOCKS proxy
+(`socks5://`) makes every request fail.
+
+The agent logs in and syncs, with the variables it had when it started,
+while `rbw` makes the changes to entries and folders, and fetches icons
+(`rbw icon`), with its own. After a
+change of proxy, run `rbw stop-agent`, which locks the vault, so that the
+next command starts an agent with the new variables. An agent that runs as
+a service (`rbw ssh-agent install`) takes them from the service manager
+instead: set them with `systemctl --user set-environment` (and in
+`~/.config/environment.d` for the next login) or `launchctl setenv`, then
+run `rbw stop-agent`.
+
+The agent connects to the server's notifications without a proxy. Where
+the server can only be reached through one, the agent doesn't hear of
+changes made elsewhere and syncs every `sync_interval` seconds instead.
+
 ## Status
 
 ```sh
@@ -514,6 +536,17 @@ Archived entries are left out of `rbw item list`. `--type` decrypts only the
 entries of that type, which is faster than filtering the whole list. An
 unknown id, or a field the entry doesn't have, fails with `not_found`.
 
+An entry with a value in a format `rbw` can't decrypt, such as the AES-CBC
+format without a MAC (cipher string type 0) of very old accounts that
+never rotated their encryption key, is left out of `rbw item list`,
+`rbw list` and `rbw search`, with a warning on stderr that names it (one
+line for all such entries). A lookup by name that it might be meant by
+fails rather than find another entry (see
+[`rbw get`, `rbw list` and `rbw search`](#rbw-get-rbw-list-and-rbw-search)).
+Reading that entry, with `rbw item get` or `rbw get` and its id, fails with
+`unsupported`. Rotating the account's encryption key in the web vault
+re-encrypts it in the current format.
+
 `--with-code` spares a program that shows a login with its code a second
 command. A login without a TOTP secret, or with one that isn't a valid secret,
 gets no `totpCode`, and `get` still prints it.
@@ -596,7 +629,15 @@ handed out. Its id still finds it, in every command that takes one.
 and only them: `rbw list --archived --fields id,name` gives their ids.
 
 A lookup by name tries exact names first, then names that hold what was
-typed. When an archived entry matches at a step where no live one does, the
+typed; an address is matched the same way at both steps. The first step
+that matches any entry decides: it finds the one entry that matches, or the
+one without a username (or folder) when none was asked for, and otherwise
+fails as ambiguous (`multiple entries found`), naming the matches. It never
+goes on to the next step, where another entry could be found: with two
+`GitHub` logins and a note `GitHub recovery codes`, `rbw remove GitHub`
+fails.
+
+When an archived entry matches at a step where no live one does, the
 lookup stops there and fails with an error that says an archived entry
 matches, rather than going on to a live entry that matches less closely:
 with an archived `foo` and a live `foobar`, `rbw get foo`, `rbw edit foo`
@@ -626,10 +667,43 @@ warns. A value that the entry doesn't have is no failure: `rbw get` prints
 nothing, says so on stderr and exits 0, and an empty value prints an empty
 line.
 
-`rbw list`, `rbw search` and the lookup by name or address go on past a
-username, an address, notes or a custom field that doesn't decrypt: it is
-left out, so it matches nothing, with a warning on stderr. A name or a
-folder name that doesn't decrypt, in any entry, fails these commands.
+`rbw list` and `rbw search` go on past a username, an address, notes or a
+custom field that doesn't decrypt: it is left out, so it matches nothing,
+with a warning on stderr. An entry whose name is in a format `rbw` can't
+decrypt (`unsupported`) is left out of them, with one warning line for all
+such entries and how to fix them once, and a folder name in such a format
+leaves its entries in a folder `rbw` doesn't know: `rbw list --fields
+folder` shows none, and `rbw search --folder` doesn't find them. Any other
+failure to decrypt a name or a folder name fails these commands, and
+lookups.
+
+A lookup by name or address never acts on an entry because of what it
+can't read. An entry might be the one meant, though `rbw` can't tell, when
+its name is in a format `rbw` can't decrypt, when its folder can't be read
+and `--folder` was given, when its username can't be read and a username
+was given, or, in a lookup by address, when one of its addresses can't be
+read. Then:
+
+* When no entry that `rbw` can read matches, the lookup fails as for a
+  name that finds no entry, with code `other`, and the error names the
+  entries it couldn't read.
+* When no entry matches the name exactly and one in scope (archived ones
+  included) has a name `rbw` can't read, a lookup that would find an entry
+  whose name only holds what was typed fails instead: with an unreadable
+  `GitHub` and a `GitHub Enterprise`, `rbw remove GitHub` fails and removes
+  nothing. An exact name still finds the entry `rbw` can read.
+* An entry that matches but for a folder or a username `rbw` can't read,
+  or, in a lookup by address, an entry with a name or an address it can't
+  read, makes the lookup fail at that step and the next, even when an entry
+  that `rbw` can read matches too.
+* Without `--folder`, an entry whose folder `rbw` can't read isn't taken for
+  one in no folder (nor, without a username, for one without a username).
+
+These errors name five of the entries at most, say to give the entry's id
+(or its exact name, where that settles it), and have the code of the value
+`rbw` couldn't read: `unsupported` for the old format, which rotating the account's
+encryption key in the web vault rewrites, and `other` for a value that
+doesn't decrypt. The id of an entry always finds it.
 
 `rbw get --full` lists the custom fields of every kind of entry, one
 `name: value` line each. A linked field, which has no value of its own,
@@ -911,7 +985,12 @@ its service, so the vault locks.
   `agent` is `rbw` (this profile), `other`, `none` or `unknown`, with its
   `socket`.
 
-The keys the agent serves are the vault's SSH key entries.
+The keys the agent serves are the vault's SSH key entries: Ed25519, ECDSA
+(P-256, P-384, P-521) and RSA keys. It signs with RSA keys with
+`rsa-sha2-256` or `rsa-sha2-512`, not with SHA-1 (`ssh-rsa`), which only
+servers older than OpenSSH 7.2 ask for. It leaves security keys
+(`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`) out,
+since they sign on their authenticator: `ssh` uses them from their key file.
 
 With `ssh_confirm` on, the agent asks before each signature (Touch ID on
 macOS, a graphical pinentry elsewhere), and refuses the signature when the
