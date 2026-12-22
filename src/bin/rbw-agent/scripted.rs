@@ -239,7 +239,16 @@ pub async fn login_with(
             ))
         }
         Err(rbw::error::Error::IncorrectPassword { message }) => {
-            if token.is_some() {
+            if token.is_some() && method.is_none() {
+                Err(coded(
+                    ErrorCode::IncorrectCode,
+                    // the message tells a wrong password, too
+                    format!(
+                        "new device verification failed: {message} (log in \
+                         without a code to have a new one emailed)"
+                    ),
+                ))
+            } else if token.is_some() {
                 Err(coded(
                     ErrorCode::IncorrectCode,
                     format!(
