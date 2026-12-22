@@ -792,6 +792,13 @@ enum Item {
             help = "List only the entries of this type"
         )]
         ty: Option<items::ItemType>,
+        #[arg(
+            long,
+            help = "Print an object instead, with the entries in items and, \
+                in leftOut, the id, type and error code of those that rbw \
+                can't read or whose type it doesn't know"
+        )]
+        with_left_out: bool,
     },
     #[command(about = "Show one entry, or one of its fields")]
     Get {
@@ -1225,7 +1232,11 @@ fn run(opt: Opt) -> anyhow::Result<()> {
         } => scripting::unlock(password_stdin, session, touch_id, device),
         Opt::Status { json } => scripting::status(json),
         Opt::Item { item } => match item {
-            Item::List { secrets, ty } => items::list(secrets, ty),
+            Item::List {
+                secrets,
+                ty,
+                with_left_out,
+            } => items::list(secrets, ty, with_left_out),
             Item::Get {
                 id,
                 field,

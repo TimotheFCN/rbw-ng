@@ -376,10 +376,20 @@ pub fn encrypted_name(
 // warning for one that doesn't decrypt, so that it doesn't hide the entry's
 // other values or attachments. An entry that is closed is an error, and so
 // is what keeps every name from being decrypted.
-pub fn readable_name(
+fn readable_name(
     entry: &rbw::db::Entry,
     attachment: &rbw::db::Attachment,
     name: Result<String, rbw::protocol::DecryptError>,
+) -> anyhow::Result<Option<String>> {
+    readable_name_or_warn(entry, attachment, name, crate::text::warn)
+}
+
+// The same, with the warning going to `warn`.
+pub fn readable_name_or_warn(
+    entry: &rbw::db::Entry,
+    attachment: &rbw::db::Attachment,
+    name: Result<String, rbw::protocol::DecryptError>,
+    warn: impl FnOnce(String),
 ) -> anyhow::Result<Option<String>> {
     match name {
         Ok(name) => Ok(Some(name)),
@@ -389,7 +399,7 @@ pub fn readable_name(
                 None | Some(ErrorCode::Other | ErrorCode::Unsupported)
             ) =>
         {
-            crate::text::warn(format_args!(
+            warn(format!(
                 "failed to decrypt the name of the attachment {} of the \
                  entry {}: {}",
                 attachment.id, entry.id, error.error

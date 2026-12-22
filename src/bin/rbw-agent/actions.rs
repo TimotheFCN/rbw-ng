@@ -1322,6 +1322,7 @@ fn learn_sync(
     db.organizations = synced.organizations;
     db.collections = synced.collections;
     db.left_out_keys = synced.left_out_keys;
+    db.unknown_items = synced.unknown_items;
     // a locked vault can't vouch for the new vault, nor can one that is
     // about to lock; the old MACs still do if it didn't change, as they
     // are checked against it
@@ -3861,6 +3862,7 @@ mod test {
             organizations: vec![],
             collections: vec![],
             left_out_keys: vec![],
+            unknown_items: vec![],
         };
         let mut password = rbw::locked::Vec::new();
         password.extend(fixture["password"].as_str().unwrap().bytes());
@@ -3919,6 +3921,7 @@ mod test {
             organizations: vec![],
             collections: vec![],
             left_out_keys: vec![],
+            unknown_items: vec![],
         }
     }
 

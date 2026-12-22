@@ -607,6 +607,18 @@ pub struct ItemKey {
     pub key: String,
 }
 
+// An item that the last sync had but that isn't among the entries, as rbw
+// has no type for it or the server sent it without its values.
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq,
+)]
+pub struct UnknownItem {
+    pub id: String,
+    // Bitwarden's number for the type, if the server sent one
+    #[serde(rename = "type")]
+    pub ty: Option<u8>,
+}
+
 // A file attached to an entry. Its contents stay on the server.
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, Eq, PartialEq,
@@ -729,6 +741,11 @@ pub struct Db {
     // the keys of attachments with them (see reprompt.rs)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out_keys: Vec<ItemKey>,
+    // the items of types rbw doesn't know, but for those archived or in the
+    // trash, for programs to say that a list isn't complete. dbs from before
+    // rbw-ng 1.23 have none until the next sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_items: Vec<UnknownItem>,
     // when the agent last synced, as RFC 3339
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync: Option<String>,

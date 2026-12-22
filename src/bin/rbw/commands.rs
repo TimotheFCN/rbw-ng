@@ -5839,6 +5839,16 @@ pub fn new_entry(
 // like the others. Every caller has unlocked the agent first, and none
 // saves this copy.
 pub fn load_db() -> anyhow::Result<rbw::db::Db> {
+    load_db_or_else(|entry, error| {
+        log::warn!("skipping the entry {}: {}", entry.id, error.error);
+    })
+}
+
+// The same, with each sealed entry that doesn't open, and so isn't in the
+// db, going to `unopened` rather than to a warning.
+pub fn load_db_or_else(
+    unopened: impl FnMut(rbw::db::Entry, rbw::protocol::DecryptError),
+) -> anyhow::Result<rbw::db::Db> {
     let config = rbw::config::Config::load()?;
     let mut db = config.email.as_ref().map_or_else(
         || Err(anyhow::anyhow!("failed to find email address in config")),
@@ -5847,11 +5857,19 @@ pub fn load_db() -> anyhow::Result<rbw::db::Db> {
                 .map_err(anyhow::Error::new)
         },
     )?;
-    open_sealed_entries(&mut db)?;
+    open_sealed_entries(&mut db, crate::actions::open_entries, unopened)?;
     Ok(db)
 }
 
-fn open_sealed_entries(db: &mut rbw::db::Db) -> anyhow::Result<()> {
+fn open_sealed_entries(
+    db: &mut rbw::db::Db,
+    open: impl FnOnce(
+        Vec<rbw::db::Entry>,
+    ) -> anyhow::Result<
+        Vec<Result<rbw::db::Entry, rbw::protocol::DecryptError>>,
+    >,
+    mut unopened: impl FnMut(rbw::db::Entry, rbw::protocol::DecryptError),
+) -> anyhow::Result<()> {
     let sealed: Vec<_> = db
         .entries
         .iter()
@@ -5862,7 +5880,7 @@ fn open_sealed_entries(db: &mut rbw::db::Db) -> anyhow::Result<()> {
         return Ok(());
     }
     let count = sealed.len();
-    let mut opened = crate::actions::open_entries(sealed)?.into_iter();
+    let mut opened = open(sealed)?.into_iter();
     if opened.len() != count {
         return Err(anyhow::anyhow!(
             "the agent opened {} entries of {count}",
@@ -5890,12 +5908,8 @@ fn open_sealed_entries(db: &mut rbw::db::Db) -> anyhow::Result<()> {
             // like an item of a type rbw-ng doesn't show, rather than
             // failing every command
             Err(error) => {
-                log::warn!(
-                    "skipping the entry {}: {}",
-                    entry.id,
-                    error.error
-                );
                 failed.insert(entry.id.clone());
+                unopened(entry.clone(), error);
             }
         }
     }
@@ -5933,6 +5947,64 @@ mod test {
     // A name written by someone else, as the agent would return it.
     const PAYLOAD: &str =
         "AUDIT\u{1b}]52;c;RVZJTA==\u{7}\rspoofed\u{1b}[2KEND";
+
+    #[test]
+    fn a_sealed_entry_that_doesnt_open_is_told_apart() {
+        let entry = |id: &str, blob: Option<&str>| rbw::db::Entry {
+            id: id.to_string(),
+            blob: blob.map(str::to_string),
+            ..make_entry(id, None, None, &[]).0
+        };
+        let mut db = rbw::db::Db::new();
+        db.entries = vec![
+            entry("newer", Some("a")),
+            entry("not sealed", None),
+            entry("opens", Some("b")),
+            entry("wrong key", Some("c")),
+        ];
+        let error = |error: &str, code| rbw::protocol::DecryptError {
+            error: error.to_string(),
+            code: Some(code),
+        };
+        let mut unopened = vec![];
+        open_sealed_entries(
+            &mut db,
+            |sealed| {
+                Ok(sealed
+                    .into_iter()
+                    .map(|entry| match entry.id.as_str() {
+                        "newer" => Err(error(
+                            "format version 2",
+                            rbw::protocol::ErrorCode::Unsupported,
+                        )),
+                        "wrong key" => Err(error(
+                            "invalid mac",
+                            rbw::protocol::ErrorCode::Other,
+                        )),
+                        _ => Ok(entry),
+                    })
+                    .collect())
+            },
+            |entry, error| unopened.push((entry.id, error.code)),
+        )
+        .unwrap();
+        let ids: Vec<_> =
+            db.entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["not sealed", "opens"]);
+        assert_eq!(
+            unopened,
+            [
+                (
+                    "newer".to_string(),
+                    Some(rbw::protocol::ErrorCode::Unsupported)
+                ),
+                (
+                    "wrong key".to_string(),
+                    Some(rbw::protocol::ErrorCode::Other)
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn a_list_line_cannot_carry_terminal_commands() {

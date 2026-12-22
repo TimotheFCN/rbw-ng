@@ -303,12 +303,24 @@ fn collect_entry_cipherstrings<'a>(
     }
 }
 
-// The JSON of each entry, or why it couldn't be decrypted, with one request
-// to the agent.
+// What one request to the agent gives for some entries.
+struct Decrypted {
+    // the JSON of each entry, or why it couldn't be decrypted
+    items: Vec<anyhow::Result<Value>>,
+    // whether any value was decrypted. If none was, the failures may not be
+    // the entries' own: a vault that was locked meanwhile fails every value,
+    // with the code that a damaged one has. The agent keeps its state for
+    // the whole request, so one value that decrypts rules that out.
+    any: bool,
+}
+
+// The JSON of each entry, with one request to the agent. `warn` gets what is
+// to say of an entry that decrypts otherwise.
 fn each_item_json(
     entries: &[&rbw::db::Entry],
     secrets: bool,
-) -> anyhow::Result<Vec<anyhow::Result<Value>>> {
+    mut warn: impl FnMut(&rbw::db::Entry, String),
+) -> anyhow::Result<Decrypted> {
     let mut wanted = vec![];
     let mut cipherstrings = vec![];
     for entry in entries {
@@ -327,8 +339,10 @@ fn each_item_json(
             }));
         }
     }
-    let mut plaintexts = crate::actions::decrypt_many(wanted)?.into_iter();
-    Ok(entries
+    let plaintexts = crate::actions::decrypt_many(wanted)?;
+    let any = plaintexts.iter().any(Result::is_ok);
+    let mut plaintexts = plaintexts.into_iter();
+    let items = entries
         .iter()
         .map(|entry| {
             let mut failed = None;
@@ -352,8 +366,11 @@ fn each_item_json(
                 let mut attachments = vec![];
                 for attachment in entry.attachments() {
                     let name = plaintexts.next().map_or(Ok(None), |name| {
-                        crate::attachments::readable_name(
-                            entry, attachment, name,
+                        crate::attachments::readable_name_or_warn(
+                            entry,
+                            attachment,
+                            name,
+                            |warning| warn(entry, warning),
                         )
                     });
                     match name {
@@ -372,14 +389,22 @@ fn each_item_json(
             }
             failed.map_or(Ok(item), Err)
         })
-        .collect())
+        .collect();
+    Ok(Decrypted { items, any })
+}
+
+fn warn_now(_: &rbw::db::Entry, warning: String) {
+    crate::text::warn(warning);
 }
 
 fn items_json(
     entries: &[&rbw::db::Entry],
     secrets: bool,
 ) -> anyhow::Result<Vec<Value>> {
-    each_item_json(entries, secrets)?.into_iter().collect()
+    each_item_json(entries, secrets, warn_now)?
+        .items
+        .into_iter()
+        .collect()
 }
 
 pub fn print_json(value: &Value) -> anyhow::Result<()> {
@@ -426,42 +451,137 @@ impl ItemType {
     }
 }
 
-pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
-    crate::commands::unlock()?;
-    let db = crate::commands::load_db()?;
+pub fn list(
+    secrets: bool,
+    ty: Option<ItemType>,
+    with_left_out: bool,
+) -> anyhow::Result<()> {
     // archived entries stay out of lists, as in the official clients, and
     // entries of other types aren't decrypted at all
-    let entries: Vec<_> = db
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.discoverable()
-                && ty.is_none_or(|ty| type_id(&entry.data) == ty.id())
-        })
-        .collect();
-    let items = each_item_json(&entries, secrets)?;
-    print_json(&Value::Array(listed(&entries, items, |without| {
-        each_item_json(without, false)
-    })?))
+    let asked_for = |entry: &rbw::db::Entry| {
+        entry.discoverable()
+            && ty.is_none_or(|ty| type_id(&entry.data) == ty.id())
+    };
+    crate::commands::unlock()?;
+    if with_left_out {
+        return list_with_left_out(secrets, ty, asked_for);
+    }
+    let db = crate::commands::load_db()?;
+    let entries: Vec<_> =
+        db.entries.iter().filter(|entry| asked_for(entry)).collect();
+    let (items, unreadable) = listed(
+        &entries,
+        each_item_json(&entries, secrets, warn_now)?,
+        false,
+        |without| each_item_json(without, false, warn_now),
+    )?;
+    // before the error of an entry that fails the list
+    crate::commands::warn_left_out(
+        unreadable
+            .iter()
+            .map(|(entry, error)| (entry.id.as_str(), error)),
+    );
+    print_json(&Value::Array(items?))
 }
+
+// An object with the list and what it leaves out. Stderr has nothing on the
+// entries left out: neither that, nor what else rbw noticed of them.
+fn list_with_left_out(
+    secrets: bool,
+    ty: Option<ItemType>,
+    asked_for: impl Fn(&rbw::db::Entry) -> bool,
+) -> anyhow::Result<()> {
+    let mut unopened = vec![];
+    let db = crate::commands::load_db_or_else(|entry, error| {
+        if asked_for(&entry) {
+            unopened.push((entry, error.into_error()));
+        }
+    })?;
+    let entries: Vec<_> =
+        db.entries.iter().filter(|entry| asked_for(entry)).collect();
+    let mut warnings = vec![];
+    let decrypted = each_item_json(&entries, secrets, |entry, warning| {
+        warnings.push((entry.id.clone(), warning));
+    })?;
+    let (items, unreadable) = listed(&entries, decrypted, true, |without| {
+        each_item_json(without, false, warn_now)
+    })?;
+    for (id, warning) in warnings {
+        if !unreadable.iter().any(|(entry, _)| entry.id == id) {
+            crate::text::warn(warning);
+        }
+    }
+    let left_out = left_out_json(
+        unopened
+            .iter()
+            .map(|(entry, error)| (entry, error))
+            .chain(unreadable.iter().map(|(entry, error)| (*entry, error))),
+        &db.unknown_items,
+        ty,
+    )?;
+    print_json(&json!({"items": items?, "leftOut": left_out}))
+}
+
+// The leftOut of rbw item list --with-left-out: the entries rbw can't read,
+// then the items of types it doesn't know, which the agent leaves out of
+// the entries at each sync. Only what isn't secret: an error's message could
+// quote a value.
+fn left_out_json<'a>(
+    unreadable: impl Iterator<Item = (&'a rbw::db::Entry, &'a anyhow::Error)>,
+    unknown: &[rbw::db::UnknownItem],
+    ty: Option<ItemType>,
+) -> anyhow::Result<Vec<Value>> {
+    let unreadable = unreadable.map(|(entry, error)| {
+        (
+            entry.id.as_str(),
+            Some(type_id(&entry.data)),
+            rbw::error::code(error),
+        )
+    });
+    let unknown = unknown
+        .iter()
+        .filter(|item| ty.is_none_or(|ty| item.ty == Some(ty.id())))
+        .map(|item| (item.id.as_str(), item.ty, ErrorCode::Unsupported));
+    unreadable
+        .chain(unknown)
+        .map(|(id, ty, code)| {
+            // {"code": "..."}, as in a JSON error
+            let mut left_out = serde_json::to_value(code)
+                .context("failed to write the error code")?;
+            left_out["id"] = json!(id);
+            left_out["type"] = json!(ty);
+            Ok(left_out)
+        })
+        .collect()
+}
+
+// The items of rbw item list, or the error of the entry that failed it, and
+// the entries left out of it (up to that one), each with why.
+type Listed<'a> = (
+    anyhow::Result<Vec<Value>>,
+    Vec<(&'a rbw::db::Entry, anyhow::Error)>,
+);
 
 // The items of rbw item list, from the result for each entry. Entries that
 // ask for the master password again and aren't open are listed without
 // their secrets, which `without` gives. Then an entry with a value rbw
 // can't decrypt is left out, as in commands::batch_decrypt_readable,
 // rather than failing the list: one whose secrets are closed is only found
-// out once it is decrypted without them.
-fn listed(
-    entries: &[&rbw::db::Entry],
-    mut items: Vec<anyhow::Result<Value>>,
-    without: impl FnOnce(
-        &[&rbw::db::Entry],
-    ) -> anyhow::Result<Vec<anyhow::Result<Value>>>,
-) -> anyhow::Result<Vec<Value>> {
+// out once it is decrypted without them. A damaged entry fails the list,
+// unless `damaged_too` has it left out as well.
+fn listed<'a>(
+    entries: &[&'a rbw::db::Entry],
+    decrypted: Decrypted,
+    damaged_too: bool,
+    without: impl FnOnce(&[&rbw::db::Entry]) -> anyhow::Result<Decrypted>,
+) -> anyhow::Result<Listed<'a>> {
+    let Decrypted { items, any } = decrypted;
+    let mut items: Vec<_> =
+        items.into_iter().map(|item| (item, any)).collect();
     let closed: Vec<_> = items
         .iter()
         .enumerate()
-        .filter(|(_, item)| {
+        .filter(|(_, (item, _))| {
             item.as_ref().is_err_and(|error| {
                 rbw::error::code(error) == ErrorCode::RepromptRequired
             })
@@ -471,26 +591,33 @@ fn listed(
     if !closed.is_empty() {
         let closed_entries: Vec<_> =
             closed.iter().map(|&i| entries[i]).collect();
-        for (i, item) in closed.into_iter().zip(without(&closed_entries)?) {
-            items[i] = item;
+        let Decrypted { items: open, any } = without(&closed_entries)?;
+        for (i, item) in closed.into_iter().zip(open) {
+            items[i] = (item, any);
         }
     }
+    let leaves_out = |error: &anyhow::Error, any| {
+        match rbw::error::code(error) {
+            ErrorCode::Unsupported => true,
+            // what a value that doesn't decrypt has; other codes are of
+            // something else, such as a sync that failed
+            ErrorCode::Other => damaged_too && any,
+            _ => false,
+        }
+    };
     let mut left_out = vec![];
     let listed = entries
         .iter()
         .zip(items)
-        .filter_map(|(entry, item)| match item {
-            Err(e) if rbw::error::code(&e) == ErrorCode::Unsupported => {
-                left_out.push((entry.id.as_str(), e));
+        .filter_map(|(entry, (item, any))| match item {
+            Err(e) if leaves_out(&e, any) => {
+                left_out.push((*entry, e));
                 None
             }
             item => Some(item),
         })
         .collect();
-    crate::commands::warn_left_out(
-        left_out.iter().map(|(id, error)| (*id, error)),
-    );
-    listed
+    Ok((listed, left_out))
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -1725,31 +1852,137 @@ hR+hluo6BxMgeaE3LFX2AAAACHRlc3RAcmJ3AQIDBAU=
     }
 
     #[test]
+    fn what_item_list_leaves_out_has_an_id_a_type_and_a_code() {
+        let entries = entries();
+        // the message could quote a value, and isn't given
+        let error = coded(ErrorCode::Unsupported, "can't read 0.secret");
+        let damaged = anyhow::anyhow!("failed to decrypt: invalid mac");
+        let unreadable = [(&entries[0], error), (&entries[1], damaged)];
+        let unknown = |id: &str, ty| rbw::db::UnknownItem {
+            id: id.to_string(),
+            ty,
+        };
+        let unknown = [
+            unknown("passport", Some(8)),
+            unknown("empty login", Some(LOGIN)),
+            unknown("no type", None),
+        ];
+        let left_out = |id: &str, ty: Option<u8>| json!({"id": id, "type": ty, "code": "unsupported"});
+        assert_eq!(
+            left_out_json(
+                unreadable.iter().map(|(entry, error)| (*entry, error)),
+                &unknown,
+                None
+            )
+            .unwrap(),
+            [
+                left_out(&entries[0].id, Some(LOGIN)),
+                json!({
+                    "id": entries[1].id,
+                    "type": type_id(&entries[1].data),
+                    "code": "other",
+                }),
+                left_out("passport", Some(8)),
+                left_out("empty login", Some(LOGIN)),
+                left_out("no type", None),
+            ]
+        );
+        // another type than the one asked for isn't left out, but not
+        // asked for
+        assert_eq!(
+            left_out_json(
+                std::iter::empty(),
+                &unknown,
+                Some(ItemType::Login)
+            )
+            .unwrap(),
+            [left_out("empty login", Some(LOGIN))]
+        );
+        assert_eq!(
+            left_out_json(std::iter::empty(), &[], None).unwrap(),
+            Vec::<Value>::new()
+        );
+    }
+
+    fn fails(code: ErrorCode) -> anyhow::Result<Value> {
+        Err(coded(code, "a value that doesn't decrypt"))
+    }
+
+    const fn decrypted(items: Vec<anyhow::Result<Value>>) -> Decrypted {
+        Decrypted { items, any: true }
+    }
+
+    fn left_out<'a>(
+        (_, left_out): &Listed<'a>,
+    ) -> Vec<(&'a rbw::db::Entry, ErrorCode)> {
+        left_out
+            .iter()
+            .map(|(entry, error)| (*entry, rbw::error::code(error)))
+            .collect()
+    }
+
+    #[test]
     fn item_list_leaves_out_a_closed_entry_it_cant_read() {
         let entries = entries();
         let entries: Vec<_> = entries.iter().take(3).collect();
-        let fails = |code| -> anyhow::Result<Value> {
-            Err(coded(code, "cipherstring type 0 too old"))
-        };
         // open: the first, closed: the other two, and once decrypted
         // without its secrets, the second has a username rbw can't read
-        let items = vec![
+        let items = decrypted(vec![
             Ok(json!(0)),
             fails(ErrorCode::RepromptRequired),
             fails(ErrorCode::RepromptRequired),
-        ];
-        let kept = listed(&entries, items, |without| {
+        ]);
+        let result = listed(&entries, items, false, |without| {
             assert_eq!(without, &entries[1..]);
-            Ok(vec![fails(ErrorCode::Unsupported), Ok(json!(2))])
+            Ok(decrypted(vec![fails(ErrorCode::Unsupported), Ok(json!(2))]))
         })
         .unwrap();
-        assert_eq!(kept, [json!(0), json!(2)]);
+        assert_eq!(left_out(&result), [(entries[1], ErrorCode::Unsupported)]);
+        assert_eq!(result.0.unwrap(), [json!(0), json!(2)]);
+    }
 
-        // any other failure still fails the list
-        let items = vec![Ok(json!(0)), fails(ErrorCode::RepromptRequired)];
-        assert!(listed(&entries[..2], items, |_| Ok(vec![fails(
-            ErrorCode::Other
-        )]))
-        .is_err());
+    #[test]
+    fn an_entry_that_fails_the_list_keeps_the_others_left_out() {
+        let entries = entries();
+        let entries: Vec<_> = entries.iter().take(3).collect();
+        // for the warning to come before the error, as without the option
+        let items = decrypted(vec![
+            fails(ErrorCode::Unsupported),
+            fails(ErrorCode::RepromptRequired),
+            Ok(json!(2)),
+        ]);
+        let result = listed(&entries, items, false, |_| {
+            Ok(decrypted(vec![fails(ErrorCode::Other)]))
+        })
+        .unwrap();
+        assert_eq!(left_out(&result), [(entries[0], ErrorCode::Unsupported)]);
+        let error = result.0.unwrap_err();
+        assert_eq!(rbw::error::code(&error), ErrorCode::Other);
+    }
+
+    #[test]
+    fn a_damaged_entry_is_left_out_only_with_the_option() {
+        let entries = entries();
+        let entries: Vec<_> = entries.iter().take(3).collect();
+        let list = |code: ErrorCode, any, damaged_too| {
+            let items = vec![Ok(json!(0)), fails(code), Ok(json!(2))];
+            listed(
+                &entries,
+                Decrypted { items, any },
+                damaged_too,
+                |_| unreachable!(),
+            )
+            .unwrap()
+        };
+        let result = list(ErrorCode::Other, true, true);
+        assert_eq!(left_out(&result), [(entries[1], ErrorCode::Other)]);
+        assert_eq!(result.0.unwrap(), [json!(0), json!(2)]);
+
+        assert!(list(ErrorCode::Other, true, false).0.is_err());
+        // when nothing decrypts, it may be the vault, locked meanwhile, and
+        // not the entries
+        assert!(list(ErrorCode::Other, false, true).0.is_err());
+        // nor is the entry at fault when a sync fails
+        assert!(list(ErrorCode::Network, true, true).0.is_err());
     }
 }

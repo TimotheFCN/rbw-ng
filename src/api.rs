@@ -489,6 +489,7 @@ pub struct SyncData {
     pub collections: Vec<crate::db::Collection>,
     // of the items that entries leaves out (see Db::left_out_keys)
     pub left_out_keys: Vec<crate::db::ItemKey>,
+    pub unknown_items: Vec<crate::db::UnknownItem>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -985,6 +986,28 @@ impl SyncRes {
             })
             .collect();
         (entries, left_out_keys)
+    }
+
+    // The items that aren't among the entries though a person has them in
+    // the vault: neither archived nor in the trash (see Db::unknown_items).
+    fn unknown_items(
+        &self,
+        entries: &[crate::db::Entry],
+    ) -> Vec<crate::db::UnknownItem> {
+        let known: std::collections::HashSet<_> =
+            entries.iter().map(|entry| entry.id.as_str()).collect();
+        self.ciphers
+            .iter()
+            .filter(|cipher| {
+                cipher.deleted_date.is_none()
+                    && cipher.archived_date.is_none()
+                    && !known.contains(cipher.id.as_str())
+            })
+            .map(|cipher| crate::db::UnknownItem {
+                id: cipher.id.clone(),
+                ty: cipher.ty,
+            })
+            .collect()
     }
 
     // The organizations, named by their id when the server sends no name.
@@ -2775,6 +2798,7 @@ impl Client {
                         .collect();
                     sync_res.entries(&folders)
                 };
+                let unknown_items = sync_res.unknown_items(&entries);
                 let organizations = sync_res.organizations();
                 let collections = sync_res.collections();
                 let protected_org_keys = sync_res
@@ -2802,6 +2826,7 @@ impl Client {
                     organizations,
                     collections,
                     left_out_keys,
+                    unknown_items,
                 })
             }
             reqwest::StatusCode::UNAUTHORIZED => {
@@ -4944,6 +4969,40 @@ mod tests {
             key: key.to_string(),
         };
         assert_eq!(left_out_keys, [key(None, "2.b"), key(Some("o"), "2.c")]);
+    }
+
+    #[test]
+    fn a_sync_tells_which_items_are_of_a_type_rbw_doesnt_know() {
+        let sync: SyncRes = serde_json::from_value(json!({
+            "profile": {
+                "id": "u", "key": "2.k", "privateKey": "2.p",
+                "organizations": [],
+            },
+            "folders": [],
+            "ciphers": [
+                {"id": "note", "name": "2.n", "reprompt": 0, "type": 2,
+                 "secureNote": {"type": 0}},
+                {"id": "passport", "name": "2.n", "reprompt": 1, "type": 8},
+                {"id": "trash", "name": "2.n", "reprompt": 0, "type": 8,
+                 "deletedDate": "2026-12-22"},
+                {"id": "archived", "name": "2.n", "reprompt": 0, "type": 8,
+                 "archivedDate": "2026-12-22"},
+                {"id": "empty", "name": "2.n", "reprompt": 0},
+            ],
+        }))
+        .unwrap();
+        let (entries, _) = sync.entries(&std::collections::HashMap::new());
+        let item = |id: &str, ty| crate::db::UnknownItem {
+            id: id.to_string(),
+            ty,
+        };
+        let unknown = sync.unknown_items(&entries);
+        assert_eq!(unknown, [item("passport", Some(8)), item("empty", None)]);
+        // the local copy has the id and the type, and nothing else
+        assert_eq!(
+            serde_json::to_value(&unknown[0]).unwrap(),
+            json!({"id": "passport", "type": 8})
+        );
     }
 
     #[test]

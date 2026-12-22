@@ -534,6 +534,7 @@ never by name.
 | `rbw item list` | every entry, without secrets |
 | `rbw item list --secrets` | every entry, with passwords, codes' secrets, notes, custom fields and password history |
 | `rbw item list --type login\|note\|card\|identity\|ssh-key` | the entries of one type only, with or without `--secrets` |
+| `rbw item list --with-left-out` | an object with the entries in `items`, and in `leftOut` those that `rbw` can't show (see below); with or without the options above |
 | `rbw item get ID` | one entry, with its secrets |
 | `rbw item get ID --with-code` | the same, with a login's current code in `totpCode`, as `rbw item code` prints it |
 | `rbw item get ID --field username\|password\|totp\|notes` | one value; for `totp`, the current code |
@@ -589,6 +590,52 @@ fails rather than find another entry (see
 Reading that entry, with `rbw item get` or `rbw get` and its id, fails with
 `unsupported`. Rotating the account's encryption key in the web vault
 re-encrypts it in the current format.
+
+`rbw item list --with-left-out` says which entries are missing from the list,
+for a program that shows it:
+
+```json
+{"items":[],"leftOut":[{"code":"unsupported","id":"5b0f…","type":1}]}
+```
+
+* `items` is the array that `rbw item list` prints without the option, with
+  the same `--secrets` and `--type`.
+* `leftOut` is always there, and empty when nothing is missing. Each has the
+  entry's `id`, its `type` as Bitwarden numbers them (`null` if the server
+  sent none), and a `code`, one of those under [Errors](#errors). It never
+  has a name or another value of the entry.
+* These entries are in `leftOut`:
+  * with the code `unsupported`, one with a value in a format that `rbw` can't
+    decrypt, as above, or sealed in a format that it doesn't know (see
+    [Accounts with Bitwarden's newer
+    encryption](#accounts-with-bitwardens-newer-encryption)). So is one of a
+    type that `rbw` doesn't know, such as a passport (any `type` but 1 to 5),
+    and one that the server sent without its values;
+  * with the code `other`, a damaged one: a value, the entry's key or a sealed
+    entry that doesn't decrypt with the vault's keys, or that isn't valid.
+    Without the option, one that isn't sealed fails the whole command.
+* Only the values that the list would show count. An entry with a damaged
+  password is in `items` without `--secrets`, and in `leftOut` with it. The
+  name of an attachment that doesn't decrypt doesn't leave the entry out: its
+  `fileName` is `null`, with a warning on stderr.
+* If not one value of the list decrypts, the command fails (`other`), as the
+  vault may be the reason rather than its entries: another program may have
+  locked it at that moment. Any failure that isn't an entry's own, such as
+  `locked` or `network`, fails the command too.
+* Entries that are archived or in the trash, and those that `--type` leaves
+  out, aren't in it. With `--type`, an entry of a type that `rbw` doesn't know
+  never is.
+* An entry that asks for the master password again is in `items` without its
+  secrets, as without the option, and only in `leftOut` when `rbw` can't read
+  what it would show of it.
+* There is no warning on stderr about the entries in `leftOut`, nor about
+  those that would be in it if they weren't archived or left out by `--type`.
+* `rbw item get ID` gives the reason in words for an entry that isn't sealed,
+  in its error. For a sealed one, it fails with `not_found`, and the reason is
+  in a warning on stderr. It also fails with `not_found`, without a reason,
+  for an entry of a type that `rbw` doesn't know or without its values.
+* A local vault from before rbw-ng 1.23 doesn't have the entries of types that
+  `rbw` doesn't know until its next sync.
 
 `--with-code` spares a program that shows a login with its code a second
 command. A login without a TOTP secret, or with one that isn't a valid secret,

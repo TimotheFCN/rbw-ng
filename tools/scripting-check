@@ -339,6 +339,22 @@ def old_cipher_format(rbw, quiet, server, email, password):
           result.stderr.count("left out 2 entries") == 1
           and old_id in result.stderr and closed in result.stderr
           and result.stderr.count("rotate your account encryption key") == 1, result.stderr)
+    too_old = lambda entry_id, ty: {"id": entry_id, "type": ty, "code": "unsupported"}
+    for options in ((), ("--secrets",), ("--type", "login"), ("--type", "note", "--secrets"),
+                    ("--type", "card")):
+        ty = options[1] if "--type" in options else None
+        expected = [left for left, name in ((too_old(old_id, 2), "note"),
+                                            (too_old(closed, 1), "login"))
+                    if ty in (None, name)]
+        result = rbw.run("item", "list", "--with-left-out", *options, env=quiet)
+        listed = json.loads(result.stdout)
+        check(" ".join(("item list --with-left-out", *options, "says what is left out")),
+              set(listed) == {"items", "leftOut"}
+              and listed["items"] == rbw.json("item", "list", *options, env=quiet)
+              and by_id(listed["leftOut"]) == by_id(expected),
+              str(listed["leftOut"]))
+        check("without a warning", result.stderr == "", result.stderr)
+    damaged_entries(rbw, quiet, seal, create, too_old(old_id, 2), too_old(closed, 1), call)
     listed = [item["id"] for item in rbw.json("item", "list", "--secrets", env=quiet)]
     check("item list --secrets leaves out a closed entry with a value too old",
           closed not in listed and enterprise in listed, str(listed))
@@ -360,6 +376,12 @@ def old_cipher_format(rbw, quiet, server, email, password):
     rbw.run("sync", env=quiet)
     check("and removes nothing",
           rbw.json("item", "get", enterprise, env=quiet)["name"] == "Gitea Enterprise")
+    call(f"/api/ciphers/{old_id}/archive", method="PUT")
+    call(f"/api/ciphers/{closed}/delete", method="PUT")
+    rbw.run("sync", env=quiet)
+    listed = rbw.json("item", "list", "--with-left-out", env=quiet)
+    check("archived entries and those in the trash aren't left out, and leftOut is still there",
+          listed["leftOut"] == [] and len(listed["items"]) > 0, str(listed["leftOut"]))
     for cipher in (old_id, closed, enterprise):
         call(f"/api/ciphers/{cipher}", method="DELETE")
 
@@ -387,6 +409,43 @@ def old_cipher_format(rbw, quiet, server, email, password):
         for gone in (folder, work):
             call(f"/api/folders/{gone}", method="DELETE")
         rbw.run("sync", env=quiet)
+
+
+def by_id(entries):
+    return sorted(entries, key=lambda entry: entry["id"])
+
+
+def damaged_entries(rbw, quiet, seal, create, old, closed, call):
+    """A value or an entry key under another key fails item list, after the
+    warning about the entries it leaves out. With --with-left-out, only the
+    entry is missing."""
+    from_elsewhere = lambda text: encrypt(secrets.token_bytes(32), secrets.token_bytes(32), text)
+    before = rbw.json("item", "list", env=quiet)
+    damaged = lambda entry_id, ty: {"id": entry_id, "type": ty, "code": "other"}
+    name = damaged(create(type=2, name=from_elsewhere(b"x"), secureNote={"type": 0}), 2)
+    key = damaged(create(type=1, name=seal("x"), key=from_elsewhere(bytes(64)),
+                         login={"username": seal("x")}), 1)
+    secret = damaged(create(type=2, name=seal("Damaged note"), notes=from_elsewhere(b"x"),
+                            secureNote={"type": 0}), 2)
+    rbw.run("sync", env=quiet)
+    result = rbw.run("item", "list", env={**quiet, "RBW_ERROR_FORMAT": "json"}, check=False)
+    lines = result.stderr.splitlines()
+    check("a damaged entry fails item list", result.returncode == 1 and result.stdout == ""
+          and json.loads(lines[-1])["code"] == "other", str(result))
+    for options, expected in (((), [old, closed, name, key]),
+                              (("--secrets",), [old, closed, name, key, secret]),
+                              (("--type", "note"), [old, name])):
+        result = rbw.run("item", "list", "--with-left-out", *options, env=quiet)
+        listed = json.loads(result.stdout)
+        check(" ".join(("but not item list --with-left-out", *options)),
+              by_id(listed["leftOut"]) == by_id(expected)
+              and result.stderr == "", str(listed["leftOut"]) + result.stderr)
+        if not options:
+            check("which has all the others", [item for item in listed["items"]
+                                               if item["id"] != secret["id"]] == before)
+    for entry in (name, key, secret):
+        call(f"/api/ciphers/{entry['id']}", method="DELETE")
+    rbw.run("sync", env=quiet)
 
 
 def ambiguous_names(rbw, quiet):
@@ -4477,6 +4536,14 @@ def scenario_v2(server, password):
               {"Sealed login", "Keyless note", "Bank", "Deploy key", "Old login",
                "Account key login", "Family router"} <= set(listed), str(sorted(listed)))
         check("an item of a type rbw-ng doesn't show is left out", "Passport" not in listed)
+        with_left_out = rbw.json("item", "list", "--with-left-out", env=quiet)
+        check("and --with-left-out says so", with_left_out["leftOut"] == [
+                  {"id": ids["Passport"], "type": 8, "code": "unsupported"}]
+              and with_left_out["items"] == rbw.json("item", "list", env=quiet),
+              str(with_left_out["leftOut"]))
+        check("but not among the logins", rbw.json(
+            "item", "list", "--type", "login", "--with-left-out", env=quiet)["leftOut"] == [])
+        v2_unopened(rbw, quiet, call, user_key, ids["Passport"])
         got = rbw.json("item", "get", ids["Sealed login"], env=quiet)
         check("get opens a sealed item",
               got["login"]["password"] == "sealed-password" and got["notes"] == "sealed notes"
@@ -4627,6 +4694,55 @@ def scenario_v2(server, password):
     finally:
         rbw.stop()
         shutil.rmtree(home, ignore_errors=True)
+
+
+def v2_unopened(rbw, quiet, call, user_key, passport_id):
+    """Sealed items that don't open are skipped with a warning, or are in
+    leftOut with item list --with-left-out."""
+    user_id = call("/api/accounts/profile")["id"]
+    before = rbw.json("item", "list", env=quiet)
+
+    def create(ty, type_data, key=user_key, version=1):
+        data = json.loads(sealed_item(key, {"name": "Unopened", "notes": None,
+                                            "typeData": type_data}))
+        return call("/api/ciphers", {
+            "type": ty, "name": None, "encryptedFor": user_id, "key": None,
+            "data": json.dumps({**data, "format_version": version})})["id"]
+
+    note = {"type": "secureNote", "secureNoteType": 0}
+    newer = create(1, {"type": "login", "username": "u"}, version=2)
+    wrong_key = create(2, note, key=Key.new())
+    archived = create(2, note, key=Key.new())
+    call(f"/api/ciphers/{archived}/archive", method="PUT")
+    rbw.run("sync", env=quiet)
+    newer_left_out = {"id": newer, "type": 1, "code": "unsupported"}
+    wrong_left_out = {"id": wrong_key, "type": 2, "code": "other"}
+    result = rbw.run("item", "list", env=quiet)
+    check("sealed items that don't open are left out of item list, with a warning each",
+          json.loads(result.stdout) == before and len(result.stderr.splitlines()) == 3
+          and all(f"skipping the entry {left}: " in result.stderr
+                  for left in (newer, wrong_key, archived)), result.stderr)
+    passport = {"id": passport_id, "type": 8, "code": "unsupported"}
+    for options, expected in (((), [newer_left_out, wrong_left_out, passport]),
+                              (("--secrets",), [newer_left_out, wrong_left_out, passport]),
+                              (("--type", "login"), [newer_left_out]),
+                              (("--type", "note"), [wrong_left_out]),
+                              (("--type", "card"), [])):
+        result = rbw.run("item", "list", "--with-left-out", *options, env=quiet)
+        listed = json.loads(result.stdout)
+        check(" ".join(("and in leftOut, without a warning, with", *(options or ["no option"]))),
+              by_id(listed["leftOut"]) == by_id(expected)
+              and result.stderr == ""
+              and listed["items"] == rbw.json("item", "list", *options, env=quiet),
+              str(listed["leftOut"]) + result.stderr)
+    result = rbw.run("item", "get", wrong_key, env={**quiet, "RBW_ERROR_FORMAT": "json"},
+                     check=False)
+    check("item get of one fails with not_found, after a warning with the reason",
+          json.loads(result.stderr.splitlines()[-1])["code"] == "not_found"
+          and f"skipping the entry {wrong_key}: " in result.stderr, result.stderr)
+    for cipher in (newer, wrong_key, archived):
+        call(f"/api/ciphers/{cipher}", method="DELETE")
+    rbw.run("sync", env=quiet)
 
 
 def v2_unsealed(server, password):
