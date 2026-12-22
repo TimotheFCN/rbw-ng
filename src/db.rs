@@ -753,6 +753,11 @@ pub struct Db {
     // leave it out when they write the db, and the next agent syncs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_mac: Option<String>,
+    // the agent's MAC of the items' keys, with which of them are of an entry
+    // that needs the master password again. Without it, the agent syncs
+    // before it encrypts anything with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_keys_mac: Option<String>,
 }
 
 // What a V2 account signs with its ML-DSA key, which its account key

@@ -226,6 +226,39 @@ async fn handle_request(
             .await?;
             true
         }
+        rbw::protocol::Action::NewAttachment {
+            entry_id,
+            entry_key,
+            org_id,
+            name,
+        } => {
+            crate::actions::new_attachment(
+                sock,
+                state.clone(),
+                &environment,
+                entry_id,
+                entry_key.as_deref(),
+                org_id.as_deref(),
+                name,
+            )
+            .await?;
+            true
+        }
+        rbw::protocol::Action::SameEntryKey {
+            entry_key,
+            org_id,
+            now_entry_key,
+            now_org_id,
+        } => {
+            crate::actions::same_entry_key(
+                sock,
+                state.clone(),
+                (entry_key.as_deref(), org_id.as_deref()),
+                (now_entry_key.as_deref(), now_org_id.as_deref()),
+            )
+            .await?;
+            true
+        }
         rbw::protocol::Action::OpenEntries { entries } => {
             crate::actions::open_entries(sock, state.clone(), entries)
                 .await?;
@@ -249,6 +282,7 @@ async fn handle_request(
             crate::actions::encrypt(
                 sock,
                 state.clone(),
+                &environment,
                 plaintext,
                 entry_key.as_deref(),
                 org_id.as_deref(),

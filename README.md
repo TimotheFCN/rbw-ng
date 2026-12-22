@@ -108,6 +108,7 @@ rbw get github --field username
 rbw code github   # current TOTP code
 rbw attachment list github
 rbw attachment get github --name codes.pdf --output codes.pdf
+rbw attachment add github --file codes.pdf
 ```
 
 Commands log in and unlock on their own as needed. `rbw lock` locks the vault

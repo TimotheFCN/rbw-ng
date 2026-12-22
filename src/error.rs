@@ -241,6 +241,42 @@ pub enum Error {
     )]
     AttachmentTooLarge { announced: u64 },
 
+    #[error("failed to read the file to attach")]
+    FileToAttach { source: std::io::Error },
+
+    #[error(
+        "the file is larger than {} MiB, the most that a server's storage \
+         takes at once",
+        limit / (1024 * 1024)
+    )]
+    FileTooLarge { limit: u64 },
+
+    #[error(
+        "the server's storage takes at most {} MiB at once, and rbw doesn't \
+         upload a file in parts; attach it with an official client",
+        limit / (1024 * 1024)
+    )]
+    UploadTooLarge { limit: u64 },
+
+    // without the address, which holds a secret
+    #[error(
+        "the server names storage that rbw doesn't send the attachment's \
+         file to: {reason}"
+    )]
+    UploadAddress { reason: String },
+
+    #[error("the server's storage refused the attachment's file: {status}")]
+    UploadRefused { status: u16 },
+
+    #[error("failed to send the attachment's file")]
+    AttachmentUpload { source: reqwest::Error },
+
+    #[error("the server stopped taking the attachment's file")]
+    UploadStalled,
+
+    #[error("interrupted")]
+    Interrupted,
+
     #[error("the attachment's file is damaged: {reason}")]
     InvalidAttachment { reason: String },
 
@@ -376,6 +412,33 @@ pub enum Error {
     #[error("the entry changed on the server since it was last synced")]
     CipherOutOfDate,
 
+    // an edit gave the entry a key of its own just after another client
+    // added these attachments, and putting it back as it was failed
+    #[error(
+        "the entry was saved, but attachments that were added elsewhere at \
+         the same moment can't be opened anymore ({attachments}): attach \
+         their files again, and remove these"
+    )]
+    AttachmentsStranded {
+        attachments: String,
+        source: Box<Self>,
+    },
+
+    // the same, but how it ended isn't known
+    #[error(
+        "attachments were added elsewhere while the entry was edited \
+         ({attachments}), and rbw can't tell whether the edit was kept, nor \
+         whether they can still be opened: run `rbw sync`, look at the entry \
+         and try to download them before you remove anything"
+    )]
+    AttachmentsUnclear {
+        attachments: String,
+        source: Box<Self>,
+    },
+
+    #[error("the server gave the new attachment the id of another: {id}")]
+    AttachmentIdTaken { id: String },
+
     #[error("invalid profile: {reason}")]
     InvalidProfile { reason: String },
 
@@ -384,6 +447,10 @@ pub enum Error {
 
     #[error("invalid url")]
     InvalidUrl { source: url::ParseError },
+
+    // quoted, as it can hold anything
+    #[error("the id {id:?} isn't one that a Bitwarden server gives")]
+    InvalidId { id: String },
 
     #[error("the server's address doesn't lead to a Bitwarden server")]
     WrongServer,
@@ -422,26 +489,35 @@ impl Error {
             }
             Self::RegistrationRequired => ErrorCode::RegistrationRequired,
             Self::CipherOutOfDate => ErrorCode::Conflict,
-            Self::ResponseAfterWrite { .. } => ErrorCode::LocalState,
+            Self::ResponseAfterWrite { .. }
+            | Self::AttachmentsStranded { .. }
+            | Self::AttachmentsUnclear { .. } => ErrorCode::LocalState,
             Self::InvalidProfile { .. }
-            | Self::InvalidGeneratorOptions { .. } => ErrorCode::InvalidInput,
+            | Self::InvalidGeneratorOptions { .. }
+            | Self::FileTooLarge { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,
             Self::IconTooLarge
+            | Self::InvalidId { .. }
+            | Self::AttachmentIdTaken { .. }
             | Self::CollectionsUnknown
             | Self::AttachmentAddress { .. }
-            | Self::AttachmentTooLarge { .. } => {
+            | Self::AttachmentTooLarge { .. }
+            | Self::UploadAddress { .. } => {
                 ErrorCode::Server { status: None }
             }
-            Self::IconRead { .. } | Self::AttachmentDownload { .. } => {
-                ErrorCode::Network
-            }
+            Self::IconRead { .. }
+            | Self::AttachmentDownload { .. }
+            | Self::AttachmentUpload { .. }
+            | Self::UploadStalled => ErrorCode::Network,
             // a value encrypted in a way rbw doesn't decrypt
             Self::UnsupportedEncryption { .. }
             | Self::UnimplementedCipherStringType { .. }
-            | Self::TooOldCipherStringType { .. } => ErrorCode::Unsupported,
+            | Self::TooOldCipherStringType { .. }
+            | Self::UploadTooLarge { .. } => ErrorCode::Unsupported,
             Self::RequestFailed { status: 403, .. } => ErrorCode::Forbidden,
             Self::RequestFailed { status: 404, .. } => ErrorCode::NotFound,
-            Self::RequestFailed { status, .. } => ErrorCode::Server {
+            Self::RequestFailed { status, .. }
+            | Self::UploadRefused { status } => ErrorCode::Server {
                 status: Some(*status),
             },
             Self::Reqwest { source }

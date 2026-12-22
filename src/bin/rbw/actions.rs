@@ -250,6 +250,92 @@ pub fn attachment_key(
     }
 }
 
+// What a new attachment of an entry is encrypted with (see
+// Action::NewAttachment).
+pub struct NewAttachment {
+    pub key: rbw::locked::Keys,
+    pub encrypted_key: String,
+    pub encrypted_name: String,
+}
+
+pub fn new_attachment(
+    entry: &rbw::db::Entry,
+    name: &str,
+) -> anyhow::Result<NewAttachment> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::NewAttachment {
+            entry_id: entry.id.clone(),
+            entry_key: entry.key.clone(),
+            org_id: entry.org_id.clone(),
+            name: name.to_string().into(),
+        },
+    ))?;
+
+    match sock.recv()? {
+        rbw::protocol::Response::NewAttachment {
+            key,
+            encrypted_key,
+            encrypted_name,
+        } => {
+            let key = zeroize::Zeroizing::new(
+                rbw::base64::decode(key.as_str())
+                    .context("the agent answered with an invalid key")?,
+            );
+            Ok(NewAttachment {
+                key: rbw::locked::Keys::from_encoded(&key)?,
+                encrypted_key,
+                encrypted_name,
+            })
+        }
+        rbw::protocol::Response::Error { error, code } => {
+            Err(agent_error(error, code)
+                .context("failed to make a key for the attachment"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message")),
+    }
+}
+
+// Whether the key that an entry has on the server now is the one that it had
+// when `entry` was read. An error means that nothing tells.
+pub fn has_same_key(
+    entry: &rbw::db::Entry,
+    now: &rbw::api::CipherKey,
+) -> anyhow::Result<bool> {
+    let same_org = match (&entry.org_id, &now.org_id) {
+        (Some(then), Some(now)) => then.eq_ignore_ascii_case(now),
+        (then, now) => then == now,
+    };
+    if same_org && entry.key == now.key {
+        return Ok(true);
+    }
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::SameEntryKey {
+            entry_key: entry.key.clone(),
+            org_id: entry.org_id.clone(),
+            now_entry_key: now.key.clone(),
+            now_org_id: if same_org {
+                // as the local copy writes it
+                entry.org_id.clone()
+            } else {
+                now.org_id.clone()
+            },
+        },
+    ))?;
+
+    match sock.recv()? {
+        rbw::protocol::Response::SameEntryKey { same } => Ok(same),
+        rbw::protocol::Response::Error { error, code } => {
+            Err(agent_error(error, code)
+                .context("failed to compare the entry's keys"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message")),
+    }
+}
+
 // Views of the sealed items of V2 accounts (see Action::OpenEntries), in the
 // same order.
 pub fn open_entries(

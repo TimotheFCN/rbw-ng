@@ -1181,23 +1181,26 @@ pub fn edit(id: &str) -> anyhow::Result<()> {
             ..entry.clone()
         },
     )?;
-    let written = rbw::actions::edit(
-        &access_token,
-        &refresh_token,
-        &user_id,
-        &entry.id,
-        entry.org_id.as_deref(),
-        &name,
-        &data,
-        &fields,
-        notes.as_deref(),
-        item.folder_id.as_deref(),
-        &history,
-        entry.key.as_deref(),
-        Some(revision_date),
-        item.favorite,
-        sealed.as_ref(),
-    )?;
+    let written = crate::commands::save_edit(|before_put| {
+        rbw::actions::edit(
+            &access_token,
+            &refresh_token,
+            &user_id,
+            &entry.id,
+            entry.org_id.as_deref(),
+            &name,
+            &data,
+            &fields,
+            notes.as_deref(),
+            item.folder_id.as_deref(),
+            &history,
+            entry.key.as_deref(),
+            Some(revision_date),
+            item.favorite,
+            sealed.as_ref(),
+            before_put,
+        )
+    })?;
     print_saved(written, &entry.id)
 }
 

@@ -452,12 +452,13 @@ errors and logs leave them out.
 
 The agent logs in, syncs and listens to the server's notifications, with the
 variables it had when it started, while `rbw` makes the changes to entries
-and folders, and fetches icons (`rbw icon`) and attachments, with its own,
-also those that are at another host than the server. After a change of
-proxy, run `rbw stop-agent`, which locks the vault, so that the next command
-starts an agent with the new variables. An agent that runs as a service
-(`rbw ssh-agent install`) takes them from the service manager instead: set
-them with `systemctl --user set-environment` (and in
+and folders, fetches icons (`rbw icon`), and downloads and uploads
+attachments, with its own, also when their files are at another host than
+the server. After a change of proxy, run `rbw stop-agent`, which locks the
+vault, so that the next command starts an agent with the new variables. An
+agent that runs as a service (`rbw ssh-agent install`) takes them from the
+service manager instead: set them with `systemctl --user set-environment`
+(and in
 `~/.config/environment.d` for the next login) or `launchctl setenv`, then
 run `rbw stop-agent`.
 
@@ -545,6 +546,9 @@ never by name.
 | `rbw item move ID [FOLDER_ID]` | moves the entry into a folder, or out of any folder without one, and prints it as saved |
 | `rbw item attachment list ID` | the entry's attachments (see [Attachments](#attachments)) |
 | `rbw item attachment get ID ATTACHMENT_ID --output PATH` | nothing; downloads an attachment to a file |
+| `rbw item attachment add ID --file PATH [--name NAME]` | attaches a file to the entry and prints the new attachment |
+| `rbw item attachment add ID --stdin --name NAME` | the same, with what stdin gives |
+| `rbw item attachment delete ID ATTACHMENT_ID` | nothing; removes an attachment for good, as attachments don't go to the trash |
 | `rbw item collections ID COLLECTION_ID...` | puts an entry of an organization in these collections instead of its own, and prints it as saved |
 
 Without secrets, an entry has no `notes`, `fields`, `passwordHistory` or
@@ -651,8 +655,7 @@ server that doesn't say which collections the entry is in fails with
 These aren't supported yet:
 
 * moving an entry into or out of an organization;
-* saving passkeys (`login.fido2Credentials`);
-* adding and deleting attachments.
+* saving passkeys (`login.fido2Credentials`).
 
 ### Attachments
 
@@ -729,14 +732,117 @@ attachments until its next sync: `hasAttachments` is `false` and
 `attachments` empty. The attachment commands sync first then, and fail if
 that doesn't tell either.
 
-For people, `rbw attachment list NAME` and `rbw attachment get NAME
---name FILE --output PATH` do the same, and find the entry as `rbw get` does
-(see below), with the same options. `--name` takes the attachment's name or
-its id. When several attachments have that name, the command fails (`other`)
-and lists their ids. `rbw attachment list` prints the id, the size and the
-name of each attachment, with tabs between them, or with `--raw` the JSON
-above. Line breaks, tabs and other control characters in a name show as
-`?` there, in a pipe too; the JSON has the name as it is.
+#### Adding and removing attachments
+
+```sh
+rbw item attachment add ID --file PATH [--name NAME]
+rbw item attachment add ID --stdin --name NAME
+```
+
+attaches a file and prints the new attachment, one object as above. It is
+named as the file, unless `--name` gives another name, which can't be
+empty, `.` or `..`, nor have a `/` or control characters in it. Attachments
+of an entry can share a name: adding one never replaces another. `PATH` is
+a file, or a symlink to one. A directory, a device or a pipe fails with
+`invalid_input`; `--stdin` attaches what a pipe gives, once it ends.
+
+`rbw` first encrypts the whole file into a temporary one, as the server
+wants to know its size, and then uploads that. The temporary file has no
+name, is readable by its user only, and is gone when `rbw` ends, however it
+does. It is in `TMPDIR`, or in `/var/tmp` if that isn't set, and takes as
+much space as the file. The contents are never on the disk unencrypted, and
+don't go through the agent, which makes the attachment's key and encrypts
+that key and the name. The memory this takes doesn't depend on the size of
+the file. A file that changes while it is read isn't attached (`other`), nor is
+one with more or less in it than its size says, as files of `/sys` have.
+Files that say they are empty, as those of `/proc` do, are read to their end.
+If the disk is full, the command fails with `other`, and the message names
+the folder of the temporary file.
+
+The server decides how large a file can be: 500 MB on bitwarden.com, and 525
+on Vaultwarden, unless what is left of the account's storage is less.
+`rbw` sends a file in one request. Bitwarden's storage takes up to 5000 MiB
+that way, and `rbw` doesn't read a larger file at all.
+
+An upload has no time limit, but fails with `network` after a minute in
+which nothing could be sent, or five without an answer once all of it is.
+What counts is what the server confirms, so a slow connection isn't cut off.
+Through a proxy, `rbw` only sees what the proxy takes, which can be the whole
+file at once, to pass on slowly. The answer then has a second more for every
+16 KiB of the file, and a server that doesn't answer is noticed that much
+later. There is no progress on stderr. `rbw` never uploads a file a second
+time by itself.
+
+The server knows of an attachment before it has its file. When the upload
+fails, or `SIGINT`, `SIGTERM`, `SIGHUP` or `SIGQUIT` interrupts it, `rbw`
+deletes the attachment again before it ends, so that nothing is attached; a
+second signal ends it without waiting for that. If the server can't be
+reached for it, or `SIGKILL` ends `rbw`, an attachment can stay, most often
+without its file. Except after `SIGKILL` or a second signal, the error says
+that there is one or may be, and gives the commands that remove it. An
+attachment without its file, which other clients can leave too, is listed
+and removed like the others; only its download fails.
+
+A signal that comes once the file is attached doesn't take it back: `rbw`
+prints the attachment, or the `local_state` error if the sync fails, and
+then ends by the signal. So look at stdout before you add a file again after
+a signal ended `rbw`.
+
+`rbw` checks before and after the upload that the entry still has the key
+that it encrypted the attachment with. If another client gave the entry
+another key meanwhile, nobody could open the attachment: `rbw` deletes it
+and fails with `conflict`. An edit elsewhere that keeps the key doesn't
+matter, even where the server has the key encrypted anew, as some clients do
+on every edit: the agent compares the keys themselves.
+
+After the upload, `rbw` deletes the attachment only if it is certain that
+the key is another one. If it can't tell, for example because the vault was
+locked during a long upload, it keeps the attachment, prints none and fails
+with `local_state`. The message says so, and gives the command that removes
+the attachment: first try to download it.
+
+```sh
+rbw item attachment delete ID ATTACHMENT_ID
+```
+
+removes an attachment, for good and without asking: it doesn't go to the
+trash. Programs should ask the person first.
+
+After either, the local vault is synced, as after an edit, and `item get`
+and `item attachment` know the change. If only that sync fails, the command
+fails with `local_state` and exit status 3: the change is made, so don't run
+it again.
+
+| Code | Why adding or removing fails |
+| --- | --- |
+| `not_found` | no entry with this id, or no attachment of it with this one, in the local vault or on the server anymore |
+| `reprompt_required` | the entry asks for the master password again, and has to be open to be changed, as for an edit (see [below](#entries-that-ask-for-the-master-password-again)) |
+| `forbidden` | the entry is in a collection that this account can only read |
+| `invalid_input` | there is no file at `PATH` that `rbw` can read, the name can't be an attachment's, or the file is larger than 5000 MiB |
+| `conflict` | the entry changed on the server since the last sync, and nothing was attached: run `rbw sync` and try again. On Vaultwarden, only another key for the entry counts, or one that `rbw` can't compare |
+| `missing_revision` | the local vault doesn't have the entry's revision date; run `rbw sync` |
+| `server` | the server refused, with its reason, such as an account without premium, a file that is too large or no storage left; or the storage that it names refused the file, or is one `rbw` doesn't send it to (below) |
+| `unsupported` | the storage takes less in one request than the file has |
+| `network` | the server or the storage can't be reached, or stopped taking the file. A server that refuses a file and closes the connection at once, before it has all of it, can show as this rather than as `server` |
+| `local_state` | it is done, but the sync after it failed, or `rbw` can't tell whether the attachment can be opened (above) |
+| `other` | the file changed while it was read, its size isn't what the system says, or the temporary file can't be written |
+
+A self-hosted server takes the file itself. bitwarden.com names an address
+at Azure instead, which `rbw` uploads to by the rules for links above: it
+gets neither the access token nor, unless it has the server's own scheme,
+host and port, the extra headers and the client certificate. A redirect
+isn't followed, but fails with `server`.
+
+For people, `rbw attachment list NAME`, `rbw attachment get NAME --name
+FILE --output PATH`, `rbw attachment add NAME --file PATH [--name FILE]` and
+`rbw attachment remove NAME --name FILE` do the same, and find the entry as
+`rbw get` does (see below), with the same options. To download or remove,
+`--name` takes the attachment's name or its id. When several attachments have
+that name, the command fails (`other`) and lists their ids. `rbw attachment
+add` prints nothing. `rbw attachment list` prints the id, the size and the name
+of each attachment, with tabs between them, or with `--raw` the JSON above.
+Line breaks, tabs and other control characters in a name show as `?` there, in
+a pipe too; the JSON has the name as it is.
 
 ### `rbw get`, `rbw list` and `rbw search`
 
@@ -899,7 +1005,9 @@ Editing or deleting such an entry needs it open too, whatever its kind:
 otherwise `edit` and `delete` fail with `reprompt_required`.
 
 The agent, not `rbw`, keeps these values closed: it decrypts none of them
-without the master password, whatever program asks. It knows the vault from
+without the master password, whatever program asks. Nor does it encrypt
+anything with such an entry's own key before the entry was opened once
+since the vault was unlocked. It knows the vault from
 the server, and from a local copy of the vault that carries its MAC of it,
 which needs the vault key. A local copy that another program edited makes
 the agent sync before it decrypts anything.
@@ -919,6 +1027,10 @@ can still:
 * turn the re-prompt off on the server with the access token in the local
   copy of the vault, then have the agent sync. The change shows on the
   server and in the other clients;
+* overwrite such an entry without opening it: the agent encrypts with the
+  account's key for any program, though not with the key of a closed entry,
+  and with the same access token the program can save the entry with values
+  of its own and without that key. It doesn't learn what the entry held;
 * bring an older copy of a value back into the vault through the server,
   with the same access token: as the name of a new folder, or as a value of
   a new entry without the re-prompt. The next sync places it, and the agent
@@ -998,8 +1110,16 @@ and the error codes are the same, and so is every way of unlocking.
 * The personal entries of such an account are sealed whole, rather than
   value by value. The agent opens them, and keeps the values of an entry
   that asks for the master password again closed as it does for the others.
-* Attachments stay outside the sealed entry, and are read as in the other
-  accounts.
+* Attachments stay outside the sealed entry, and are read, added and
+  removed as in the other accounts.
+* An edit gives an entry without a key of its own a new one, unless it has
+  attachments, which the new key wouldn't open. One that got its first
+  attachment while the edit ran fails with `conflict`, and stays or is put
+  back as it was. A signal waits for that. If it can't be put back, or
+  another client changed the entry since, which `rbw` leaves as it is, the
+  edit fails with `local_state`: the message names the attachments that
+  can't be opened anymore, or says that `rbw` can't tell. Try to download
+  them before you remove any.
 * `create` and `edit` seal the personal entries of such an account, as the
   official clients do. An edit keeps what `rbw` doesn't save of a sealed
   entry, values of a newer format included. Editing an entry saved before

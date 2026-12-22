@@ -84,17 +84,26 @@ pub fn diagnostic(line: &str, to_terminal: bool) -> Cow<'_, str> {
 
 // Prints such a line.
 pub fn warn(line: impl std::fmt::Display) {
-    eprintln!("{}", diagnostic(&line.to_string(), stderr_is_terminal()));
+    to_stderr(diagnostic(&line.to_string(), stderr_is_terminal()));
+}
+
+// Prints a line on stderr, if anything still reads it: eprintln! panics when
+// the terminal is closed or the reader of the pipe is gone, which would end
+// rbw in the middle of what it was doing.
+pub fn to_stderr(line: impl std::fmt::Display) {
+    use std::io::Write as _;
+
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 // After a value printed to a terminal had characters replaced: copying it
 // from the screen would give something else, so this says how to get the
 // exact value. `how` names the way, such as "use --clipboard or --raw".
 pub fn note_replaced(how: &str) {
-    eprintln!(
+    to_stderr(format_args!(
         "note: characters that a terminal would act on were shown as '?'; \
          {how} for the exact value"
-    );
+    ));
 }
 
 // Whether a character only lays text out, which a value may do: a line break,

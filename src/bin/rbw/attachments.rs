@@ -3,7 +3,8 @@
 //
 // The contents never go through the agent, which only gives out the
 // attachment's own key: rbw downloads the encrypted file, checks all of it
-// and then decrypts it, piece by piece (see rbw::attachment).
+// and then decrypts it, piece by piece (see rbw::attachment). A file to
+// attach is encrypted to a temporary file the same way, and then uploaded.
 
 use anyhow::Context as _;
 use rbw::error::coded;
@@ -63,6 +64,265 @@ impl Output {
             ));
         }
         Ok(Target::Stdout)
+    }
+}
+
+// What to attach: a file, or only when asked, stdin.
+#[derive(Debug, Clone, clap::Args)]
+#[command(group(
+    clap::ArgGroup::new("source").required(true).args(["file", "stdin"])
+))]
+pub struct Input {
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "File to attach; not a directory, a device or a pipe"
+    )]
+    file: Option<std::path::PathBuf>,
+    #[arg(
+        long,
+        requires = "name",
+        help = "Attach what stdin gives, once it ends; needs --name"
+    )]
+    stdin: bool,
+    #[arg(
+        short,
+        long,
+        help = "Name of the attachment, the file's own if not given"
+    )]
+    name: Option<String>,
+}
+
+// What the attachment is read from. A file has what its metadata said when
+// it was opened, to tell whether it changed since.
+enum Source {
+    File(std::fs::File, std::fs::Metadata),
+    // read until it ends
+    Stream(Box<dyn std::io::Read>),
+}
+
+impl Input {
+    // Checked before anything is asked or sent.
+    fn source(&self) -> anyhow::Result<(String, Source)> {
+        let name = match (&self.name, &self.file) {
+            (Some(name), _) => name.clone(),
+            (None, Some(path)) => path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or_else(|| {
+                    coded(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "{}: the file's own name can't be the \
+                             attachment's; give one with --name",
+                            path.display()
+                        ),
+                    )
+                })?
+                .to_string(),
+            (None, None) => String::new(),
+        };
+        check_name(&name)?;
+        let source = match &self.file {
+            Some(path) => open_file(path)?,
+            None => Source::Stream(Box::new(std::io::stdin())),
+        };
+        Ok((name, source))
+    }
+}
+
+// Whoever downloads the attachment gets a file with this name, unless they
+// give another.
+fn check_name(name: &str) -> anyhow::Result<()> {
+    if matches!(name, "" | "." | "..")
+        || name.contains('/')
+        || name.contains(char::is_control)
+    {
+        return Err(coded(
+            ErrorCode::InvalidInput,
+            format!(
+                "'{}' can't be an attachment's name: it has to be one that a \
+                 file can have, without / or control characters",
+                crate::text::in_error(name)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn open_file(path: &std::path::Path) -> anyhow::Result<Source> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let invalid = |message: String| {
+        coded(
+            ErrorCode::InvalidInput,
+            format!("{}: {message}", path.display()),
+        )
+    };
+    // opening a pipe without a writer would wait for one
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| invalid(e.to_string()))?;
+    let metadata = file.metadata().map_err(|e| invalid(e.to_string()))?;
+    if metadata.is_dir() {
+        return Err(invalid(
+            "it is a directory; attach its files, or an archive of them"
+                .to_string(),
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(invalid(
+            "it isn't a file; use --stdin for what a pipe or a device gives"
+                .to_string(),
+        ));
+    }
+    // Files of /proc say that they are empty, and give what they have like
+    // a pipe does. Nothing is lost by reading an empty file that way.
+    if metadata.len() == 0 {
+        return Ok(Source::Stream(Box::new(file)));
+    }
+    if rbw::attachment::encrypted_size(metadata.len())
+        .is_none_or(|size| size > rbw::api::UPLOAD_LIMIT)
+    {
+        return Err(rbw::error::Error::FileTooLarge {
+            limit: rbw::api::UPLOAD_LIMIT,
+        }
+        .into());
+    }
+    Ok(Source::File(file, metadata))
+}
+
+impl Source {
+    // The encrypted contents, in a file that has no name and is gone with
+    // rbw, and their size.
+    fn encrypt(
+        self,
+        key: &rbw::locked::Keys,
+    ) -> anyhow::Result<(std::fs::File, u64)> {
+        let (mut encrypted, folder) = scratch()?;
+        // whatever fits when it is encrypted
+        let limit = rbw::api::UPLOAD_LIMIT - 65;
+        match self {
+            Self::File(mut file, before) => {
+                let size = rbw::attachment::encrypt(
+                    &mut file,
+                    &mut encrypted,
+                    key,
+                    limit,
+                )
+                .map_err(|e| no_space(e, &folder))?;
+                let after = file
+                    .metadata()
+                    .context("failed to read the file to attach")?;
+                if changed(&before, &after) {
+                    return Err(anyhow::anyhow!(
+                        "the file changed while it was read; nothing was \
+                         attached"
+                    ));
+                }
+                // such as those of /sys
+                if size != before.len() {
+                    return Err(anyhow::anyhow!(
+                        "the file has {size} bytes, not the {} that the \
+                         system says, so it may not be whole; nothing was \
+                         attached. For a file that the system makes up, \
+                         use --stdin",
+                        before.len()
+                    ));
+                }
+            }
+            Self::Stream(mut stream) => {
+                rbw::attachment::encrypt(
+                    &mut stream,
+                    &mut encrypted,
+                    key,
+                    limit,
+                )
+                .map_err(|e| no_space(e, &folder))?;
+            }
+        }
+        let size = encrypted
+            .metadata()
+            .context("failed to read the temporary file")?
+            .len();
+        Ok((encrypted, size))
+    }
+}
+
+fn changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let state = |metadata: &std::fs::Metadata| {
+        (
+            metadata.len(),
+            (metadata.mtime(), metadata.mtime_nsec()),
+            (metadata.ctime(), metadata.ctime_nsec()),
+        )
+    };
+    state(before) != state(after)
+}
+
+// A file for the encrypted contents, only the user's to read, which has no
+// name, and the folder it is in. /var/tmp is for files that can be large,
+// where /tmp is often kept in memory.
+fn scratch() -> anyhow::Result<(std::fs::File, std::path::PathBuf)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut folder = std::path::PathBuf::from("/var/tmp");
+    let var_tmp = if std::env::var_os("TMPDIR").is_none() {
+        tempfile::tempfile_in(&folder).ok()
+    } else {
+        None
+    };
+    let file = var_tmp
+        .map_or_else(
+            || {
+                folder = std::env::temp_dir();
+                tempfile::tempfile_in(&folder)
+            },
+            Ok,
+        )
+        .and_then(|file| {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            Ok(file)
+        })
+        .map_err(|source| {
+            no_space(rbw::error::Error::AttachmentFile { source }, &folder)
+        })
+        .with_context(|| {
+            format!(
+                "failed to create a temporary file in {}",
+                folder.display()
+            )
+        })?;
+    Ok((file, folder))
+}
+
+// A full disk says where the space is missing, which isn't where the file to
+// attach is.
+fn no_space(
+    error: rbw::error::Error,
+    folder: &std::path::Path,
+) -> anyhow::Error {
+    let full = matches!(
+        &error,
+        rbw::error::Error::AttachmentFile { source } if matches!(
+            source.kind(),
+            std::io::ErrorKind::StorageFull
+                | std::io::ErrorKind::QuotaExceeded
+        )
+    );
+    let error = anyhow::Error::new(error);
+    if full {
+        error.context(format!(
+            "there is no space left in {} for the encrypted file; set TMPDIR \
+             to a folder with more",
+            folder.display()
+        ))
+    } else {
+        error
     }
 }
 
@@ -314,12 +574,7 @@ pub fn download_by_id(
 ) -> anyhow::Result<()> {
     let target = output.target()?;
     let (db, entry) = open(find)?;
-    let attachment = by_id(entry.attachments(), id).ok_or_else(|| {
-        coded(
-            ErrorCode::NotFound,
-            "the entry has no attachment with this id",
-        )
-    })?;
+    let attachment = by_id(entry.attachments(), id).ok_or_else(no_such_id)?;
     download(&db, &entry, attachment, &target)
 }
 
@@ -345,10 +600,10 @@ fn download(
         entry.key.as_deref(),
         entry.org_id.as_deref(),
     )?;
-    let (access_token, refresh_token) = crate::items::tokens(db)?;
+    let mut server = Server::new(db, entry)?;
 
     // before the first request, which starts threads
-    crate::new_file::remove_on_signal()?;
+    crate::signals::handle()?;
     // the encrypted file, which has no name and is gone with rbw
     let mut encrypted = match target {
         Target::File(destination) => destination.scratch()?,
@@ -356,13 +611,14 @@ fn download(
             .context("failed to create a temporary file")?,
     };
     rbw::actions::download_attachment(
-        &access_token,
-        &refresh_token,
+        &server.access_token,
+        &server.refresh_token,
         &entry.id,
         &attachment.id,
         attachment.size,
         &mut encrypted,
     )
+    .map_err(|error| server.gone_or(error, &attachment.id))
     .context("failed to download the attachment")?;
 
     let verified = rbw::attachment::Verified::new(encrypted, &key)
@@ -377,6 +633,453 @@ fn download(
     }
 }
 
+// Attaches a file to an entry, and prints the attachment if asked.
+pub fn add(
+    find: impl Fn(&rbw::db::Db) -> anyhow::Result<rbw::db::Entry>,
+    input: &Input,
+    print: bool,
+) -> anyhow::Result<()> {
+    let (name, source) = input.source()?;
+    let (db, entry) = open(find)?;
+    crate::items::check_writable(&entry)?;
+    let revision_date = crate::commands::require_revision_date(
+        entry.revision_date.as_deref(),
+    )?;
+    let mut server = Server::new(&db, &entry)?;
+    // asks for the master password if the entry does, before the file is
+    // read
+    let new = crate::actions::new_attachment(&entry, &name)?;
+    let (file, size) = source.encrypt(&new.key)?;
+    let (id, mut opens) = server.attach(
+        revision_date,
+        &rbw::api::NewAttachment {
+            key: &new.encrypted_key,
+            file_name: &new.encrypted_name,
+            size,
+        },
+        &file,
+    )?;
+    let finished = crate::commands::after_server_write((None, ()), |()| {
+        if !print && opens.is_some() {
+            return Ok(());
+        }
+        let db = crate::commands::load_db()?;
+        let now = crate::items::find(&db, &entry.id)?;
+        let attachment =
+            by_id(now.attachments(), &id).with_context(|| {
+                format!("the server doesn't list the attachment {id}")
+            })?;
+        if opens.is_none() {
+            // the sync brought what the check needs, such as the key of
+            // another organization that the entry is in now
+            opens = attachment_opens(&entry, now, attachment, &new);
+        }
+        if !print || opens != Some(true) {
+            return Ok(());
+        }
+        // the name as it was given: asking the agent for it could ask for
+        // the master password again
+        crate::items::print_json(&json(attachment, Some(&name)))
+    });
+    if opens == Some(true) {
+        return finished;
+    }
+    if let Err(e) = &finished {
+        log::debug!("failed after attaching the file: {e:#}");
+    }
+    let entry_id = &entry.id;
+    Err(coded(
+        ErrorCode::LocalState,
+        format!(
+            "the file is attached, but {}: run `rbw sync` and try to \
+             download the attachment {id}; if that fails, remove it with \
+             `rbw attachment remove {entry_id} --name {id}` and add the file \
+             again",
+            if opens.is_none() {
+                "rbw can't tell whether it can be opened, as the entry may \
+                 have another key on the server now"
+            } else {
+                "the entry got another key on the server meanwhile, which \
+                 doesn't open it"
+            },
+        ),
+    ))
+}
+
+// Whether a new attachment can be opened, by the entry and the attachment as
+// they are after a sync, or None if nothing tells.
+fn attachment_opens(
+    entry: &rbw::db::Entry,
+    now: &rbw::db::Entry,
+    attachment: &rbw::db::Attachment,
+    new: &crate::actions::NewAttachment,
+) -> Option<bool> {
+    if attachment.key.as_ref() != Some(&new.encrypted_key) {
+        // by another client, with the entry's key as it is now
+        return Some(true);
+    }
+    let key = rbw::api::CipherKey {
+        key: now.key.clone(),
+        org_id: now.org_id.clone(),
+    };
+    has_same_key(entry, &key)
+}
+
+fn has_same_key(
+    entry: &rbw::db::Entry,
+    now: &rbw::api::CipherKey,
+) -> Option<bool> {
+    crate::actions::has_same_key(entry, now)
+        .inspect_err(|e| log::debug!("{e:#}"))
+        .ok()
+}
+
+pub fn remove_by_name(
+    find: impl Fn(&rbw::db::Db) -> anyhow::Result<rbw::db::Entry>,
+    name: &str,
+    ignore_case: bool,
+) -> anyhow::Result<()> {
+    let (db, entry) = open(find)?;
+    crate::items::check_writable(&entry)?;
+    let attachment = choose(entry.attachments(), name, ignore_case, || {
+        Ok(named(&entry)?.into_iter().map(|(_, name)| name).collect())
+    })?;
+    remove(&db, &entry, attachment)
+}
+
+pub fn remove_by_id(
+    find: impl Fn(&rbw::db::Db) -> anyhow::Result<rbw::db::Entry>,
+    id: &str,
+) -> anyhow::Result<()> {
+    let (db, entry) = open(find)?;
+    crate::items::check_writable(&entry)?;
+    let attachment = by_id(entry.attachments(), id).ok_or_else(no_such_id)?;
+    remove(&db, &entry, attachment)
+}
+
+fn no_such_id() -> anyhow::Error {
+    coded(
+        ErrorCode::NotFound,
+        "the entry has no attachment with this id",
+    )
+}
+
+fn remove(
+    db: &rbw::db::Db,
+    entry: &rbw::db::Entry,
+    attachment: &rbw::db::Attachment,
+) -> anyhow::Result<()> {
+    // An entry that asks for the master password again must be open for
+    // this, as for an edit. Decrypting the attachment's name tells, by what
+    // the agent knows of the entry. One that doesn't decrypt can go too.
+    let name = crate::actions::decrypt_many(vec![encrypted_name(
+        entry, attachment,
+    )])?
+    .remove(0);
+    readable_name(entry, attachment, name)?;
+    let mut server = Server::new(db, entry)?;
+    server
+        .ask(|access, refresh| {
+            rbw::actions::delete_attachment(
+                access,
+                refresh,
+                &entry.id,
+                &attachment.id,
+            )
+        })
+        .map_err(|error| server.gone_or(error, &attachment.id))
+        .context("failed to remove the attachment")?;
+    crate::commands::after_server_write((None, ()), |()| Ok(()))
+}
+
+// Requests about one entry, with the tokens as they are refreshed.
+struct Server<'a> {
+    entry: &'a rbw::db::Entry,
+    access_token: String,
+    refresh_token: String,
+}
+
+impl<'a> Server<'a> {
+    fn new(
+        db: &rbw::db::Db,
+        entry: &'a rbw::db::Entry,
+    ) -> anyhow::Result<Self> {
+        let (access_token, refresh_token) = crate::items::tokens(db)?;
+        Ok(Self {
+            entry,
+            access_token,
+            refresh_token,
+        })
+    }
+
+    fn ask<T>(
+        &mut self,
+        ask: impl FnOnce(
+            &str,
+            &str,
+        ) -> rbw::error::Result<(
+            Option<rbw::actions::RefreshedTokens>,
+            T,
+        )>,
+    ) -> rbw::error::Result<T> {
+        let (tokens, answer) = ask(&self.access_token, &self.refresh_token)?;
+        crate::commands::update_tokens(
+            tokens,
+            &mut self.access_token,
+            &mut self.refresh_token,
+        );
+        Ok(answer)
+    }
+
+    // Creates the attachment, uploads its contents and returns its id, and
+    // whether it can be opened (see upload). The server knows of an
+    // attachment before it has its contents, so when the upload fails or is
+    // interrupted, the attachment is deleted again.
+    //
+    // From the first change on, signals are held until main has printed how
+    // it ended: a program that is told nothing would attach the file again.
+    fn attach(
+        &mut self,
+        revision_date: &str,
+        new: &rbw::api::NewAttachment,
+        file: &std::fs::File,
+    ) -> anyhow::Result<(String, Option<bool>)> {
+        use rbw::api::CreatedAttachment::{Created, Unsure};
+
+        let to = rbw::api::AttachTo {
+            id: &self.entry.id,
+            revision_date,
+        };
+        // before the first request, which starts threads
+        crate::signals::handle()?;
+        let (key, mut others) = self
+            .ask(|access, refresh| {
+                rbw::actions::check_attachable(access, refresh, &to)
+            })
+            .map_err(not_added)?;
+        if has_same_key(self.entry, &key) != Some(true) {
+            return Err(not_added(rbw::error::Error::CipherOutOfDate));
+        }
+        others.extend(self.entry.attachments().iter().map(|a| a.id.clone()));
+        crate::signals::hold(
+            "interrupted: removing the unfinished attachment from the \
+             server; interrupt again to leave it there",
+        );
+        let created = self
+            .ask(|access, refresh| {
+                rbw::actions::create_attachment(access, refresh, &to, new)
+            })
+            .map_err(not_added)?;
+        let (id, error) = match created {
+            Unsure(error) => (None, error),
+            // neither overwritten nor deleted, as it isn't the new one
+            Created(upload) if others.contains(&upload.attachment_id) => (
+                None,
+                rbw::error::Error::AttachmentIdTaken {
+                    id: upload.attachment_id,
+                },
+            ),
+            Created(upload) => {
+                let uploaded = self.upload(&to, new, file, &upload);
+                let id = upload.attachment_id;
+                match uploaded {
+                    Ok(opens) => {
+                        let interrupted = crate::signals::hold(
+                            "interrupted, but the file is attached already: \
+                             rbw ends once it has said so; interrupt again \
+                             to end it at once",
+                        );
+                        if !interrupted {
+                            return Ok((id, opens));
+                        }
+                        (Some(id), rbw::error::Error::Interrupted)
+                    }
+                    Err(error) => (Some(id), error),
+                }
+            }
+        };
+        let left = self.take_back(id, new.file_name, &others);
+        crate::signals::hold(
+            "interrupted: rbw ends once the vault is synced; interrupt \
+             again to end it at once",
+        );
+        // the entry's revision date can be another one now
+        if let Err(e) = crate::actions::sync() {
+            log::debug!("failed to sync: {e:#}");
+        }
+        Err(match left {
+            None => not_added(error),
+            Some(left) => anyhow::Error::new(error).context(left),
+        })
+    }
+
+    // Uploads the contents of an attachment that the server just created,
+    // if it can be opened once it has them. Another client can give the entry
+    // another key at any time, so this looks at it before and after. Before,
+    // it gives up unless the entry has the same key: nothing is lost with an
+    // attachment without contents. After, only if it surely has another one;
+    // None means that nothing tells.
+    fn upload(
+        &mut self,
+        to: &rbw::api::AttachTo,
+        new: &rbw::api::NewAttachment,
+        file: &std::fs::File,
+        upload: &rbw::api::AttachmentUpload,
+    ) -> rbw::error::Result<Option<bool>> {
+        let key = match upload.cipher_key() {
+            Some(key) => key,
+            None => {
+                self.ask(|access, refresh| {
+                    rbw::actions::check_attachable(access, refresh, to)
+                })?
+                .0
+            }
+        };
+        if has_same_key(self.entry, &key) != Some(true) {
+            return Err(rbw::error::Error::CipherOutOfDate);
+        }
+        if crate::signals::caught() {
+            return Err(rbw::error::Error::Interrupted);
+        }
+        self.ask(|access, refresh| {
+            rbw::actions::upload_attachment(
+                access,
+                refresh,
+                to.id,
+                upload,
+                new,
+                file,
+                &crate::signals::caught,
+            )
+        })?;
+        let checked = self.ask(|access, refresh| {
+            rbw::actions::check_attached(
+                access,
+                refresh,
+                to,
+                &upload.attachment_id,
+                new,
+            )
+        });
+        match checked {
+            Ok(Some(key)) => match has_same_key(self.entry, &key) {
+                Some(false) => Err(rbw::error::Error::CipherOutOfDate),
+                opens => Ok(opens),
+            },
+            Ok(None) => Ok(Some(true)),
+            Err(e) => {
+                log::debug!("failed to check the entry once more: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    // Deletes an attachment that isn't finished, and returns what to tell
+    // the person if it can still be there. Without its id, it is the one with
+    // this encrypted name, which no other has, and never one of `others`.
+    fn take_back(
+        &mut self,
+        id: Option<String>,
+        encrypted_name: &str,
+        others: &[String],
+    ) -> Option<String> {
+        let entry_id = self.entry.id.clone();
+        let id = match id {
+            Some(id) => id,
+            None => match self.listed(|id, name| {
+                name == encrypted_name && !others.iter().any(|o| o == id)
+            }) {
+                Ok(Some(id)) => id,
+                Ok(None) => return None,
+                Err(e) => {
+                    log::debug!("failed to look for the attachment: {e}");
+                    return Some(format!(
+                        "failed to add the attachment, and the server may \
+                         have kept it: run `rbw sync`, look for it with \
+                         `rbw attachment list {entry_id}` and remove it with \
+                         `rbw attachment remove {entry_id} --name ID`"
+                    ));
+                }
+            },
+        };
+        let deleted = self.ask(|access, refresh| {
+            rbw::actions::delete_attachment(access, refresh, &entry_id, &id)
+        });
+        let Err(e) = deleted else {
+            return None;
+        };
+        log::debug!("failed to delete the attachment: {e}");
+        // servers delete it by themselves if they don't take the file
+        let there = match self.listed(|listed, _| listed == id) {
+            Ok(None) => return None,
+            Ok(Some(_)) => "is still",
+            Err(_) => "may still be",
+        };
+        Some(format!(
+            "failed to add the attachment, and to remove it from the server \
+             again: {id} {there} there; run `rbw sync`, then `rbw \
+             attachment remove {entry_id} --name {id}`"
+        ))
+    }
+
+    // What a request about an attachment failed with, or not_found if the
+    // server refused it and doesn't list the attachment anymore: Vaultwarden
+    // answers 400 then, as for much else. The local copy is synced then.
+    fn gone_or(
+        &mut self,
+        error: rbw::error::Error,
+        id: &str,
+    ) -> anyhow::Error {
+        let refused = matches!(
+            error,
+            rbw::error::Error::RequestFailed {
+                status: 400 | 404,
+                ..
+            }
+        );
+        if refused
+            && matches!(self.listed(|listed, _| listed == id), Ok(None))
+        {
+            if let Err(e) = crate::actions::sync() {
+                log::debug!("failed to sync: {e:#}");
+            }
+            return coded(
+                ErrorCode::NotFound,
+                "the server doesn't have the attachment anymore",
+            );
+        }
+        error.into()
+    }
+
+    // The id of the attachment that the server lists and `is` tells by its
+    // id and encrypted name.
+    fn listed(
+        &mut self,
+        is: impl Fn(&str, &str) -> bool,
+    ) -> rbw::error::Result<Option<String>> {
+        let attachments = self.ask(|access, refresh| {
+            rbw::actions::attachments(access, refresh, &self.entry.id)
+        })?;
+        Ok(attachments
+            .into_iter()
+            .find(|(id, name)| is(id, name))
+            .map(|(id, _)| id))
+    }
+}
+
+// The server has nothing of the attachment.
+fn not_added(error: rbw::error::Error) -> anyhow::Error {
+    let conflict = matches!(error, rbw::error::Error::CipherOutOfDate);
+    let error = anyhow::Error::new(error);
+    if conflict {
+        error.context(
+            "failed to add the attachment; run `rbw sync` and try again",
+        )
+    } else {
+        error.context("failed to add the attachment")
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -388,6 +1091,129 @@ mod test {
             key: Some("2.key".to_string()),
             size,
         }
+    }
+
+    fn input(file: &std::path::Path, name: Option<&str>) -> Input {
+        Input {
+            file: Some(file.to_path_buf()),
+            stdin: false,
+            name: name.map(str::to_string),
+        }
+    }
+
+    fn key() -> rbw::locked::Keys {
+        rbw::locked::Keys::generate(rbw::locked::KeyKind::AesCbcHmac)
+    }
+
+    #[test]
+    fn an_attachment_is_named_as_its_file() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Rapport é.pdf");
+        std::fs::write(&path, "contents").unwrap();
+        let name = |path: &std::path::Path, name| {
+            input(path, name)
+                .source()
+                .map(|(name, _)| name)
+                .map_err(|e| rbw::error::code(&e))
+        };
+        assert_eq!(name(&path, None).unwrap(), "Rapport é.pdf");
+        assert_eq!(name(&path, Some("b")).unwrap(), "b");
+        for wrong in ["", ".", "..", "/", "a/b", "a\n", "\u{9b}2J"] {
+            assert_eq!(
+                name(&path, Some(wrong)),
+                Err(ErrorCode::InvalidInput),
+                "{wrong:?}"
+            );
+        }
+        // names that a file can have and an attachment can't; a file system
+        // can refuse them
+        for wrong in [&b"a\xff"[..], b"a\nb"] {
+            let path = dir.path().join(std::ffi::OsStr::from_bytes(wrong));
+            if std::fs::write(&path, "contents").is_ok() {
+                assert_eq!(name(&path, None), Err(ErrorCode::InvalidInput));
+                assert_eq!(name(&path, Some("b")).unwrap(), "b");
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_disk_says_where() {
+        let fails = |kind| {
+            let source = std::io::Error::from(kind);
+            let error = no_space(
+                rbw::error::Error::AttachmentFile { source },
+                std::path::Path::new("/small"),
+            );
+            format!("{error:#}")
+        };
+        for full in [
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::QuotaExceeded,
+        ] {
+            let error = fails(full);
+            assert!(error.contains("no space left in /small"), "{error}");
+            assert!(error.contains("TMPDIR"), "{error}");
+        }
+        assert!(!fails(std::io::ErrorKind::Other).contains("TMPDIR"));
+    }
+
+    #[test]
+    fn a_file_that_changes_isnt_attached() {
+        use std::io::{Seek as _, Write as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        // each changes the file once it is open
+        let same = |_: &mut std::fs::File| {};
+        let grows = |file: &mut std::fs::File| {
+            file.seek(std::io::SeekFrom::End(0)).unwrap();
+            file.write_all(b"more").unwrap();
+        };
+        let shrinks = |file: &mut std::fs::File| file.set_len(3).unwrap();
+        let another = |file: &mut std::fs::File| {
+            file.write_all(b"C").unwrap();
+        };
+        let changes: [(&dyn Fn(&mut std::fs::File), bool); 4] = [
+            (&same, false),
+            (&grows, true),
+            (&shrinks, true),
+            (&another, true),
+        ];
+        for (change, changed) in changes {
+            std::fs::write(&path, "contents").unwrap();
+            let (_, source) = input(&path, None).source().unwrap();
+            // the times of a file can be a few milliseconds coarse
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            change(
+                &mut std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap(),
+            );
+            let key = key();
+            let result = source.encrypt(&key);
+            assert_eq!(result.is_err(), changed);
+            if let Ok((file, size)) = result {
+                assert_eq!(size, 65);
+                let mut contents = vec![];
+                rbw::attachment::Verified::new(file, &key)
+                    .unwrap()
+                    .decrypt(&mut contents)
+                    .unwrap();
+                assert_eq!(contents, b"contents");
+            }
+        }
+    }
+
+    #[test]
+    fn the_encrypted_file_is_the_users_alone_and_has_no_name() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = scratch().unwrap().0.metadata().unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 0);
     }
 
     #[test]

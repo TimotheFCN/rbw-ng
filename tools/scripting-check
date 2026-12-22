@@ -858,6 +858,17 @@ def member(server, password):
         check("nor edited by name", error["code"] == "forbidden", str(error))
         error = rbw.error("remove", "Old note")
         check("nor removed by name", error["code"] == "forbidden", str(error))
+        for args in (("item", "attachment", "add", archived), ("attachment", "add", "Old note")):
+            error = rbw.error(*args, "--file", os.path.abspath(__file__))
+            check("nor gets a file attached", error["code"] == "forbidden"
+                  and not server_attachments(call, archived), str(error))
+        archived_file = attach(call, archived, Key(org_key), "a", b"")["id"]
+        rbw.run("sync", env=quiet)
+        for args in (("item", "attachment", "delete", archived, archived_file),
+                     ("attachment", "remove", "Old note", "-n", "a")):
+            error = rbw.error(*args)
+            check("nor loses one", error["code"] == "forbidden"
+                  and len(server_attachments(call, archived)) == 1, str(error))
 
         note = {"type": 2, "name": "Team note", "notes": "hello", "secureNote": {"type": 0},
                 "organizationId": org_id}
@@ -922,6 +933,24 @@ def member(server, password):
             error = rbw.error("item", "collections", *args)
             check(f"item collections refuses {what}", error["code"] == code, str(error))
         shared_lookalikes(rbw, quiet, call, seal, owner_id, org_id, shared)
+
+        # a collection that the member can only read since the last sync
+        only = rbw.json("item", "create", env=quiet,
+                        stdin=json.dumps({**note, "collectionIds": [projects]}))["id"]
+        file = rbw.json("item", "attachment", "add", only, "--file",
+                        os.path.abspath(__file__), env=quiet)
+        call(f"/api/organizations/{org_id}/collections/{projects}", {
+            "name": seal("Projects"), "groups": [], "externalId": None,
+            "users": [{**access(None, True), "id": member_id}]}, method="PUT")
+        for args, reason in (
+                # adding syncs when the server refuses, and rbw then refuses itself
+                (("delete", only, file["id"]), "cannot be deleted"),
+                (("add", only, "--file", os.path.abspath(__file__)), "not write accessible")):
+            error = rbw.error("item", "attachment", *args)
+            check("the server's own refusal to change its attachments shows",
+                  error["code"] == "server" and reason in error["message"]
+                  and [a["id"] for a in server_attachments(call, only)] == [file["id"]],
+                  str(error))
     finally:
         rbw.stop()
         shutil.rmtree(home, ignore_errors=True)
@@ -2242,6 +2271,22 @@ def attached(listed):
                    for a in listed), key=lambda a: a["id"])
 
 
+def add_note(call, user_id, user_key, name, item_key=None, reprompt=0, is_sealed=None):
+    """An entry as another client makes it, with a key of its own or without,
+    sealed by default if the account is a V2 one."""
+    around = item_key or user_key
+    body = {"type": 2, "encryptedFor": user_id, "reprompt": reprompt,
+            "key": wrap(user_key, item_key) if item_key else None}
+    if user_key.alg is not None if is_sealed is None else is_sealed:
+        body |= {"name": None, "data": sealed_item(around, {
+            "name": name, "notes": "with files",
+            "typeData": {"type": "secureNote", "secureNoteType": 0}})}
+    else:
+        body |= {"name": seal(around, name), "notes": seal(around, "with files"),
+                 "secureNote": {"type": 0}}
+    return call("/api/ciphers", body)["id"]
+
+
 def attachments(rbw, quiet, server, email, password, user_key, shared_id):
     """The attachments of entries with and without a key of their own, of
     an organization's, and of ones with master password reprompt: listed,
@@ -2253,18 +2298,7 @@ def attachments(rbw, quiet, server, email, password, user_key, shared_id):
     folder = tempfile.mkdtemp(dir=rbw.env["HOME"])
     path = os.path.join(folder, "download")
 
-    def note(name, item_key=None, reprompt=0, is_sealed=v2):
-        around = item_key or user_key
-        body = {"type": 2, "encryptedFor": user_id, "reprompt": reprompt,
-                "key": wrap(user_key, item_key) if item_key else None}
-        if is_sealed:
-            body |= {"name": None, "data": sealed_item(around, {
-                "name": name, "notes": "with files",
-                "typeData": {"type": "secureNote", "secureNoteType": 0}})}
-        else:
-            body |= {"name": seal(around, name), "notes": seal(around, "with files"),
-                     "secureNote": {"type": 0}}
-        return call("/api/ciphers", body)["id"]
+    note = lambda *args, **kwargs: add_note(call, user_id, user_key, *args, **kwargs)
 
     def download(*args, **kwargs):
         rbw.run("item", "attachment", "get", *args, "--output", path, env=quiet,
@@ -2457,6 +2491,240 @@ def attachments(rbw, quiet, server, email, password, user_key, shared_id):
         check("and they still read", len(download(cipher_id, last["id"])) <= 200_000)
 
 
+def server_attachments(call, cipher_id):
+    return call(f"/api/ciphers/{cipher_id}")["attachments"] or []
+
+
+def read_attached(server, call, cipher_id, around, attachment_id):
+    """The name and the contents of an attachment as the server has it, opened
+    as Bitwarden's clients do, by other code than rbw's."""
+    [attachment] = [a for a in server_attachments(call, cipher_id) if a["id"] == attachment_id]
+    key = unwrap(around, attachment["key"])
+    url = call(f"/api/ciphers/{cipher_id}/attachment/{attachment_id}")["url"]
+    # wherever the server thinks it is reached
+    with urllib.request.urlopen(server.rstrip("/") + url[url.index("/attachments/"):]) as file:
+        encrypted = file.read()
+    if len(key.secret) != 64 or encrypted[0] != 2 or len(encrypted) != int(attachment["size"]):
+        raise AssertionError(f"{attachment}: {encrypted[:1]} {len(encrypted)} bytes")
+    iv, mac, ciphertext = encrypted[1:17], encrypted[17:49], encrypted[49:]
+    return unseal(around, attachment["fileName"]), decrypt(
+        key.secret[:32], key.secret[32:], f"2.{b64(iv)}|{b64(ciphertext)}|{b64(mac)}")
+
+
+def adding_attachments(rbw, quiet, server, email, password, user_key, shared_id):
+    """Files attached to entries with and without a key of their own, of an
+    organization's, and of ones with master password reprompt, and removed."""
+    call, _ = api(server, email, password)
+    user_id = call("/api/accounts/profile")["id"]
+    v2 = user_key.alg is not None
+    note = lambda *args, **kwargs: add_note(call, user_id, user_key, *args, **kwargs)
+    folder = tempfile.mkdtemp(dir=rbw.env["HOME"])
+    own_key, closed_key = Key.new(), Key.new()
+    entries = {
+        "an entry with a key of its own": (note("Own key", own_key), own_key),
+        "one without": (note("No key"), user_key),
+        "an organization's": (shared_id, organization_key(call, user_key)),
+    }
+    if v2:
+        entries["one that isn't sealed"] = (note("Unsealed", is_sealed=False), user_key)
+    closed_id = note("Closed", closed_key, reprompt=1)
+    folder_id = rbw.json("folder", "create", "With files", env=quiet)["id"]
+    rbw.run("sync", env=quiet)
+
+    def file(name, contents):
+        path = os.path.join(folder, name)
+        with open(path, "wb") as out:
+            out.write(contents)
+        return path
+
+    def download(cipher_id, attachment_id):
+        return rbw.run("item", "attachment", "get", cipher_id, attachment_id, "--stdout",
+                       env=quiet, text=False).stdout
+
+    for what, (cipher_id, around) in entries.items():
+        before = rbw.json("item", "attachment", "list", cipher_id, env=quiet)
+        added = []
+        for name, contents in [
+            ("empty.txt", b""), ("Report é.pdf", secrets.token_bytes(15)),
+            ("block", secrets.token_bytes(16)), ("large.bin", secrets.token_bytes(200_000)),
+        ]:
+            got = rbw.json("item", "attachment", "add", cipher_id, "--file",
+                           file(name, contents), env=quiet)
+            added.append(got)
+            check(f"{name} is attached to {what}",
+                  got["fileName"] == name and set(got) == {"id", "fileName", "size", "sizeName"}
+                  and int(got["size"]) == 65 + len(contents) // 16 * 16, str(got))
+            check("in the format of the official clients",
+                  read_attached(server, call, cipher_id, around, got["id"]) == (name, contents))
+            check("and reads at once", download(cipher_id, got["id"]) == contents)
+        item = rbw.json("item", "get", cipher_id, env=quiet)
+        check("item get has them at once, as add printed them",
+              attached(item["attachments"]) == attached(before + added))
+        item["notes"] = "edited after"
+        rbw.run("item", "edit", cipher_id, env=quiet, stdin=json.dumps(item))
+        check("and the next edit goes through, and keeps them",
+              attached(rbw.json("item", "attachment", "list", cipher_id, env=quiet))
+              == attached(before + added)
+              and read_attached(server, call, cipher_id, around, added[1]["id"])[0]
+              == "Report é.pdf")
+        # every other command that changes an entry
+        rbw.run("edit", cipher_id, "--field", "notes", env=quiet, stdin="by rbw edit")
+        rbw.run("item", "favorite", cipher_id, "true", env=quiet)
+        rbw.run("item", "move", cipher_id, folder_id, env=quiet)
+        if cipher_id == shared_id:
+            rbw.run("item", "collections", cipher_id, *item["collectionIds"], env=quiet)
+        rbw.run("item", "move", cipher_id, env=quiet)
+        rbw.run("item", "favorite", cipher_id, "false", env=quiet)
+        check("nor do edits by name, moves and favorites lose them or their keys",
+              [read_attached(server, call, cipher_id, around, a["id"])[0] for a in added]
+              == [a["fileName"] for a in added]
+              and download(cipher_id, added[-1]["id"]) == contents)
+
+    # for people, by name
+    own_id, _ = entries["an entry with a key of its own"]
+    add, remove = ["attachment", "add", "Own key"], ["attachment", "remove", "Own key"]
+    listed = lambda: rbw.json("attachment", "list", "Own key", "--raw", env=quiet)
+    named = lambda name: [a["id"] for a in listed() if a["fileName"] == name]
+    result = rbw.run(*add, "--file", file("twin", b"one"), env=quiet)
+    rbw.run(*add, "--file", file("other", b"two"), "--name", "twin", env=quiet)
+    twins = named("twin")
+    check("attachments can share a name, and adding never replaces one",
+          result.stdout == "" and sorted(download(own_id, twin) for twin in twins)
+          == [b"one", b"two"])
+    error = rbw.error(*remove, "-n", "twin")
+    check("a name that several have removes none", error["code"] == "other"
+          and all(twin in error["message"] for twin in twins) and named("twin") == twins,
+          str(error))
+    result = rbw.run(*remove, "-n", twins[0], env=quiet)
+    check("an id does", result.stdout == "" and named("twin") == twins[1:])
+    rbw.run(*remove, "-n", "TWIN", "-i", env=quiet)
+    check("and so does the only name", named("twin") == [])
+    check("the server has neither", not {a["id"] for a in server_attachments(call, own_id)}
+          & set(twins))
+    rbw.run("item", "attachment", "add", own_id, "--stdin", "--name", "piped", env=quiet,
+            stdin="from a pipe")
+    os.symlink(file("target", b"through a link"), os.path.join(folder, "link"))
+    linked = rbw.json("item", "attachment", "add", own_id, "--file",
+                      os.path.join(folder, "link"), env=quiet)
+    check("stdin is attached, and what a symlink leads to",
+          download(own_id, named("piped")[0]) == b"from a pipe"
+          and linked["fileName"] == "link" and download(own_id, linked["id"]) == b"through a link")
+    rbw.run("item", "attachment", "delete", own_id, linked["id"], env=quiet)
+    check("item attachment delete takes an id",
+          linked["id"] not in {a["id"] for a in server_attachments(call, own_id)}
+          and rbw.error("item", "attachment", "delete", own_id, linked["id"])["code"]
+          == "not_found"
+          and rbw.error("item", "attachment", "delete", own_id, "piped")["code"] == "not_found")
+    before = listed()
+    fifo = os.path.join(folder, "fifo")
+    os.mkfifo(fifo)
+    path = file("a file", b"contents")
+    for what, args in [
+        ("a directory", ["--file", folder]), ("a device", ["--file", "/dev/null"]),
+        ("a pipe", ["--file", fifo]), ("a missing file", ["--file", path + "2"]),
+        ("a path without a name", ["--file", folder + "/.."]),
+        ("a file in a file's place", ["--file", path + "/a"]),
+        *((f"the name {name!r}", ["--file", path, "--name", name])
+          for name in ("", "..", "a/b", "a\nb", "\x1b[2J")),
+    ]:
+        error = rbw.error("item", "attachment", "add", own_id, *args)
+        check(f"{what} is invalid_input", error["code"] == "invalid_input", str(error))
+    with open(os.path.join(folder, "huge"), "wb") as huge:
+        huge.truncate(6 << 30)
+    error = rbw.error("item", "attachment", "add", own_id, "--file", huge.name)
+    check("a file that no server takes isn't even read", error["code"] == "invalid_input"
+          and "larger than 5000 MiB" in error["message"], str(error))
+    made_up = "/sys/kernel/mm/transparent_hugepage/enabled"
+    if os.path.exists(made_up):
+        error = rbw.error("item", "attachment", "add", own_id, "--file", made_up)
+        check("a file that has less than its size says isn't attached",
+              "not the 4096 that the system says" in error["message"], str(error))
+    check("and none of them attaches anything", listed() == before)
+    if os.path.exists("/proc/version"):
+        got = rbw.json("item", "attachment", "add", own_id, "--file", "/proc/version", env=quiet)
+        with open("/proc/version", "rb") as version:
+            check("a file that says it is empty is read to its end",
+                  download(own_id, got["id"]) == version.read() != b"")
+        rbw.run("item", "attachment", "delete", own_id, got["id"], env=quiet)
+
+    # one whose upload another client never finished, and one that it named wrong
+    begun = [call(f"/api/ciphers/{own_id}/attachment/v2", {
+        "key": wrap(own_key, Key.new()), "fileName": seal(around, "begun"),
+        "fileSize": 65, "adminRequest": False})["attachmentId"] for around in (own_key, Key.new())]
+    rbw.run("sync", env=quiet)
+    names = {a["id"]: a["fileName"] for a in listed()}
+    check("an attachment without its file is listed",
+          [names[i] for i in begun] == ["begun", None], str(names))
+    rbw.run(*remove, "-n", "begun", env=quiet)
+    result = rbw.run("item", "attachment", "delete", own_id, begun[1], env=quiet)
+    check("and removed, whatever its name",
+          "failed to decrypt the name" in result.stderr and listed() == before)
+
+    # reprompt
+    kept = attach(call, closed_id, closed_key, "statement.pdf", b"a statement")
+    rbw.run("sync", env=quiet)
+    attempts = (["item", "attachment", "add", closed_id, "--file", path],
+                ["attachment", "add", "Closed", "--file", path],
+                ["item", "attachment", "delete", closed_id, kept["id"]],
+                ["attachment", "remove", "Closed", "-n", "statement.pdf"],
+                ["attachment", "remove", "Closed", "-n", kept["id"]])
+    for args in attempts:
+        error = rbw.error(*args)
+        check(f"{' '.join(args[:-2])} of a closed entry", error["code"] == "reprompt_required",
+              str(error))
+    check("change nothing", [a["id"] for a in server_attachments(call, closed_id)]
+          == [kept["id"]])
+    _, db = local_vault(rbw)
+    entry, own = local_entry(db, closed_id), local_entry(db, own_id)
+    ask = lambda entry_id, key: agent(rbw, {
+        "type": "NewAttachment", "entry_id": entry_id, "entry_key": key, "org_id": None,
+        "name": "a"})
+    check("the agent makes no key for a closed entry, nor under another's key",
+          ask(closed_id, entry["key"])["code"] == {"code": "reprompt_required"}
+          and all(ask(*args)["code"] == STALE for args in (
+              (closed_id, own["key"]), (own_id, entry["key"]), (own_id, None),
+              ("other", own["key"]))))
+    new = ask(own_id, own["key"])
+    check("what it makes isn't one of the vault's values",
+          unwrap(own_key, new["encrypted_key"]).secret == base64.b64decode(new["key"])
+          and unseal(own_key, new["encrypted_name"]) == "a"
+          and agent(rbw, {"type": "AttachmentKey", "key": new["encrypted_key"],
+                          "entry_key": own["key"], "org_id": None})["code"] == STALE
+          and all(decrypt_value(rbw, own, new[value])["code"] == STALE
+                  for value in ("encrypted_key", "encrypted_name")))
+    # a harmless entry of the local copy, as another program can change it,
+    # with the closed one's key
+    path_of_db, db = local_vault(rbw)
+    local_entry(db, own_id)["key"] = entry["key"]
+    local_entry(db, closed_id)["key"] = own["key"]
+    save_local_vault(path_of_db, db)
+    encrypted = lambda key: agent(rbw, {
+        "type": "Encrypt", "plaintext": "forged", "entry_key": key, "org_id": None})
+    planted = ask(own_id, entry["key"])
+    check("nor for a harmless one that has its key in the local copy",
+          planted["type"] == "Error" and planted["code"] != {"code": "other"}, str(planted))
+    check("and encrypts nothing with that key",
+          encrypted(entry["key"])["code"] == {"code": "reprompt_required"}
+          and encrypted(wrap(user_key, closed_key))["code"] == {"code": "reprompt_required"}
+          and unseal(own_key, encrypted(own["key"])["cipherstring"]) == "forged")
+    # nor does an agent that starts from that copy
+    rbw.stop()
+    rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+    check("not even with nothing but the local copy to go by",
+          encrypted(entry["key"])["code"] == {"code": "reprompt_required"})
+    rbw.run("sync", env=quiet)
+    rbw.run("item", "unlock", closed_id, "--password-stdin", env=quiet, stdin=password)
+    for args in (attempts[0], attempts[2]):
+        rbw.run(*args, env=quiet)
+    [left] = rbw.json("item", "attachment", "list", closed_id, env=quiet)
+    check("an open entry's can be added and removed",
+          read_attached(server, call, closed_id, closed_key, left["id"])
+          == ("a file", b"contents"))
+    check("no file of rbw's is left", not [
+        name for name in os.listdir(folder) if name.startswith(".")])
+    shutil.rmtree(folder)
+
+
 def organization_key(call, user_key):
     """The key of the account's one organization."""
     from cryptography.hazmat.primitives import hashes, serialization
@@ -2483,6 +2751,12 @@ class Middleman:
 
         middleman = self
         self.server = server.rstrip("/")
+        # called before the body of a request is read, with its method and
+        # path, and after, with the body too: that one returns the status and
+        # the body to answer with, None to ask the server, or an exception
+        # to hang up
+        self.arriving = lambda method, path: None
+        self.before = lambda method, path, body: None
         # called with the path and the body of each answer: returns the
         # status and the body to answer with, or None for the server's
         self.change = lambda path, body: None
@@ -2494,10 +2768,24 @@ class Middleman:
 
             def answer(self):
                 length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(length) if length else None
+                middleman.arriving(self.command, self.path)
+                try:
+                    body = self.rfile.read(length) if length else None
+                except OSError:
+                    body = None
+                if length and len(body or b"") < length:
+                    self.close_connection = True
+                    return
                 headers = {k: v for k, v in self.headers.items()
                            if k.lower() not in ("connection", "accept-encoding")}
                 middleman.asked.append((self.path, headers))
+                given = middleman.before(self.command, self.path, body)
+                if given is not None:
+                    if isinstance(given, Exception):
+                        self.close_connection = True
+                    else:
+                        self.reply(*given)
+                    return
                 request = urllib.request.Request(
                     middleman.server + self.path, data=body, headers=headers,
                     method=self.command)
@@ -2509,11 +2797,14 @@ class Middleman:
                 changed = middleman.change(self.path, answer)
                 if changed:
                     status, answer = changed
+                self.reply(status, answer)
+
+            def reply(self, status, answer):
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(answer)))
-                self.end_headers()
                 try:
+                    self.end_headers()
                     self.wfile.write(answer)
                 except OSError:
                     pass
@@ -2704,6 +2995,637 @@ def attachment_failures(server, password):
     planted_keys(server, email, password, user_key)
 
 
+def upload_failures(server, password):
+    """What can go wrong with an upload: it leaves no half of an attachment on
+    the server, or says so. And uploads to the storage of a cloud provider,
+    as bitwarden.com has them."""
+    import re
+    import signal
+    import threading
+
+    if not server.startswith("http://"):
+        return
+    email = f"scripting-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    call, user_key, _ = vault_keys(server, email, password)
+    user_key, item_key = Key(user_key), Key.new()
+    note_id = add_note(call, call("/api/accounts/profile")["id"], user_key, "Files", item_key)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    proxy, storage = Middleman(server), Middleman(server)
+    rbw = Rbw(home, proxy.url, email)
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    contents = secrets.token_bytes(100_000)
+    path = os.path.join(home, "file.bin")
+    with open(path, "wb") as file:
+        file.write(contents)
+    add = ["item", "attachment", "add", note_id, "--file", path]
+    on_server = lambda: server_attachments(call, note_id)
+    creates = lambda method, asked: method == "POST" and asked.endswith("/attachment/v2")
+    uploads = lambda method, asked: method == "POST" and "/attachment/" in asked \
+        and not creates(method, asked)
+    deletes = lambda method, asked: method == "DELETE" and "/attachment/" in asked
+    gets_item = lambda method, asked: method == "GET" and asked == f"/api/ciphers/{note_id}"
+    requests = []
+
+    def with_answers(*answers):
+        """Has the requests that a function picks answered with what is next to
+        it, each once if there are more for it."""
+        left = list(answers)
+
+        def before(method, asked, body):
+            requests.append((method, asked, body))
+            for answer in left:
+                if answer[0](method, asked):
+                    if len([a for a in left if a[0] is answer[0]]) > 1:
+                        left.remove(answer)
+                    return answer[1]
+            return None
+
+        requests.clear()
+        proxy.before = before
+        proxy.change = lambda asked, body: None
+
+    count = lambda which: sum(which(method, asked) for method, asked, _ in requests)
+    refusal = lambda message: (400, json.dumps({"message": message}).encode())
+
+    try:
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        with_answers()
+        got = rbw.json(*add, env=quiet)
+        [body] = [json.loads(body) for method, asked, body in requests if creates(method, asked)]
+        check("an upload through another server, sent once",
+              read_attached(server, call, note_id, item_key, got["id"]) == ("file.bin", contents)
+              and count(uploads) == 1 and count(deletes) == 0)
+        check("the server is told the size and the version of the entry",
+              body["fileSize"] == int(got["size"]) and body["adminRequest"] is False
+              and body["lastKnownRevisionDate"]
+              == rbw.json("item", "get", note_id, env=quiet)["revisionDate"], str(body))
+        rbw.run("item", "attachment", "delete", note_id, got["id"], env=quiet)
+
+        for message in ("You must have premium status to use attachments.",
+                        "Not enough storage available.", "Max file size is 500 MB."):
+            with_answers((creates, refusal(message)))
+            error = rbw.error(*add)
+            check("the server says why it refuses an attachment",
+                  error["code"] == "server" and message in error["message"]
+                  and count(uploads) == 0 and on_server() == [], str(error))
+        with_answers((creates, refusal(
+            "The item cannot be saved because it is out of date. Refresh and try again.")))
+        error = rbw.error(*add)
+        check("an entry that the server says changed is a conflict",
+              error["code"] == "conflict" and "rbw sync" in error["message"]
+              and count(uploads) == 0, str(error))
+        with_answers()
+        proxy.change = lambda asked, body: (200, json.dumps(
+            {**json.loads(body), "key": wrap(user_key, Key.new())}).encode()) \
+            if asked == f"/api/ciphers/{note_id}" else None
+        error = rbw.error(*add)
+        check("so is one that got another key, whatever the server says",
+              error["code"] == "conflict" and count(creates) == 0, str(error))
+
+        # the upload fails
+        for what, answer, code in [
+            ("an error", (500, b""), "server"),
+            ("the server's reason", refusal("Attachment storage limit exceeded with this file"),
+             "server"),
+            ("a redirect", (307, b""), "server"),
+            ("a proxy's limit", (413, b"<html>"), "server"),
+            ("a lost connection", ConnectionError(), "network"),
+        ]:
+            with_answers((uploads, answer))
+            error = rbw.error(*add)
+            check(f"an upload that ends with {what} is taken back, and not tried again",
+                  error["code"] == code and count(uploads) == 1 and count(deletes) == 1
+                  and "still there" not in error["message"]
+                  and ("limit exceeded" in error["message"]) is ("reason" in what)
+                  and on_server() == [], f"{error} {on_server()}")
+        # the server has the file, and its answer gets lost
+        with_answers()
+        proxy.change = lambda asked, body: (502, b"") \
+            if re.search(r"/attachment/(?!v2)\w+$", asked) and body == b"" else None
+        error = rbw.error(*add)
+        check("one that the server took, but didn't confirm, too",
+              error["code"] == "server" and count(uploads) == 1 and on_server() == [], str(error))
+        # the token expires: the server does nothing
+        with_answers((uploads, (401, b"")), (uploads, None))
+        got = rbw.json(*add, env=quiet)
+        check("an expired token is refreshed, for the same attachment",
+              count(uploads) == 2 and count(creates) == 1
+              and [a["id"] for a in on_server()] == [got["id"]]
+              and read_attached(server, call, note_id, item_key, got["id"])[1] == contents)
+        rbw.run("item", "attachment", "delete", note_id, got["id"], env=quiet)
+        # the attachment is there, and rbw doesn't get to know its id
+        for what, answer in (("an error", (502, b"")), ("a web page", (200, b"<html>")),
+                             ("nothing", (200, b""))):
+            with_answers()
+            proxy.change = lambda asked, body, answer=answer: \
+                answer if asked.endswith("/attachment/v2") else None
+            error = rbw.error(*add)
+            check(f"an attachment that the server made and answered with {what} is found",
+                  count(uploads) == 0 and count(deletes) == 1 and on_server() == [], str(error))
+        with_answers((gets_item, None), (gets_item, (500, b"")))
+        proxy.change = lambda asked, body: \
+            (418, b"") if asked.endswith("/attachment/v2") else None
+        error = rbw.error(*add)
+        [left] = on_server()
+        check("or rbw says that there can be one",
+              f"rbw attachment list {note_id}" in error["message"]
+              and "may have kept it: run `rbw sync`" in error["message"], str(error))
+        with_answers()
+        rbw.run("attachment", "remove", note_id, "--name", left["id"], env=quiet)
+        # nor does deleting it work
+        with_answers((uploads, (500, b"")), (deletes, (500, b"")))
+        error = rbw.error(*add)
+        [left] = on_server()
+        remove = f"rbw attachment remove {note_id} --name {left['id']}"
+        check("an attachment that stays without its file is named, and how to remove it",
+              f"is still there; run `rbw sync`, then `{remove}`" in error["message"]
+              and error["code"] == "server", str(error))
+        with_answers()
+        rbw.run(*remove.split()[1:], env=quiet)
+        check("which removes it", on_server() == [])
+        # the server can't be reached anymore from the upload on
+        gone = []
+
+        def vanishes(method, asked, body):
+            if uploads(method, asked):
+                gone.append(asked)
+            return ConnectionError() if gone else None
+
+        proxy.before = vanishes
+        error = rbw.error(*add)
+        [left] = on_server()
+        remove = f"rbw attachment remove {note_id} --name {left['id']}"
+        check("it may be there if the server doesn't answer anymore",
+              f"{left['id']} may still be there; run `rbw sync`, then `{remove}`"
+              in error["message"], str(error))
+        with_answers()
+        rbw.run("sync", env=quiet)
+        rbw.run(*remove.split()[1:], env=quiet)
+        check("and what rbw says to do removes it", on_server() == [])
+        # what fails afterwards
+        with_answers((lambda method, asked: asked.startswith("/api/sync"), (500, b"")))
+        result = rbw.run(*add, check=False, env={**quiet, "RBW_ERROR_FORMAT": "json"})
+        check("an attachment that is there although the sync failed is local_state",
+              result.returncode == 3 and json.loads(result.stderr)["code"] == "local_state"
+              and len(on_server()) == 1, str(result))
+        with_answers()
+        rbw.run("sync", env=quiet)
+        rbw.run("item", "attachment", "delete", note_id, on_server()[0]["id"], env=quiet)
+
+        # signals
+        large = os.path.join(home, "large.bin")
+        with open(large, "wb") as file:
+            file.write(secrets.token_bytes(8 * 1024 * 1024))
+
+        def interrupted(which, moment, *signals):
+            reached, go_on = threading.Event(), threading.Event()
+
+            def stall(method, asked, *_):
+                if which(method, asked) and not reached.is_set():
+                    reached.set()
+                    go_on.wait(60)
+
+            with_answers()
+            setattr(proxy, moment, stall)
+            process = subprocess.Popen(
+                [os.path.join(BIN, "rbw"), *add[:-1], large],
+                env={**rbw.env, **quiet}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            reached.wait(60)
+            for sent in signals:
+                process.send_signal(sent)
+                time.sleep(0.3)
+            if which is creates:
+                # rbw waits for the answer, which names the attachment
+                go_on.set()
+            out, error = process.communicate(timeout=60)
+            go_on.set()
+            proxy.arriving = lambda method, path: None
+            return process.returncode, out.decode(), error.decode()
+
+        for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            for what, which, moment in [
+                ("the attachment is made", creates, "before"),
+                ("the file is sent", uploads, "arriving"),
+                ("the server stores it", uploads, "before"),
+            ]:
+                status, out, error = interrupted(which, moment, sent)
+                check(f"{sent.name} while {what} leaves nothing on the server",
+                      status == -sent and out == "" and "removing" in error
+                      and on_server() == [], f"{status} {error} {on_server()}")
+        with_answers()
+        stuck = threading.Event()
+
+        def both(method, asked):
+            if uploads(method, asked) or deletes(method, asked):
+                stuck.wait(60)
+
+        proxy.arriving = both
+        process = subprocess.Popen(
+            [os.path.join(BIN, "rbw"), *add[:-1], large], env={**rbw.env, **quiet},
+            stderr=subprocess.PIPE)
+        while not on_server():
+            time.sleep(0.1)
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        first = process.stderr.readline().decode()
+        start = time.monotonic()
+        process.send_signal(signal.SIGINT)
+        status = process.wait(60)
+        check("a second signal doesn't wait for that",
+              "interrupt again" in first and status == -signal.SIGINT
+              and time.monotonic() - start < 5, f"{first} {status}")
+        stuck.set()
+        proxy.arriving = lambda method, path: None
+        time.sleep(1)
+        for left in on_server():
+            call(f"/api/ciphers/{note_id}/attachment/{left['id']}", method="DELETE")
+        rbw.run("sync", env=quiet)
+
+        # the storage of a cloud provider, which gives the file to the server
+        rbw.run("config", "set", "extra_headers.CF-Access-Client-Secret", "hush")
+        rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+        sent = []
+
+        def store(method, asked, body):
+            sent.append((method, asked, body, storage.asked[-1][1]))
+            attachment_id = asked.split("?")[0].rsplit("/", 1)[1]
+            boundary = secrets.token_hex(16)
+            call(f"/api/ciphers/{note_id}/attachment/{attachment_id}",
+                 f'--{boundary}\r\nContent-Disposition: form-data; name="data"; filename="f"\r\n'
+                 "Content-Type: application/octet-stream\r\n\r\n".encode()
+                 + body + f"\r\n--{boundary}--\r\n".encode(),
+                 content_type=f"multipart/form-data; boundary={boundary}")
+            return 201, b""
+
+        def to_storage(asked, body):
+            if not asked.endswith("/attachment/v2"):
+                return None
+            answer = json.loads(body)
+            return 200, json.dumps({
+                **answer, "fileUploadType": 1,
+                "url": f"{storage.url}/attachments-v2/{answer['attachmentId']}"
+                       "?sv=2024-08-04&sig=secret"}).encode()
+
+        with_answers()
+        proxy.change = to_storage
+        storage.before = store
+        got = rbw.json(*add, env=quiet)
+        [(method, asked, body, headers)] = sent
+        check("a file goes to the storage that the server names",
+              method == "PUT" and asked.endswith("?sv=2024-08-04&sig=secret")
+              and len(body) == int(got["size"]) and count(uploads) == 0
+              and read_attached(server, call, note_id, item_key, got["id"])[1] == contents)
+        headers = {k.lower(): v for k, v in headers.items()}
+        check("which learns nothing of the account",
+              headers.keys() == {"accept", "content-length", "host", "user-agent",
+                                 "x-ms-blob-type"}
+              and headers["x-ms-blob-type"] == "BlockBlob", str(headers))
+        rbw.run("item", "attachment", "delete", note_id, got["id"], env=quiet)
+        for answer in ((403, b"sig=secret"), (200, b""), ConnectionError()):
+            storage.before = lambda *_, answer=answer: answer
+            result = rbw.run(*add, check=False, env={
+                **quiet, "RBW_ERROR_FORMAT": "json", "RUST_LOG": "trace"})
+            error = json.loads(result.stderr.strip().splitlines()[-1])
+            check("storage that doesn't take it leaves nothing",
+                  result.returncode == 1 and on_server() == []
+                  and error["code"] in ("server", "network"), str(error))
+            check("nor its address in a log", "sig=" not in result.stderr)
+        for url in ("http://169.254.169.254/latest", "file:///etc/passwd"):
+            proxy.change = lambda asked, body, url=url: (200, json.dumps(
+                {**json.loads(body), "fileUploadType": 1, "url": url}).encode()) \
+                if asked.endswith("/attachment/v2") else None
+            error = rbw.error(*add)
+            check("a server can't have it sent just anywhere",
+                  error["code"] == "server" and on_server() == [], str(error))
+    finally:
+        rbw.stop()
+        proxy.stop()
+        storage.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def upload_races(server, password):
+    """What happens at the server or to rbw while it attaches a file: it never
+    says that a file is attached that nobody can open, nor keeps quiet about
+    one that is."""
+    import signal
+    import threading
+
+    if not server.startswith("http://"):
+        return
+    email = f"scripting-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    call, user_key, _ = vault_keys(server, email, password)
+    user_key = Key(user_key)
+    user_id = call("/api/accounts/profile")["id"]
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    proxy = Middleman(server)
+    rbw = Rbw(home, proxy.url, email)
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    path = os.path.join(home, "file.bin")
+    with open(path, "wb") as file:
+        file.write(b"contents")
+    creates = lambda asked: asked.endswith("/attachment/v2")
+    uploads = lambda method, asked: method == "POST" and "/attachment/" in asked \
+        and not creates(asked)
+    calm = lambda *_: None
+
+    def new_note(item_key=None):
+        proxy.before, proxy.change = calm, calm
+        note_id = add_note(call, user_id, user_key, "Note", item_key)
+        rbw.run("sync", env=quiet)
+        return note_id, ["item", "attachment", "add", note_id, "--file", path]
+
+    def give_key(note_id, attachments=None, item_key=None):
+        """Another client saves the entry with another key of its own, or
+        with the same one, which it encrypts again. It takes the attachments
+        along that it knows of."""
+        item_key = item_key or Key.new()
+        call(f"/api/ciphers/{note_id}", {
+            "type": 2, "encryptedFor": user_id, "key": wrap(user_key, item_key),
+            "name": seal(item_key, "Note"), "notes": None, "secureNote": {"type": 0},
+            "attachments2": {a["id"]: {
+                "fileName": seal(item_key, unseal(user_key, a["fileName"])),
+                "key": wrap(item_key, unwrap(user_key, a["key"]))}
+                for a in attachments or []}}, method="PUT")
+        return item_key
+
+    def once(when, do):
+        done = []
+
+        def before(method, asked, _):
+            if when(method, asked) and not done:
+                done.append(asked)
+                do()
+
+        return before
+
+    try:
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        without = lambda asked, body: (200, json.dumps(
+            {**json.loads(body), "cipherResponse": None}).encode()) if creates(asked) else None
+        for what, when, change, sends in [
+            ("just before the attachment is made", lambda _, asked: creates(asked), calm, False),
+            ("then, and the server doesn't say so", lambda _, asked: creates(asked), without,
+             False),
+            ("while the file is sent", uploads, calm, True),
+        ]:
+            note_id, add = new_note()
+            seen = []
+
+            def before(method, asked, body):
+                seen.append((method, asked))
+                if when(method, asked):
+                    give_key(note_id)
+
+            proxy.before, proxy.change = before, change
+            error = rbw.error(*add)
+            check(f"an entry that gets another key {what} is a conflict",
+                  error["code"] == "conflict" and "rbw sync" in error["message"]
+                  and server_attachments(call, note_id) == []
+                  and any(uploads(*request) for request in seen) is sends, str(error))
+            proxy.before, proxy.change = calm, calm
+            rbw.run(*add, env=quiet)
+            check("and the next try goes through",
+                  len(rbw.json("item", "attachment", "list", note_id, env=quiet)) == 1)
+
+        note_id, add = new_note()
+        keys = []
+        proxy.before = lambda method, asked, body: keys.append(
+            give_key(note_id, server_attachments(call, note_id))) \
+            if uploads(method, asked) else None
+        got = rbw.json(*add, env=quiet)
+        check("another client that takes the attachment along is none",
+              read_attached(server, call, note_id, keys[0], got["id"]) == ("file.bin", b"contents"))
+
+        # an edit elsewhere that keeps the entry's key, but encrypts it again
+        item_key = Key.new()
+        for what, when in [
+            ("before", lambda method, asked: method == "GET"),
+            ("just before the attachment is made", lambda _, asked: creates(asked)),
+            ("while the file is sent", uploads),
+        ]:
+            note_id, add = new_note(item_key)
+            encrypted = call(f"/api/ciphers/{note_id}")["key"]
+            proxy.before = once(when, lambda: give_key(note_id, item_key=item_key))
+            got = rbw.json(*add, env=quiet)
+            check(f"an entry that is saved elsewhere {what} keeps its new attachment",
+                  call(f"/api/ciphers/{note_id}")["key"] != encrypted
+                  and read_attached(server, call, note_id, item_key, got["id"])
+                  == ("file.bin", b"contents"))
+            note_id, add = new_note(item_key)
+            proxy.before = once(when, lambda: give_key(note_id))
+            error = rbw.error(*add)
+            check("but not with a key that is really another one",
+                  error["code"] == "conflict" and server_attachments(call, note_id) == [],
+                  str(error))
+
+        # when nothing tells whether it is
+        def lock_and_save(note_id, item_key=None):
+            rbw.run("lock", env=quiet)
+            give_key(note_id, item_key=item_key)
+
+        note_id, add = new_note(item_key)
+        proxy.before = once(lambda _, asked: creates(asked),
+                            lambda: lock_and_save(note_id, item_key))
+        error = rbw.error(*add)
+        check("a file isn't sent if rbw can't tell whether the key is the same",
+              error["code"] == "conflict" and server_attachments(call, note_id) == [], str(error))
+        rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+
+        def attached_all_the_same(note_id, result):
+            [there] = server_attachments(call, note_id)
+            error = json.loads(result.stderr.strip().splitlines()[-1])
+            return (result.returncode == 3 and result.stdout == ""
+                    and error["code"] == "local_state" and "is attached" in error["message"]
+                    and f"rbw attachment remove {note_id} --name {there['id']}"
+                    in error["message"]), str(result)
+
+        errors = {**quiet, "RBW_ERROR_FORMAT": "json"}
+        note_id, add = new_note(item_key)
+        proxy.before = once(uploads, lambda: lock_and_save(note_id, item_key))
+        result = rbw.run(*add, check=False, env=errors)
+        check("one that is sent stays", *attached_all_the_same(note_id, result))
+        check("and rbw says that it can't tell", "can't tell" in result.stderr, str(result))
+        proxy.before = calm
+        rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+        rbw.run("sync", env=quiet)
+        [there] = rbw.json("item", "attachment", "list", note_id, env=quiet)
+        check("it can be opened", rbw.run("item", "attachment", "get", note_id, there["id"],
+                                          "--stdout", env=quiet).stdout == "contents")
+
+        # the look after the upload fails, and the sync tells
+        def no_look(save):
+            sent = []
+
+            def before(method, asked, _):
+                if uploads(method, asked):
+                    save()
+                    sent.append(asked)
+                elif sent and method == "GET" and "/ciphers/" in asked:
+                    return 500, b""
+                return None
+
+            return before
+
+        for save in (lambda: None, lambda: give_key(note_id, item_key=item_key)):
+            note_id, add = new_note(item_key)
+            proxy.before = no_look(save)
+            got = rbw.json(*add, env=quiet)
+            check("the sync tells too that a file can be opened",
+                  read_attached(server, call, note_id, item_key, got["id"])[1] == b"contents")
+        note_id, add = new_note(item_key)
+        proxy.before = no_look(lambda: give_key(note_id))
+        result = rbw.run(*add, check=False, env=errors)
+        check("or that it can't, and leaves it", *attached_all_the_same(note_id, result))
+        check("saying so", "doesn't open it" in result.stderr, str(result))
+
+        # ids that lead elsewhere
+        note_id, add = new_note()
+        kept = attach(call, note_id, user_key, "kept", b"kept")
+        for sync_first in (False, True):
+            if sync_first:
+                rbw.run("sync", env=quiet)
+            for answered, code in ((kept["id"], "server"), ("..", "server"), ("", "server"),
+                                   (f"../../{note_id}", "server")):
+                proxy.asked.clear()
+                proxy.change = lambda asked, body, answered=answered: (200, json.dumps(
+                    {**json.loads(body), "attachmentId": answered}).encode()) \
+                    if creates(asked) else None
+                error = rbw.error(*add)
+                proxy.change = calm
+                check(f"the id {answered!r} for a new attachment removes nothing else",
+                      error["code"] == code and call(f"/api/ciphers/{note_id}")["name"]
+                      and read_attached(server, call, note_id, user_key, kept["id"])[1] == b"kept"
+                      and [a["id"] for a in server_attachments(call, note_id)] == [kept["id"]],
+                      f"{error} {server_attachments(call, note_id)}")
+        proxy.change = lambda asked, body: (200, body.replace(
+            kept["id"].encode(), b"..")) if asked.startswith("/api/sync") else None
+        rbw.run("sync", env=quiet)
+        check("an attachment with such an id isn't one of the entry",
+              rbw.json("item", "attachment", "list", note_id, env=quiet) == [])
+        proxy.change = calm
+        rbw.run("sync", env=quiet)
+        rbw.stop()
+        path_of_db, db = local_vault(rbw)
+        local_entry(db, note_id)["attachments"][0]["id"] = ".."
+        save_local_vault(path_of_db, db)
+        rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+        proxy.asked.clear()
+        for command in (["delete", note_id, ".."], ["get", note_id, "..", "--stdout"]):
+            error = rbw.error("item", "attachment", *command)
+            check(f"nor does {command[0]} take one from the local copy",
+                  error["code"] in ("server", "not_found")
+                  and call(f"/api/ciphers/{note_id}")["deletedDate"] is None, str(error))
+        check("of which the server hears nothing",
+              not any("/ciphers/" in asked for asked, _ in proxy.asked), str(proxy.asked))
+        rbw.run("sync", env=quiet)
+
+        # an item's id, with which a change would go to a folder
+        folder_id = call("/api/folders", {"name": seal(user_key, "Precious")})["id"]
+        odd = f"../folders/{folder_id}"
+        note_id = add_note(call, user_id, user_key, "Odd")
+        rbw.run("sync", env=quiet)
+        item = rbw.json("item", "get", note_id, env=quiet)
+        proxy.change = lambda asked, body: (200, body.replace(note_id.encode(), odd.encode())) \
+            if asked.startswith("/api/sync") else None
+        rbw.run("sync", env=quiet)
+        for command in (["remove", "Odd"], ["item", "delete", odd], ["item", "favorite", odd, "true"],
+                        ["item", "edit", odd]):
+            error = rbw.error(*command, stdin=json.dumps({**item, "id": odd, "notes": "new"}))
+            check(f"{' '.join(command[:-1])} with an id that leads elsewhere",
+                  error["code"] == "server" and "isn't one that" in error["message"], str(error))
+        check("leaves the folder", unseal(user_key, next(
+            f["name"] for f in call("/api/folders")["data"] if f["id"] == folder_id))
+            == "Precious")
+
+        # signals, with what reads stderr there and gone
+        def signalled(when, sent, closed=False):
+            reached, go_on = threading.Event(), threading.Event()
+
+            def stall(method, asked, _):
+                if when(method, asked) and not reached.is_set():
+                    reached.set()
+                    go_on.wait(60)
+
+            proxy.before = stall
+            read_end, write_end = os.pipe()
+            process = subprocess.Popen(
+                [os.path.join(BIN, "rbw"), *add], env={**rbw.env, **quiet},
+                stdout=subprocess.PIPE, stderr=write_end)
+            os.close(write_end)
+            if closed:
+                os.close(read_end)
+            reached.wait(60)
+            process.send_signal(sent)
+            time.sleep(0.5)
+            go_on.set()
+            out, _ = process.communicate(timeout=60)
+            proxy.before = calm
+            error = ""
+            if not closed:
+                with os.fdopen(read_end) as stderr:
+                    error = stderr.read()
+            return process.returncode, out.decode(), error
+
+        for closed in (False, True):
+            for sent in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+                note_id, add = new_note()
+                status, out, error = signalled(uploads, sent, closed)
+                check(f"{sent.name} during the upload{' without a stderr' * closed} takes it back",
+                      status == -sent and out == "" and ("removing" in error) is not closed
+                      and server_attachments(call, note_id) == [], f"{status} {out} {error}")
+                note_id, add = new_note()
+                synced = lambda method, asked: asked.startswith("/api/sync")
+                status, out, error = signalled(synced, sent, closed)
+                [there] = server_attachments(call, note_id)
+                check("and after it, says that the file is attached",
+                      status == -sent and json.loads(out)["id"] == there["id"]
+                      and ("attached already" in error) is not closed, f"{status} {out} {error}")
+        note_id, add = new_note()
+
+        def failing(method, asked, _):
+            if asked.startswith("/api/sync"):
+                process.send_signal(signal.SIGTERM)
+                time.sleep(0.3)
+                return 500, b""
+            return None
+
+        proxy.before = failing
+        process = subprocess.Popen(
+            [os.path.join(BIN, "rbw"), *add], stderr=subprocess.PIPE, text=True,
+            env={**rbw.env, **quiet, "RBW_ERROR_FORMAT": "json"})
+        error = process.communicate(timeout=60)[1].strip().splitlines()[-1]
+        check("also when that sync fails", process.returncode == -signal.SIGTERM
+              and json.loads(error)["code"] == "local_state"
+              and len(server_attachments(call, note_id)) == 1, error)
+        proxy.before = calm
+
+        # what another client removed
+        note_id, add = new_note()
+        for command in ("delete", "get"):
+            gone = rbw.json(*add, env=quiet)["id"]
+            call(f"/api/ciphers/{note_id}/attachment/{gone}", method="DELETE")
+            args = ["item", "attachment", command, note_id, gone]
+            if command == "get":
+                args.append("--stdout")
+            error = rbw.error(*args)
+            check(f"{command} of an attachment that is gone is not_found",
+                  error["code"] == "not_found" and "anymore" in error["message"]
+                  and rbw.json("item", "attachment", "list", note_id, env=quiet) == [], str(error))
+        got = rbw.json(*add, env=quiet)
+        proxy.before = lambda method, asked, body: \
+            (400, b'{"message":"Not today."}') if method == "DELETE" else None
+        error = rbw.error("item", "attachment", "delete", note_id, got["id"])
+        check("one that the server keeps isn't",
+              error["code"] == "server" and "Not today." in error["message"], str(error))
+    finally:
+        rbw.stop()
+        proxy.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def planted_keys(server, email, password, user_key):
     """A server that names the key of a closed or a deleted item as that of
     an attachment, and sends the item's notes as the file: rbw would decrypt
@@ -2783,6 +3705,278 @@ def planted_keys(server, email, password, user_key):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def attached_meanwhile(server, email, password, user_key):
+    """A file attached to an item without a key of its own while rbw edits it:
+    a new key for the item would leave the file unreadable."""
+    import signal
+    import threading
+
+    if not server.startswith("http://"):
+        return
+    call, _ = api(server, email, password)
+    user_id = call("/api/accounts/profile")["id"]
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    proxy = Middleman(server)
+    rbw = Rbw(home, proxy.url, email)
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    calm = lambda *_: None
+    # what the server has of an item, but when it changed and its attachments
+    content = lambda note_id: {
+        k: v for k, v in call(f"/api/ciphers/{note_id}").items()
+        if k not in ("revisionDate", "attachments")}
+
+    try:
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        for is_sealed in (False, True):
+            for before_change in (False, True):
+                note_id = add_note(call, user_id, user_key, "Without a key", is_sealed=is_sealed)
+                rbw.run("sync", env=quiet)
+                item = rbw.json("item", "get", note_id, env=quiet)
+                item["notes"] = "edited"
+                was = content(note_id)
+                files, puts = [], []
+
+                def meanwhile(method, asked, _):
+                    if asked != f"/api/ciphers/{note_id}":
+                        return
+                    if method == "PUT":
+                        puts.append(asked)
+                    # once the agent has seen that the item has none, or as
+                    # late as can be
+                    if not files and method == ("PUT" if before_change else "GET"):
+                        files.append(attach(call, note_id, user_key, "file", b"contents"))
+
+                if before_change:
+                    proxy.before = meanwhile
+                else:
+                    proxy.change = lambda asked, _: meanwhile("GET", asked, None)
+                error = rbw.error("item", "edit", note_id, stdin=json.dumps(item))
+                proxy.before, proxy.change = calm, calm
+                check("an item that got an attachment meanwhile gets no key of its own",
+                      files and error["code"] == "conflict"
+                      and call(f"/api/ciphers/{note_id}")["key"] is None, str(error))
+                if before_change:
+                    check("or is put back as it was", len(puts) == 2 and content(note_id) == was,
+                          f"{puts} {content(note_id)} {was}")
+                check("so that the attachment is readable",
+                      read_attached(server, call, note_id, user_key, files[0]["id"])[1]
+                      == b"contents")
+                rbw.run("sync", env=quiet)
+                rbw.run("item", "edit", note_id, env=quiet, stdin=json.dumps(item))
+                check("after a sync, the edit keeps the attachment readable",
+                      rbw.json("item", "get", note_id, env=quiet)["notes"] == "edited"
+                      and rbw.run("item", "attachment", "get", note_id, files[0]["id"],
+                                  "--stdout", env=quiet).stdout == "contents")
+
+        # the undo, when something goes wrong
+        errors = {**quiet, "RBW_ERROR_FORMAT": "json"}
+
+        def new_edit(is_sealed=True):
+            """An entry without a key, the edit of it, and what the proxy
+            does then: another client attaches a file just before the edit,
+            and `then` gets the later requests about the entry."""
+            proxy.before = calm
+            note_id = add_note(call, user_id, user_key, "Without a key", is_sealed=is_sealed)
+            rbw.run("sync", env=quiet)
+            item = {**rbw.json("item", "get", note_id, env=quiet), "notes": "edited"}
+            files, was = [], content(note_id)
+
+            def before(then):
+                def meanwhile(method, asked, body):
+                    if asked != f"/api/ciphers/{note_id}":
+                        return None
+                    if files:
+                        return then(method, json.loads(body) if body else None)
+                    if method == "PUT":
+                        files.append(attach(call, note_id, user_key, "file", b"contents"))
+                    return None
+
+                proxy.before = meanwhile
+
+            return note_id, json.dumps(item), files, was, before
+
+        readable = lambda note_id, file: read_attached(
+            server, call, note_id, user_key, file["id"])[1] == b"contents"
+
+        note_id, item, files, _, before = new_edit()
+        before(lambda method, _: (500, b"") if method == "PUT" else None)
+        result = rbw.run("item", "edit", note_id, check=False, stdin=item, env=errors)
+        error = json.loads(result.stderr)
+        check("rbw says which attachment is lost if it can't put the item back",
+              result.returncode == 3 and error["code"] == "local_state"
+              and files[0]["id"] in error["message"]
+              and "can't be opened anymore" in error["message"], str(result))
+
+        def undone(note_id, body):
+            call(f"/api/ciphers/{note_id}", body, method="PUT")
+
+        for is_sealed in (False, True):
+            for how, answer in (("with an error", (502, b"")), ("not at all", OSError())):
+                note_id, item, files, was, before = new_edit(is_sealed)
+                before(lambda method, body: undone(note_id, body) or answer
+                       if method == "PUT" else None)
+                error = rbw.error("item", "edit", note_id, stdin=item)
+                check(f"an undo that is done but answered {how} is a conflict",
+                      error["code"] == "conflict" and content(note_id) == was
+                      and readable(note_id, files[0]), str(error))
+
+        note_id, item, files, was, before = new_edit()
+        puts = []
+
+        def last_words(method, body):
+            if method == "PUT":
+                puts.append(undone(note_id, body))
+            return (500, b"") if puts else None
+
+        before(last_words)
+        result = rbw.run("item", "edit", note_id, check=False, stdin=item, env=errors)
+        error = json.loads(result.stderr)
+        check("rbw says so if it can't tell whether the item is back",
+              result.returncode == 3 and error["code"] == "local_state"
+              and files[0]["id"] in error["message"] and "can't tell" in error["message"]
+              and "before you remove anything" in error["message"]
+              and content(note_id) == was and readable(note_id, files[0]), str(result))
+
+        # another client saves the item before the undo
+        for key_again in (False, True):
+            note_id, item, files, _, before = new_edit()
+            saved, seen = [], []
+
+            def newer(method, body):
+                seen.append(method)
+                if not saved:
+                    now = call(f"/api/ciphers/{note_id}")
+                    key = wrap(user_key, unwrap(user_key, now["key"])) if key_again \
+                        else now["key"]
+                    call(f"/api/ciphers/{note_id}", {
+                        "type": 2, "encryptedFor": user_id, "key": key, "name": None,
+                        "data": now["data"], "reprompt": 1}, method="PUT")
+                    saved.append(content(note_id))
+
+            before(newer)
+            result = rbw.run("item", "edit", note_id, check=False, stdin=item, env=errors)
+            error = json.loads(result.stderr)
+            check("an undo never overwrites what another client saved since",
+                  content(note_id) == saved[0] and saved[0]["reprompt"] == 1
+                  and "PUT" not in seen, f"{seen} {result}")
+            check("and rbw says what is with the attachment",
+                  result.returncode == 3 and error["code"] == "local_state"
+                  and files[0]["id"] in error["message"]
+                  and ("can't tell" if key_again else "can't be opened") in error["message"],
+                  str(result))
+
+        # the answer to the edit itself is lost
+        note_id, item, files, _, _ = new_edit()
+
+        def lost(method, asked, body):
+            if method != "PUT":
+                return None
+            files.append(attach(call, note_id, user_key, "file", b"contents"))
+            undone(note_id, json.loads(body))
+            return 502, b""
+
+        proxy.before = lost
+        error = rbw.error("item", "edit", note_id, stdin=item)
+        check("an edit without an answer says that an attachment may be lost",
+              error["code"] == "local_state" and files[0]["id"] in error["message"]
+              and "can't tell" in error["message"], str(error))
+
+        # signals
+        def signalled(when, note_id, args, item, sent=signal.SIGINT):
+            """What rbw ends with after a signal that comes during a request,
+            and whether it ended before that was answered."""
+            reached, go_on = threading.Event(), threading.Event()
+            inner = proxy.before
+
+            def stall(method, asked, body):
+                given = inner(method, asked, body)
+                if asked == f"/api/ciphers/{note_id}" and not reached.is_set() \
+                        and when(method):
+                    reached.set()
+                    go_on.wait(60)
+                return given
+
+            proxy.before = stall
+            process = subprocess.Popen(
+                [os.path.join(BIN, "rbw"), *args], env={**rbw.env, **errors}, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            process.stdin.write(item)
+            process.stdin.close()
+            process.stdin = None
+            reached.wait(60)
+            process.send_signal(sent)
+            try:
+                process.wait(1)
+                at_once = True
+            except subprocess.TimeoutExpired:
+                at_once = False
+            go_on.set()
+            _, error = process.communicate(timeout=60)
+            proxy.before = calm
+            return process.returncode, at_once, error
+
+        puts = lambda method: method == "PUT"
+        for sent in (signal.SIGINT, signal.SIGTERM):
+            for command in ("item", "person"):
+                note_id, item, files, was, before = new_edit()
+                args = ["item", "edit", note_id]
+                if command == "person":
+                    args, item = ["edit", note_id], "edited\n"
+                before(lambda *_: None)
+                status, at_once, error = signalled(puts, note_id, args, item, sent)
+                check(f"{sent.name} during `rbw {args[0]}` waits until the item is back",
+                      status == -sent and not at_once and "interrupted" in error
+                      and content(note_id) == was and readable(note_id, files[0]),
+                      f"{status} {at_once} {error}")
+        note_id, item, files, _, before = new_edit()
+        before(lambda method, _: (500, b"") if method == "PUT" else None)
+        status, _, error = signalled(puts, note_id, ["item", "edit", note_id], item)
+        check("and if it can't be put back, until rbw has said so",
+              status == -signal.SIGINT
+              and files[0]["id"] in json.loads(error.strip().splitlines()[-1])["message"],
+              f"{status} {error}")
+        for what, item_key, is_sealed in (("gives no key", Key.new(), True),
+                                          ("is sent", None, False)):
+            proxy.before = calm
+            note_id = add_note(call, user_id, user_key, "Ordinary", item_key, is_sealed=is_sealed)
+            rbw.run("sync", env=quiet)
+            item = json.dumps({**rbw.json("item", "get", note_id, env=quiet), "notes": "edited"})
+            when = puts if item_key else (lambda method: method == "GET")
+            status, at_once, error = signalled(when, note_id, ["item", "edit", note_id], item)
+            check(f"a signal before an edit {what} ends rbw at once" if not item_key
+                  else f"a signal during an edit that {what} ends rbw at once",
+                  status == -signal.SIGINT and at_once, f"{status} {error}")
+
+        # after a conflict, `rbw edit` opens the editor again
+        scripts = tempfile.mkdtemp(prefix="rbw-editors-")
+        try:
+            note_id, _, files, _, before = new_edit()
+            before(lambda *_: None)
+            blocked = os.path.join(scripts, "blocked")
+            editor = os.path.join(scripts, "edit")
+            # not a shell script, as some shells unblock the signals
+            with open(editor, "w") as file:
+                file.write("#!/usr/bin/env python3\nimport signal, sys\n"
+                           f"with open({blocked!r}, 'a') as file:\n"
+                           "    print(len(signal.pthread_sigmask(signal.SIG_BLOCK, [])), file=file)\n"
+                           "with open(sys.argv[1], 'w') as file:\n    print('edited', file=file)\n")
+            os.chmod(editor, 0o700)
+            rbw.in_terminal(editor, "edit", note_id, env=quiet)
+            with open(blocked) as file:
+                counts = file.read().split()
+            check("the editor that opens again after a conflict gets every signal",
+                  counts == ["0", "0"], str(counts))
+            check("and what it saves is kept, with the attachment",
+                  rbw.json("item", "get", note_id, env=quiet)["notes"] == "edited"
+                  and readable(note_id, files[0]))
+        finally:
+            shutil.rmtree(scripts, ignore_errors=True)
+    finally:
+        rbw.stop()
+        proxy.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def scenario(server, password):
     email = f"scripting-{secrets.token_hex(4)}@example.com"
     public_der = register(server, email, password)
@@ -2841,6 +4035,8 @@ def scenario(server, password):
         # before organizations, which deletes the shared entry
         attachments(rbw, quiet, server, email, password,
                     Key(vault_keys(server, email, password)[1]), shared_id)
+        adding_attachments(rbw, quiet, server, email, password,
+                           Key(vault_keys(server, email, password)[1]), shared_id)
         kinds(rbw, quiet)
         ssh_key_types(rbw, quiet)
         old_cipher_format(rbw, quiet, server, email, password)
@@ -3361,6 +4557,8 @@ def scenario_v2(server, password):
               all(i["id"] != ids["Keyless note"] for i in rbw.json("item", "list", env=quiet)))
 
         attachments(rbw, quiet, server, email, password, user_key, shared_id)
+        adding_attachments(rbw, quiet, server, email, password, user_key, shared_id)
+        attached_meanwhile(server, email, password, user_key)
         planted_keys(server, email, password, user_key)
         reprompt(rbw, quiet, password, ids["Bank"])
         reprompt_kinds(rbw, quiet, {"card": ids["Protected card"],
@@ -4617,15 +5815,16 @@ def proxied_attachments(server, password):
     call, user_key, _ = vault_keys(server, email, password)
     user_key = Key(user_key)
     contents = secrets.token_bytes(100_000)
-    note_id = call("/api/ciphers", {
-        "type": 2, "name": seal(user_key, "Files"), "secureNote": {"type": 0},
-        "encryptedFor": call("/api/accounts/profile")["id"]})["id"]
+    note_id = add_note(call, call("/api/accounts/profile")["id"], user_key, "Files")
     file_id = attach(call, note_id, user_key, "file", contents)["id"]
     home = tempfile.mkdtemp(prefix="rbw-scripting-")
     quiet = {"RBW_NONINTERACTIVE": "1"}
     front, storage = Middleman(server), Middleman(server)
     proxy = Proxy(front.url, storage.url)
     rbw = Rbw(home, proxy.base_url, email)
+    new = os.path.join(home, "new")
+    with open(new, "wb") as file:
+        file.write(contents)
     download = ["item", "attachment", "get", note_id, file_id, "--stdout"]
 
     def links_to(host):
@@ -4633,6 +5832,23 @@ def proxied_attachments(server, password):
         front.change = lambda path, body: (200, body.replace(
             b"http://vault.invalid/", b"http://" + host + b"/")) \
             if "/attachment/" in path else None
+
+    def to_storage(path, body):
+        """Has the server want new files at the storage."""
+        if not path.endswith("/attachment/v2"):
+            return None
+        return 200, json.dumps({**json.loads(body), "fileUploadType": 1,
+                                "url": "http://files.invalid/new?sig=x"}).encode()
+
+    stored = []
+    storage.before = lambda method, path, body: \
+        (stored.append(body), (201, b""))[1] if method == "PUT" else None
+
+    def headers_of(there, start):
+        """The names of the headers of the one request to a path that starts
+        like this."""
+        [headers] = [headers for path, headers in there.asked if path.startswith(start)]
+        return {name.lower() for name in headers}
 
     try:
         rbw.run("config", "set", "extra_headers.X-Front-Door", "open")
@@ -4647,12 +5863,9 @@ def proxied_attachments(server, password):
                 for seen in (front.asked, storage.asked, proxy.used):
                     seen.clear()
                 got = rbw.run(*download, env=quiet, text=False).stdout
-                asked = [(path, {name.lower() for name in headers})
-                         for path, headers in there.asked if path.startswith("/attachments/")]
+                headers = headers_of(there, "/attachments/")
                 check(f"a download from {host.decode()} goes through the proxy ({scheme}://)",
-                      got == contents and len(asked) == 1 and scheme in proxy.used,
-                      str((asked, proxy.used)))
-                [(_, headers)] = asked
+                      got == contents and scheme in proxy.used, str(proxy.used))
                 check("without the account's token, and with the configured headers only "
                       "at the server", "authorization" not in headers
                       and ("x-front-door" in headers) is (there is front), str(headers))
@@ -4660,6 +5873,26 @@ def proxied_attachments(server, password):
             error = rbw.error(*download)
             check("a link to a private address isn't followed, not even through a proxy",
                   error["code"] == "server" and "10.1.2.3" in error["message"], str(error))
+
+            for host, there in ((b"vault.invalid", front), (b"files.invalid", storage)):
+                front.change = to_storage if there is storage else lambda path, body: None
+                for seen in (front.asked, storage.asked, proxy.used, stored):
+                    seen.clear()
+                got = rbw.json("item", "attachment", "add", note_id, "--file", new, env=quiet)
+                if there is front:
+                    arrived = read_attached(server, call, note_id, user_key, got["id"])[1]
+                    headers = headers_of(
+                        front, f"/api/ciphers/{note_id}/attachment/{got['id']}")
+                else:
+                    [body] = stored
+                    arrived = contents if len(body) == int(got["size"]) else body
+                    headers = headers_of(storage, "/new?sig=x")
+                check(f"an upload to {host.decode()} goes through the proxy ({scheme}://)",
+                      arrived == contents and scheme in proxy.used, str(proxy.used))
+                check("with the account's token and the configured headers only at the server",
+                      {"authorization", "x-front-door"} & headers
+                      == ({"authorization", "x-front-door"} if there is front else set()),
+                      str(headers))
     finally:
         rbw.stop()
         proxy.stop()
@@ -4770,6 +6003,8 @@ def main():
             return
         scenario(args.server, args.password)
         attachment_failures(args.server, args.password)
+        upload_failures(args.server, args.password)
+        upload_races(args.server, args.password)
         member(args.server, args.password)
         two_step(args.server, args.password)
         security_key(args.server, args.password)

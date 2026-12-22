@@ -90,6 +90,21 @@ jobs:
         env:
           SERVER: ${{ steps.vaultwarden.outputs.url }}
           PYTHONDONTWRITEBYTECODE: 1
+      - if: failure()
+        run: docker logs vaultwarden 2>&1 | tail -100
+
+  # The same on servers of other kinds: one with V2 accounts, and one that
+  # sends mail.
+  scripting-check-v2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libudev-dev
+      - run: cargo build --bins --locked --features fido2
       # V2 accounts (Bitwarden's newer account encryption): Vaultwarden has
       # them in its testing image only, and the check signs their keys with
       # ML-DSA, which Ubuntu's python3-cryptography lacks
@@ -122,7 +137,6 @@ jobs:
           PYTHONDONTWRITEBYTECODE: 1
       - if: failure()
         run: |
-          docker logs vaultwarden 2>&1 | tail -100
           docker logs vaultwarden-v2 2>&1 | tail -100 || true
           docker logs vaultwarden-mail 2>&1 | tail -100 || true
 
@@ -181,7 +195,7 @@ jobs:
   # nothing about the code. Pushes to main and releases always need macOS.
   ci-ok:
     if: always()
-    needs: [linux, scripting-check, linux-musl, android, macos]
+    needs: [linux, scripting-check, scripting-check-v2, linux-musl, android, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -195,7 +209,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           failed=0
-          for job in linux scripting-check linux-musl android; do
+          for job in linux scripting-check scripting-check-v2 linux-musl android; do
             result=$(jq -r --arg job "$job" '.[$job].result' <<<"$NEEDS")
             echo "$job: $result"
             if [ "$result" != success ]; then

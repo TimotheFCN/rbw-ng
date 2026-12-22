@@ -2,8 +2,8 @@
 // attachment: they go to a file with a random name next to the destination,
 // which only the user can read, and which takes the destination's name once
 // it is complete. A failure removes it, and so does a signal that ends rbw,
-// such as Ctrl-C (see remove_on_signal); only a kill that no program can act
-// on, or a power cut, leaves it, under its random name.
+// such as Ctrl-C (see signals.rs); only a kill that no program can act on, or
+// a power cut, leaves it, under its random name.
 //
 // Nothing at the destination is written through: a file there is an error,
 // unless the caller says to replace it, and then a symlink to one is replaced
@@ -101,7 +101,7 @@ impl Destination {
     ) -> anyhow::Result<()> {
         // creates it with mode 0600
         let mut file = {
-            let mut unfinished = unfinished();
+            let mut signals = crate::signals::state();
             let file = tempfile::Builder::new()
                 .prefix(PREFIX)
                 .tempfile_in(&self.dir)
@@ -111,7 +111,7 @@ impl Destination {
                         self.dir.display()
                     )
                 })?;
-            *unfinished = Some(file.path().to_path_buf());
+            signals.unfinished = Some(file.path().to_path_buf());
             file
         };
         let written = write(file.as_file_mut()).and_then(|()| {
@@ -120,7 +120,7 @@ impl Destination {
                 .context("failed to write the file")
         });
         // a signal waits from here on, and finds the file in place or gone
-        let mut unfinished = unfinished();
+        let mut signals = crate::signals::state();
         let placed = written.and_then(|()| {
             if self.replace {
                 file.persist(&self.path)
@@ -145,7 +145,7 @@ impl Destination {
                 }
             })
         });
-        *unfinished = None;
+        signals.unfinished = None;
         placed
     }
 }
@@ -176,91 +176,6 @@ fn stands_for_something_else(path: &Path) -> bool {
         path = dir.join(target);
     }
     true
-}
-
-// The path of the file that isn't in place yet.
-static UNFINISHED: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
-
-fn unfinished() -> std::sync::MutexGuard<'static, Option<PathBuf>> {
-    UNFINISHED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-// The signals that end a program a person or a system gives up on.
-const SIGNALS: [libc::c_int; 4] =
-    [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
-
-// From now on, a signal that ends rbw removes the unfinished file first. Call
-// it before this process starts threads, which inherit that they leave these
-// signals to the one that waits for them here, and after it started others
-// (the agent), which would inherit it too.
-pub fn remove_on_signal() -> anyhow::Result<()> {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    let mut result = Ok(());
-    STARTED.call_once(|| result = start_waiting());
-    result.context("failed to wait for signals")
-}
-
-fn start_waiting() -> std::io::Result<()> {
-    // SAFETY: sigemptyset initializes the set, which the other calls then
-    // only read, and SIGNALS holds valid signals.
-    let signals = unsafe {
-        let mut signals = std::mem::MaybeUninit::uninit();
-        libc::sigemptyset(signals.as_mut_ptr());
-        let mut signals = signals.assume_init();
-        for signal in SIGNALS {
-            // one that whoever started rbw ignores, as nohup does, stays
-            // ignored
-            let mut action =
-                std::mem::MaybeUninit::<libc::sigaction>::zeroed();
-            if libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr())
-                == 0
-                && action.assume_init().sa_sigaction == libc::SIG_IGN
-            {
-                continue;
-            }
-            libc::sigaddset(&raw mut signals, signal);
-        }
-        let error = libc::pthread_sigmask(
-            libc::SIG_BLOCK,
-            &raw const signals,
-            std::ptr::null_mut(),
-        );
-        if error != 0 {
-            return Err(std::io::Error::from_raw_os_error(error));
-        }
-        signals
-    };
-    std::thread::Builder::new()
-        .name("signals".to_string())
-        .spawn(move || {
-            let mut signal = 0;
-            // SAFETY: both point to values that live through the call.
-            while unsafe {
-                libc::sigwait(&raw const signals, &raw mut signal)
-            } != 0
-            {}
-            // held until the process ends, so that nothing puts a file in
-            // place or makes another
-            let unfinished = unfinished();
-            if let Some(path) = &*unfinished {
-                let _ = std::fs::remove_file(path);
-            }
-            // SAFETY: the signal's action is the default, which ends the
-            // process as the signal would have.
-            unsafe {
-                libc::pthread_sigmask(
-                    libc::SIG_UNBLOCK,
-                    &raw const signals,
-                    std::ptr::null_mut(),
-                );
-                libc::raise(signal);
-            }
-            std::process::exit(128 + signal);
-        })
-        .map(|_| ())
 }
 
 #[cfg(test)]

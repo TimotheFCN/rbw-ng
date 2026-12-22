@@ -18,6 +18,14 @@
   again ask for it. Old attachments without a key of their own are listed,
   but have to be upgraded in the web vault ("Fix encryption") before they
   can be downloaded.
+* Attachments can be added and removed. `rbw attachment add NAME --file
+  PATH` attaches a file, and `rbw attachment remove NAME --name FILE`
+  removes one; `rbw item attachment add ID --file PATH` and `rbw item
+  attachment delete ID ATTACHMENT_ID` take ids, for programs. `--stdin
+  --name FILE` attaches what stdin gives. An attachment that is added never
+  replaces one of the same name, and one that is removed is gone for good:
+  attachments don't go to the trash. An upload that fails or is interrupted
+  leaves nothing attached.
 * `rbw item get` and `rbw item list --secrets` give each entry's
   `attachments` (`id`, `fileName`, `size` and `sizeName`), and every entry
   that `rbw item` prints has `hasAttachments`. Both are empty or `false` for
@@ -37,6 +45,18 @@
 
 ### Fixed
 
+* On an account with Bitwarden's newer ("V2") encryption, a file attached
+  by another client while rbw edited an item without a key of its own could
+  end up unreadable: the edit gave the item a key. This is now much rarer:
+  the edit fails with `conflict` instead, and if the file came at the very
+  last moment, rbw first puts the item back as it was. Only if that fails
+  too, or if another client changed the item since, an error (`local_state`)
+  names the attachment that can't be opened anymore, or says that rbw can't
+  tell.
+* A program could have the agent encrypt values with the own key of an entry
+  that asks for the master password again, without that password. The agent
+  now wants the entry to have been opened since the vault was unlocked. The
+  first edit after the update makes it sync once.
 * When a login or a token refresh failed in a way rbw doesn't know, the
   agent's log quoted the server's whole response, which could hold control
   characters and tokens. It now has only the server's message, made safe in
@@ -55,6 +75,10 @@
 * A server or proxy that took the connection for the notifications and never
   answered held up the sync that opened it, and every other command with it.
   The agent now connects in the background, and gives up after 30 seconds.
+* An entry whose id held `..` or `/` could send a change to another place of
+  the server: with a local vault that someone had doctored, or an answer
+  changed on its way, `rbw remove` could delete a folder. rbw now refuses
+  such an id before it sends anything.
 * A new device verification code that bitwarden.com refused was called an
   incorrect two-step login code. The error now says that it is incorrect or
   older than 5 minutes, when these codes expire, and how to get a new one.

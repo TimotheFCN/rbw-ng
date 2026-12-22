@@ -5,12 +5,15 @@
 // The MAC covers the whole file, so nothing of it is decrypted before all of
 // it was read: Verified has read it once and checked it, and only a Verified
 // decrypts. The file can be of hundreds of megabytes, so it is read piece by
-// piece, twice, from a file, never held in memory.
+// piece, twice, from a file, never held in memory. Encrypting reads the
+// contents once and writes to a file too: the MAC comes before what it is
+// of, and the server wants to know the size before it gets anything.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use aes::cipher::{
-    inout::InOutBuf, BlockDecryptMut as _, BlockSizeUser as _, KeyIvInit as _,
+    inout::InOutBuf, BlockDecryptMut as _, BlockEncryptMut as _,
+    BlockSizeUser as _, KeyIvInit as _,
 };
 use hmac::Mac as _;
 
@@ -28,6 +31,88 @@ const CHUNK: usize = 64 * 1024;
 const END: usize = 2 * BLOCK;
 
 type Decryptor = cbc::Decryptor<aes::Aes256>;
+type Encryptor = cbc::Encryptor<aes::Aes256>;
+
+// How large contents of this size are once encrypted, or None for contents
+// too large to exist.
+pub fn encrypted_size(size: u64) -> Option<u64> {
+    (size / len(BLOCK) + 1)
+        .checked_mul(len(BLOCK))?
+        .checked_add(len(HEADER))
+}
+
+// Encrypts what `from` reads to `to`, which is empty, and returns the size
+// of what was read. More than `limit` bytes are an error.
+pub fn encrypt(
+    from: &mut impl Read,
+    to: &mut (impl Write + Seek),
+    keys: &crate::locked::Keys,
+    limit: u64,
+) -> Result<u64> {
+    use rand::RngCore as _;
+
+    let mut iv = [0; IV];
+    rand::rng().fill_bytes(&mut iv);
+    let mut hmac = hmac::Hmac::<sha2::Sha256>::new_from_slice(
+        keys.mac_key().ok_or(Error::WrongKeyType)?,
+    )
+    .map_err(|source| Error::CreateHmac { source })?;
+    hmac.update(&iv);
+    let mut encryptor = Encryptor::new_from_slices(keys.enc_key(), &iv)
+        .map_err(|source| Error::CreateBlockMode { source })?;
+    to.write_all(&[AES_CBC_HMAC]).map_err(file_error)?;
+    to.write_all(&iv).map_err(file_error)?;
+    // the MAC's place
+    to.write_all(&[0; MAC]).map_err(file_error)?;
+
+    // with room for the padding, which can take a block of its own
+    let mut chunk = zeroize::Zeroizing::new(vec![0; CHUNK + BLOCK]);
+    let mut size = 0;
+    loop {
+        let read = fill(from, &mut chunk[..CHUNK])?;
+        size += len(read);
+        if size > limit {
+            return Err(Error::FileTooLarge { limit });
+        }
+        let end = if read == CHUNK {
+            CHUNK
+        } else {
+            let end = (read / BLOCK + 1) * BLOCK;
+            let padding = u8::try_from(end - read)
+                .expect("the padding is a block at most");
+            chunk[read..end].fill(padding);
+            end
+        };
+        let blocks = &mut chunk[..end];
+        let (whole, _) = InOutBuf::from(&mut *blocks)
+            .into_chunks::<<Encryptor as aes::cipher::BlockSizeUser>::BlockSize>();
+        encryptor.encrypt_blocks_inout_mut(whole);
+        hmac.update(blocks);
+        to.write_all(blocks).map_err(file_error)?;
+        if read < CHUNK {
+            break;
+        }
+    }
+    to.seek(SeekFrom::Start(len(1 + IV))).map_err(file_error)?;
+    to.write_all(&hmac.finalize().into_bytes())
+        .map_err(file_error)?;
+    to.flush().map_err(file_error)?;
+    Ok(size)
+}
+
+// Reads until the buffer is full or there is no more.
+fn fill(from: &mut impl Read, buffer: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match from.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(source) => return Err(Error::FileToAttach { source }),
+        }
+    }
+    Ok(filled)
+}
 
 // The encrypted contents of an attachment, whose MAC holds.
 pub struct Verified<'a, R> {
@@ -171,7 +256,6 @@ fn file_error(source: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aes::cipher::BlockEncryptMut as _;
 
     fn keys(seed: u8) -> crate::locked::Keys {
         let mut keys = crate::locked::Vec::new();
@@ -199,6 +283,7 @@ mod tests {
         [&[AES_CBC_HMAC], iv, &mac, ciphertext].concat()
     }
 
+    // by other code than what encrypts attachments
     fn encrypt(keys: &crate::locked::Keys, plain: &[u8]) -> Vec<u8> {
         let iv = [7; IV];
         let ciphertext = cbc::Encryptor::<aes::Aes256>::new_from_slices(
@@ -233,6 +318,80 @@ mod tests {
             let encrypted = encrypt(&keys, &plain);
             assert!(decrypt(&keys, &encrypted).unwrap() == plain, "{len}");
         }
+    }
+
+    // reads a few bytes at a time, as a pipe can
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.len().min(buffer.len()).min(4093);
+            buffer[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    fn encrypted(
+        keys: &crate::locked::Keys,
+        from: &mut impl Read,
+        limit: u64,
+    ) -> Result<(u64, Vec<u8>)> {
+        let mut to = std::io::Cursor::new(vec![]);
+        let size = super::encrypt(from, &mut to, keys, limit)?;
+        Ok((size, to.into_inner()))
+    }
+
+    #[test]
+    fn encrypts_contents_of_every_length_around_a_block_and_a_chunk() {
+        let keys = keys(37);
+        for size in (0..=33).chain(CHUNK - 33..=CHUNK + 33).chain([
+            3 * CHUNK - 1,
+            3 * CHUNK,
+            3 * CHUNK + 1,
+        ]) {
+            let plain = contents(size);
+            for file in [
+                encrypted(&keys, &mut &plain[..], len(size)),
+                encrypted(&keys, &mut Trickle(&plain), len(size)),
+            ] {
+                let (read, file) = file.unwrap();
+                assert_eq!(read, len(size));
+                assert_eq!(encrypted_size(read), Some(len(file.len())));
+                // the same bytes as other code makes with the same IV
+                let ciphertext =
+                    cbc::Encryptor::<aes::Aes256>::new_from_slices(
+                        keys.enc_key(),
+                        &file[1..=IV],
+                    )
+                    .unwrap()
+                    .encrypt_padded_vec_mut::<block_padding::Pkcs7>(&plain);
+                assert!(
+                    file == super::tests::file(
+                        &keys,
+                        &file[1..=IV],
+                        &ciphertext
+                    ),
+                    "{size}"
+                );
+                assert!(decrypt(&keys, &file).unwrap() == plain, "{size}");
+            }
+            if size > 0 {
+                let error = encrypted(&keys, &mut &plain[..], len(size - 1))
+                    .unwrap_err();
+                assert!(matches!(error, Error::FileTooLarge { .. }));
+            }
+        }
+        assert_eq!(encrypted_size(u64::MAX), None);
+    }
+
+    #[test]
+    fn each_encryption_has_an_iv_of_its_own() {
+        let keys = keys(37);
+        let [one, two] = [(); 2]
+            .map(|()| encrypted(&keys, &mut &b"same"[..], 9).unwrap().1);
+        assert_ne!(one[1..=IV], two[1..=IV]);
+        assert_ne!(one[HEADER..], two[HEADER..]);
     }
 
     // against the encryption that values have, which others tests check

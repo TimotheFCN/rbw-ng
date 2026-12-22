@@ -2395,6 +2395,7 @@ dependencies = [
  "futures-util",
  "hkdf",
  "hmac 0.12.1",
+ "http-body",
  "hyper-rustls",
  "hyper-util",
  "is-terminal",

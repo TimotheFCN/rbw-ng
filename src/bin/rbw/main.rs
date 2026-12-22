@@ -12,6 +12,7 @@ mod new_file;
 mod orgs;
 mod scripting;
 mod service;
+mod signals;
 mod sock;
 mod text;
 
@@ -579,8 +580,10 @@ enum Opt {
     },
 
     #[command(
-        about = "List or download the files attached to an entry",
-        long_about = "List or download the files attached to an entry\n\n\
+        about = "List, download, add or remove the files attached to an \
+            entry",
+        long_about = "List, download, add or remove the files attached to \
+            an entry\n\n\
             Attachments stay on the server: a download needs it, and rbw \
             keeps no copy."
     )]
@@ -690,6 +693,39 @@ enum Attachment {
         #[command(flatten)]
         output: attachments::Output,
     },
+    #[command(
+        about = "Attach a file to an entry",
+        long_about = "Attach a file to an entry\n\n\
+            The file is encrypted on this computer before it is uploaded. \
+            Attachments can share a name, so an attachment is never \
+            replaced. If the upload fails or is interrupted, nothing is \
+            attached."
+    )]
+    Add {
+        #[command(flatten)]
+        find_args: FindArgs,
+        #[command(flatten)]
+        input: attachments::Input,
+    },
+    #[command(
+        about = "Remove an attachment of an entry for good",
+        visible_alias = "rm",
+        long_about = "Remove an attachment of an entry for good\n\n\
+            An attachment doesn't go to the trash: nothing brings it back. \
+            Like rbw remove, this doesn't ask first."
+    )]
+    Remove {
+        #[command(flatten)]
+        find_args: FindArgs,
+        #[arg(
+            short,
+            long,
+            value_name = "NAME_OR_ID",
+            help = "Name or id of the attachment, as rbw attachment list \
+                shows them"
+        )]
+        name: String,
+    },
 }
 
 impl Attachment {
@@ -697,6 +733,8 @@ impl Attachment {
         match self {
             Self::List { .. } => "list",
             Self::Get { .. } => "get",
+            Self::Add { .. } => "add",
+            Self::Remove { .. } => "remove",
         }
     }
 }
@@ -717,6 +755,24 @@ enum ItemAttachment {
         #[command(flatten)]
         output: attachments::Output,
     },
+    #[command(
+        about = "Attach a file to an entry",
+        long_about = "Attach a file to an entry\n\n\
+            Prints the new attachment. Attachments can share a name, so an \
+            attachment is never replaced. If the upload fails or is \
+            interrupted, nothing is attached."
+    )]
+    Add {
+        id: String,
+        #[command(flatten)]
+        input: attachments::Input,
+    },
+    #[command(
+        about = "Delete an attachment of an entry for good",
+        long_about = "Delete an attachment of an entry for good\n\n\
+            An attachment doesn't go to the trash: nothing brings it back."
+    )]
+    Delete { id: String, attachment_id: String },
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -790,7 +846,9 @@ enum Item {
         id: String,
         collection_ids: Vec<String>,
     },
-    #[command(about = "List or download the files attached to an entry")]
+    #[command(
+        about = "List, download, add or remove the files attached to an entry"
+    )]
     Attachment {
         #[command(subcommand)]
         attachment: ItemAttachment,
@@ -842,6 +900,8 @@ impl Item {
             Self::Attachment { attachment } => match attachment {
                 ItemAttachment::List { .. } => "attachment list",
                 ItemAttachment::Get { .. } => "attachment get",
+                ItemAttachment::Add { .. } => "attachment add",
+                ItemAttachment::Delete { .. } => "attachment delete",
             },
         }
     }
@@ -904,7 +964,10 @@ impl Opt {
                 item: Item::List { .. }
                     | Item::Get { .. }
                     | Item::Code { .. }
-                    | Item::Attachment { .. },
+                    | Item::Attachment {
+                        attachment: ItemAttachment::List { .. }
+                            | ItemAttachment::Get { .. },
+                    },
             } | Self::Folder {
                 folder: Folder::List,
             } | Self::Organization { .. }
@@ -914,7 +977,10 @@ impl Opt {
                 | Self::Search { .. }
                 | Self::Code { .. }
                 | Self::History { .. }
-                | Self::Attachment { .. }
+                | Self::Attachment {
+                    attachment: Attachment::List { .. }
+                        | Attachment::Get { .. },
+                }
         )
     }
 }
@@ -1028,7 +1094,7 @@ fn json_errors() -> bool {
 fn print_json_error(code: rbw::protocol::ErrorCode, message: &str) {
     let mut error = serde_json::to_value(code).unwrap_or_default();
     error["message"] = message.into();
-    eprintln!("{error}");
+    text::to_stderr(error);
 }
 
 fn main() {
@@ -1086,13 +1152,15 @@ fn main() {
             // the message can quote something from the vault, such as an
             // entry name, and a terminal acts on the control characters in
             // it (see text.rs)
-            eprintln!(
-                "{}",
-                text::error_message(&e, text::stderr_is_terminal())
-            );
+            text::to_stderr(text::error_message(
+                &e,
+                text::stderr_is_terminal(),
+            ));
         }
+        signals::finish();
         std::process::exit(status);
     }
+    signals::finish();
 }
 
 // A command that read the local copy of the vault just before a sync
@@ -1191,6 +1259,17 @@ fn run(opt: Opt) -> anyhow::Result<()> {
                     &attachment_id,
                     &output,
                 ),
+                ItemAttachment::Add { id, input } => attachments::add(
+                    |db| items::find(db, &id).cloned(),
+                    &input,
+                    true,
+                ),
+                ItemAttachment::Delete { id, attachment_id } => {
+                    attachments::remove_by_id(
+                        |db| items::find(db, &id).cloned(),
+                        &attachment_id,
+                    )
+                }
             },
         },
         Opt::Folder { folder } => match folder {
@@ -1410,6 +1489,16 @@ fn run(opt: Opt) -> anyhow::Result<()> {
                 find_args.ignorecase,
                 &output,
             ),
+            Attachment::Add { find_args, input } => {
+                attachments::add(|db| find_args.find(db), &input, false)
+            }
+            Attachment::Remove { find_args, name } => {
+                attachments::remove_by_name(
+                    |db| find_args.find(db),
+                    &name,
+                    find_args.ignorecase,
+                )
+            }
         },
         Opt::Lock => commands::lock(),
         Opt::Purge { all } => commands::purge(all),
@@ -1604,6 +1693,10 @@ mod test {
             &["rbw", "item", "create"],
             &["rbw", "item", "delete", "x"],
             &["rbw", "folder", "create", "x"],
+            &["rbw", "attachment", "add", "x", "--file", "a"],
+            &["rbw", "attachment", "remove", "x", "-n", "a"],
+            &["rbw", "item", "attachment", "add", "x", "--file", "a"],
+            &["rbw", "item", "attachment", "delete", "x", "a"],
             &["rbw", "sync"],
         ] {
             assert!(
@@ -1634,6 +1727,29 @@ mod test {
             let args =
                 [&["rbw", "item", "attachment", "get", "x", "y"], args]
                     .concat();
+            assert!(Opt::try_parse_from(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_attachment_says_where_it_comes_from() {
+        for args in [
+            &["--file", "a"][..],
+            &["--file", "a", "--name", "b"],
+            &["--stdin", "--name", "b"],
+        ] {
+            let args =
+                [&["rbw", "item", "attachment", "add", "x"], args].concat();
+            assert!(Opt::try_parse_from(&args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &[][..],
+            &["--name", "b"],
+            &["--stdin"],
+            &["--stdin", "--file", "a", "--name", "b"],
+        ] {
+            let args =
+                [&["rbw", "item", "attachment", "add", "x"], args].concat();
             assert!(Opt::try_parse_from(&args).is_err(), "{args:?}");
         }
     }

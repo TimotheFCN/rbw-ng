@@ -265,6 +265,28 @@ pub enum Action {
         entry_key: Option<String>,
         org_id: Option<String>,
     },
+    // A key for a new attachment of an entry, which the agent makes, and
+    // the attachment's name and that key encrypted as the server keeps them.
+    // `entry_key` and `org_id` are the entry's in the local copy that the
+    // caller read; the agent answers only if it knows the entry with them.
+    // Answered with Response::NewAttachment.
+    NewAttachment {
+        entry_id: String,
+        entry_key: Option<String>,
+        org_id: Option<String>,
+        name: Secret,
+    },
+    // Whether two encrypted keys of an entry, as it was and as the server
+    // has it now, are the same key: clients encrypt it again when they save
+    // an entry. Without `entry_key`, the account's or the organization's
+    // key. It never asks for the master password, and fails for a key that
+    // wants it. Answered with Response::SameEntryKey.
+    SameEntryKey {
+        entry_key: Option<String>,
+        org_id: Option<String>,
+        now_entry_key: Option<String>,
+        now_org_id: Option<String>,
+    },
     ClipboardStore {
         text: Secret,
     },
@@ -467,6 +489,15 @@ pub enum Response {
     // base64 of the key's 64 bytes
     AttachmentKey {
         key: Secret,
+    },
+    NewAttachment {
+        // as in AttachmentKey
+        key: Secret,
+        encrypted_key: String,
+        encrypted_name: String,
+    },
+    SameEntryKey {
+        same: bool,
     },
     Version {
         version: u32,
