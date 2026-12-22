@@ -260,8 +260,16 @@ pub enum Error {
         file: std::path::PathBuf,
     },
 
-    #[error("api request returned error: {status}")]
-    RequestFailed { status: u16 },
+    // made by Error::request_failed, or by refused() on a response
+    #[error(
+        "api request returned error: {status}{}",
+        .message.as_ref().map(|m| format!(": {m}")).unwrap_or_default()
+    )]
+    RequestFailed {
+        status: u16,
+        // what the server says of it, safe to show (see refusal.rs)
+        message: Option<String>,
+    },
 
     #[error("api request unauthorized")]
     RequestUnauthorized,
@@ -371,6 +379,15 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    // A request that the server refused, with its message if the body of its
+    // response has one.
+    pub fn request_failed(status: u16, body: &str) -> Self {
+        Self::RequestFailed {
+            status,
+            message: crate::refusal::message(body),
+        }
+    }
+
     fn code(&self) -> Option<crate::protocol::ErrorCode> {
         use crate::protocol::ErrorCode;
         Some(match self {
@@ -398,9 +415,9 @@ impl Error {
             Self::UnsupportedEncryption { .. }
             | Self::UnimplementedCipherStringType { .. }
             | Self::TooOldCipherStringType { .. } => ErrorCode::Unsupported,
-            Self::RequestFailed { status: 403 } => ErrorCode::Forbidden,
-            Self::RequestFailed { status: 404 } => ErrorCode::NotFound,
-            Self::RequestFailed { status } => ErrorCode::Server {
+            Self::RequestFailed { status: 403, .. } => ErrorCode::Forbidden,
+            Self::RequestFailed { status: 404, .. } => ErrorCode::NotFound,
+            Self::RequestFailed { status, .. } => ErrorCode::Server {
                 status: Some(*status),
             },
             Self::Reqwest { source }
@@ -483,7 +500,7 @@ mod test {
             .context("failed to edit");
         assert_eq!(code(&error), ErrorCode::Conflict);
         let error = anyhow::Error::new(Error::ResponseAfterWrite {
-            source: Box::new(Error::RequestFailed { status: 500 }),
+            source: Box::new(Error::request_failed(500, "")),
         })
         .context("failed to add");
         assert_eq!(code(&error), ErrorCode::LocalState);
@@ -495,7 +512,33 @@ mod test {
             "rbw item list: the vault is locked"
         );
         assert_eq!(code(&anyhow::anyhow!("oops")), ErrorCode::Other);
-        let error = anyhow::Error::new(Error::RequestFailed { status: 403 });
+        let error = anyhow::Error::new(Error::request_failed(403, ""));
         assert_eq!(code(&error), ErrorCode::Forbidden);
+    }
+
+    // docs/scripting.md: the code depends on the status alone
+    #[test]
+    fn a_servers_message_leaves_the_code_as_it_is() {
+        for status in 300..600 {
+            let expected = match status {
+                403 => ErrorCode::Forbidden,
+                404 => ErrorCode::NotFound,
+                status => ErrorCode::Server {
+                    status: Some(status),
+                },
+            };
+            for (body, message) in [
+                ("", ""),
+                ("<html></html>", ""),
+                (r#"{"message":"Out of storage."}"#, ": Out of storage."),
+            ] {
+                let error = Error::request_failed(status, body);
+                assert_eq!(
+                    error.to_string(),
+                    format!("api request returned error: {status}{message}")
+                );
+                assert_eq!(code(&anyhow::Error::new(error)), expected);
+            }
+        }
     }
 }

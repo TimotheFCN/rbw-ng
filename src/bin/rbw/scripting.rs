@@ -468,10 +468,8 @@ mod test {
             |status: VaultStatus| serde_json::to_string(&status).unwrap();
 
         let unreachable = failed(
-            anyhow::Error::new(rbw::error::Error::RequestFailed {
-                status: 502,
-            })
-            .context("failed to sync database from server"),
+            anyhow::Error::new(rbw::error::Error::request_failed(502, ""))
+                .context("failed to sync database from server"),
         );
         assert_eq!(
             json(vault_status(db(unreachable.clone()), || Ok((

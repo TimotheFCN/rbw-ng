@@ -1125,10 +1125,8 @@ mod tests {
     #[test]
     fn a_sync_error_is_kept_with_its_code() {
         let error = sync_error(
-            &anyhow::Error::new(crate::error::Error::RequestFailed {
-                status: 502,
-            })
-            .context("failed to sync database from server"),
+            &anyhow::Error::new(crate::error::Error::request_failed(502, ""))
+                .context("failed to sync database from server"),
             &[],
         );
         assert_eq!(error.code(), "server");

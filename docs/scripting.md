@@ -42,7 +42,17 @@ looks like this:
 {"code":"locked","message":"rbw item list: the vault is locked"}
 ```
 
-The message is for people and can change. Some codes carry more:
+The message is for people and can change. When the server refuses a request,
+the message ends with the HTTP status and the reason the server gives, if any,
+in the server's language and words:
+
+```json
+{"code":"server","message":"rbw item create: api request returned error: 400: The field Notes exceeds the maximum encrypted value length of 10000 characters.","status":400}
+```
+
+The reason is one line of at most 500 characters, with `?` for control
+characters and `[redacted]` for what looks like a token, key or encrypted
+value. Some codes carry more:
 
 | Code | Meaning |
 | --- | --- |

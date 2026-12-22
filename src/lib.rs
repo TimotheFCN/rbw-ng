@@ -17,6 +17,7 @@ pub mod pinentry;
 mod prelude;
 pub mod protocol;
 pub mod pwgen;
+pub mod refusal;
 pub mod ssh;
 pub mod text;
 pub mod totp;

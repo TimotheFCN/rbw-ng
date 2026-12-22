@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt as _;
 use crate::json::{
     DeserializeJsonWithPath as _, DeserializeJsonWithPathAsync as _,
 };
+use crate::refusal::{one_line, Body, Refused as _, RefusedAsync as _};
 
 #[derive(
     serde_repr::Serialize_repr,
@@ -1945,9 +1946,7 @@ impl Client {
         match res.status() {
             status if not_identity(status) => return Err(Error::WrongServer),
             status if !status.is_success() => {
-                return Err(Error::RequestFailed {
-                    status: status.as_u16(),
-                })
+                return Err(res.refused().await)
             }
             _ => {}
         }
@@ -2004,19 +2003,7 @@ impl Client {
             Err(Error::WrongServer)
         } else {
             let code = res.status().as_u16();
-            match res.text().await {
-                Ok(body) => match body.clone().json_with_path() {
-                    Ok(json) => Err(classify_login_error(&json, code)),
-                    Err(e) => {
-                        log::warn!("{e}: {body}");
-                        Err(Error::RequestFailed { status: code })
-                    }
-                },
-                Err(e) => {
-                    log::warn!("failed to read response body: {e}");
-                    Err(Error::RequestFailed { status: code })
-                }
-            }
+            Err(login_error(code, &res.refusal_body().await))
         }
     }
 
@@ -2104,19 +2091,7 @@ impl Client {
             Err(Error::WrongServer)
         } else {
             let code = res.status().as_u16();
-            match res.text().await {
-                Ok(body) => match body.clone().json_with_path() {
-                    Ok(json) => Err(classify_login_error(&json, code)),
-                    Err(e) => {
-                        log::warn!("{e}: {body}");
-                        Err(Error::RequestFailed { status: code })
-                    }
-                },
-                Err(e) => {
-                    log::warn!("failed to read response body: {e}");
-                    Err(Error::RequestFailed { status: code })
-                }
-            }
+            Err(login_error(code, &res.refusal_body().await))
         }
     }
 
@@ -2150,9 +2125,7 @@ impl Client {
         if res.status() == reqwest::StatusCode::OK {
             Ok(())
         } else {
-            let code = res.status().as_u16();
-            log::warn!("{code}: {:?}", res.text().await);
-            Err(Error::RequestFailed { status: code })
+            Err(res.refused().await)
         }
     }
 
@@ -2279,9 +2252,7 @@ impl Client {
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused().await),
         }
     }
 
@@ -2353,9 +2324,7 @@ impl Client {
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused()),
         }
     }
 
@@ -2387,9 +2356,7 @@ impl Client {
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused().await),
         }
     }
 
@@ -2409,9 +2376,7 @@ impl Client {
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused()),
         }
     }
 
@@ -2502,16 +2467,14 @@ impl Client {
                 Err(Error::RequestUnauthorized)
             }
             reqwest::StatusCode::BAD_REQUEST => {
-                let body = res.text().unwrap_or_default();
-                if is_out_of_date(&body) {
+                let body = res.refusal_body();
+                if body.whole().is_some_and(is_out_of_date) {
                     Err(Error::CipherOutOfDate)
                 } else {
-                    Err(Error::RequestFailed { status: 400 })
+                    Err(Error::request_failed(400, &body.text))
                 }
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused()),
         }
     }
 
@@ -2545,9 +2508,7 @@ impl Client {
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused()),
         }
     }
 
@@ -2563,9 +2524,7 @@ impl Client {
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused()),
         }
     }
 
@@ -2584,9 +2543,7 @@ impl Client {
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused()),
         }
     }
 
@@ -2613,9 +2570,7 @@ impl Client {
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused()),
         }
     }
 
@@ -2698,9 +2653,12 @@ impl Client {
                         _ => return Ok(None),
                     }
                 }
+                // without a message: after a redirect, this isn't the
+                // account's server
                 status => {
                     return Err(Error::RequestFailed {
                         status: status.as_u16(),
+                        message: None,
                     })
                 }
             }
@@ -2735,9 +2693,7 @@ impl Client {
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
+            _ => Err(res.refused()),
         }
     }
 
@@ -2757,9 +2713,10 @@ impl Client {
             .send()
             .map_err(|source| Error::Reqwest { source })?;
         if !res.status().is_success() {
+            let code = res.status().as_u16();
             return Err(classify_refresh_error_res(
-                res.status().as_u16(),
-                res.text(),
+                code,
+                &res.refusal_body(),
             ));
         }
         let connect_res: ConnectRefreshTokenRes = res.json_with_path()?;
@@ -2784,7 +2741,10 @@ impl Client {
             .map_err(|source| Error::Reqwest { source })?;
         if !res.status().is_success() {
             let code = res.status().as_u16();
-            return Err(classify_refresh_error_res(code, res.text().await));
+            return Err(classify_refresh_error_res(
+                code,
+                &res.refusal_body().await,
+            ));
         }
         let connect_res: ConnectRefreshTokenRes =
             res.json_with_path().await?;
@@ -3001,57 +2961,61 @@ fn not_identity(status: reqwest::StatusCode) -> bool {
 /// password or second factor is involved, so the only thing the server can be
 /// rejecting is the refresh token itself. It will never become valid again, so
 /// callers should stop retrying and require a fresh login.
-fn classify_refresh_error_res(
-    code: u16,
-    body: std::result::Result<String, reqwest::Error>,
-) -> Error {
+fn classify_refresh_error_res(code: u16, body: &Body) -> Error {
     if reqwest::StatusCode::from_u16(code).is_ok_and(not_identity) {
         return Error::WrongServer;
     }
-    let Ok(body) = body else {
-        return Error::RequestFailed { status: code };
-    };
-    match body.clone().json_with_path::<ConnectErrorRes>() {
-        Ok(json) => {
-            // older Vaultwarden versions answered with an empty error and
-            // put the reason in the ErrorModel message
-            let old_vaultwarden_rejection = json.error.is_empty()
-                && json.error_model.as_ref().is_some_and(|model| {
-                    model
-                        .message
-                        .starts_with("Unable to refresh login credentials")
-                });
-            if json.error == "invalid_grant" || old_vaultwarden_rejection {
-                Error::RefreshTokenInvalid
-            } else {
-                log::warn!(
-                    "unexpected error received during token refresh: {json:?}"
-                );
-                Error::RequestFailed { status: code }
-            }
-        }
-        Err(e) => {
-            log::warn!("{e}: {body}");
-            Error::RequestFailed { status: code }
+    if let Some(json) = connect_error(body) {
+        // older Vaultwarden versions answered with an empty error and
+        // put the reason in the ErrorModel message
+        let old_vaultwarden_rejection = json.error.is_empty()
+            && json.error_model.as_ref().is_some_and(|model| {
+                model
+                    .message
+                    .starts_with("Unable to refresh login credentials")
+            });
+        if json.error == "invalid_grant" || old_vaultwarden_rejection {
+            return Error::RefreshTokenInvalid;
         }
     }
+    let error = Error::request_failed(code, &body.text);
+    log::warn!("unexpected error received during token refresh: {error}");
+    error
 }
 
-fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
+// The identity server's error, unless its response didn't arrive whole or is
+// something else.
+fn connect_error(body: &Body) -> Option<ConnectErrorRes> {
+    body.whole()?.to_string().json_with_path().ok()
+}
+
+// Why the identity server refused a login or a registration.
+fn login_error(code: u16, body: &Body) -> Error {
+    connect_error(body)
+        .and_then(|json| classify_login_error(&json))
+        .unwrap_or_else(|| {
+            let error = Error::request_failed(code, &body.text);
+            log::warn!("unexpected error received during login: {error}");
+            error
+        })
+}
+
+// The error that rbw knows the identity server's answer for, if any.
+fn classify_login_error(error_res: &ConnectErrorRes) -> Option<Error> {
     let error_desc = error_res.error_description.clone();
     let error_desc = error_desc.as_deref();
     match error_res.error.as_str() {
         "invalid_grant" => match error_desc {
             Some("invalid_username_or_password") => {
                 if let Some(error_model) = error_res.error_model.as_ref() {
-                    let message = error_model.message.as_str().to_string();
-                    return Error::IncorrectPassword { message };
+                    let message = one_line(&error_model.message);
+                    return Some(Error::IncorrectPassword { message });
                 }
             }
             Some("Two factor required.") => {
                 let providers = error_res.provider_types();
                 if let Some(providers) = providers {
-                    return Error::TwoFactorRequired {
+                    return Some(Error::TwoFactorRequired {
                         providers,
                         webauthn: error_res
                             .two_factor_providers2
@@ -3062,16 +3026,16 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
                         sso_email_2fa_session_token: error_res
                             .sso_email_2fa_session_token
                             .clone(),
-                    };
+                    });
                 }
             }
             Some("Captcha required.") => {
-                return Error::RegistrationRequired;
+                return Some(Error::RegistrationRequired);
             }
             _ => {}
         },
         "invalid_client" => {
-            return Error::IncorrectApiKey;
+            return Some(Error::IncorrectApiKey);
         }
         // Bitwarden uses device_error for several unrelated failures and
         // tells them apart only through the ErrorModel message, which its
@@ -3081,7 +3045,7 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
                 .error_model
                 .as_ref()
                 .map(|error_model| error_model.message.as_str());
-            return match message {
+            return Some(match message {
                 Some("new device verification required") => {
                     Error::NewDeviceVerificationRequired
                 }
@@ -3089,19 +3053,24 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
                     message: "The verification code is incorrect".to_string(),
                 },
                 _ => Error::DeviceRejected {
-                    message: message
-                        .or(error_desc)
-                        .unwrap_or("unknown device error")
-                        .to_string(),
+                    message: one_line(
+                        message
+                            .or(error_desc)
+                            .unwrap_or("unknown device error"),
+                    ),
                 },
-            };
+            });
         }
         // bitwarden_rs returns an empty error and error_description for
         // this case, for some reason
         "" if error_desc.is_none() || error_desc == Some("") => {
             if let Some(error_model) = error_res.error_model.as_ref() {
-                let message = error_model.message.as_str().to_string();
-                match message.as_str() {
+                let incorrect = || {
+                    Some(Error::IncorrectPassword {
+                        message: one_line(&error_model.message),
+                    })
+                };
+                match error_model.message.as_str() {
                     "Username or password is incorrect. Try again"
                     | "TOTP code is not a number"
                     // a security key's answer that Vaultwarden refuses
@@ -3110,10 +3079,10 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
                     | "Can't recover login challenge"
                     // an emailed code that is too old
                     | "Token has expired" => {
-                        return Error::IncorrectPassword { message };
+                        return incorrect();
                     }
                     "Incorrect client_secret" | "Invalid client_id" => {
-                        return Error::IncorrectApiKey;
+                        return Some(Error::IncorrectApiKey);
                     }
                     s => {
                         // Vaultwarden ends these with the client's address:
@@ -3128,7 +3097,7 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
                         .iter()
                         .any(|refusal| s.starts_with(refusal))
                         {
-                            return Error::IncorrectPassword { message };
+                            return incorrect();
                         }
                     }
                 }
@@ -3137,8 +3106,7 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
         _ => {}
     }
 
-    log::warn!("unexpected error received during login: {error_res:?}");
-    Error::RequestFailed { status: code }
+    None
 }
 
 // Whether an icon may come from this address outside the server: an https
@@ -3399,7 +3367,7 @@ mod tests {
             r#"{{"error":"device_error","error_description":"x","ErrorModel":{{"Message":"{message}","Object":"error"}}}}"#
         );
         let res: ConnectErrorRes = serde_json::from_str(&body).unwrap();
-        classify_login_error(&res, 400)
+        classify_login_error(&res).unwrap()
     }
 
     // Answers one request with the given status and body, like the identity
@@ -3670,8 +3638,318 @@ mod tests {
         let client = mock_identity(502, "Bad Gateway");
         assert!(matches!(
             client.exchange_refresh_token("old"),
-            Err(Error::RequestFailed { status: 502 })
+            Err(Error::RequestFailed {
+                status: 502,
+                message: None
+            })
         ));
+    }
+
+    // Answers one request after the other with these statuses and bodies, of
+    // which the last can be cut short.
+    fn mock_answers(answers: &[(u16, &str)], cut: bool) -> Client {
+        use std::io::{Read as _, Write as _};
+
+        let answers: Vec<String> = answers
+            .iter()
+            .enumerate()
+            .map(|(i, (status, body))| {
+                let missing =
+                    if cut && i + 1 == answers.len() { 10 } else { 0 };
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len() + missing
+                )
+            })
+            .collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                // the whole request, as closing with some of it unread
+                // resets the connection
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                loop {
+                    let head =
+                        request.windows(4).position(|w| w == b"\r\n\r\n");
+                    if let Some(head) = head {
+                        let length =
+                            String::from_utf8_lossy(&request[..head])
+                                .to_lowercase()
+                                .split("content-length: ")
+                                .nth(1)
+                                .map_or(0, |rest| {
+                                    rest.lines()
+                                        .next()
+                                        .unwrap()
+                                        .parse::<usize>()
+                                        .unwrap()
+                                });
+                        if request.len() >= head + 4 + length {
+                            break;
+                        }
+                    }
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        Client::new(&url, &url, &url, None, axum::http::HeaderMap::new())
+    }
+
+    fn code_of(error: Error) -> crate::protocol::ErrorCode {
+        crate::error::code(&anyhow::Error::new(error))
+    }
+
+    fn edit(client: &Client) -> Error {
+        client
+            .edit(
+                "token",
+                "u",
+                "c",
+                None,
+                "2.n",
+                &crate::db::EntryData::SecureNote,
+                &[],
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err()
+    }
+
+    // forgetting the login takes a RefreshTokenInvalid (see
+    // crate::actions::exchange_refresh_token)
+    #[test]
+    fn a_refresh_token_is_refused_only_by_a_whole_response() {
+        let refused = r#"{"error":"invalid_grant"}"#;
+        let old_vaultwarden = r#"{"error":"","errorModel":{"message":"Unable to refresh login credentials"}}"#;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for body in [refused, old_vaultwarden] {
+            for cut in [false, true] {
+                let client = || mock_answers(&[(400, body)], cut);
+                for error in [
+                    client().exchange_refresh_token("old").unwrap_err(),
+                    runtime
+                        .block_on(
+                            client().exchange_refresh_token_async("old"),
+                        )
+                        .unwrap_err(),
+                ] {
+                    assert_eq!(
+                        code_of(error),
+                        if cut {
+                            crate::protocol::ErrorCode::Server {
+                                status: Some(400),
+                            }
+                        } else {
+                            crate::protocol::ErrorCode::NotLoggedIn
+                        }
+                    );
+                }
+            }
+            // as one that stalls ends up
+            assert!(matches!(
+                classify_refresh_error_res(400, &Body::from_part(body)),
+                Error::RequestFailed { status: 400, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn an_edit_is_out_of_date_only_by_a_whole_response() {
+        let body = r#"{"message":"The client copy of this cipher is out of date. Resync the client and try again."}"#;
+        let answers = [(200, "{}"), (400, body)];
+        assert!(matches!(
+            edit(&mock_answers(&answers, false)),
+            Error::CipherOutOfDate
+        ));
+        // the message is there all the same
+        let error = edit(&mock_answers(&answers, true));
+        assert!(
+            error.to_string().contains("400: The client copy"),
+            "{error}"
+        );
+        assert_eq!(
+            code_of(error),
+            crate::protocol::ErrorCode::Server { status: Some(400) }
+        );
+    }
+
+    #[test]
+    fn a_login_is_told_apart_only_by_a_whole_response() {
+        for body in [
+            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password","ErrorModel":{"Message":"Wrong"}}"#,
+            r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders":["0"]}"#,
+            r#"{"error":"invalid_grant","error_description":"Captcha required."}"#,
+            r#"{"error":"invalid_client"}"#,
+            r#"{"error":"device_error","ErrorModel":{"Message":"new device verification required"}}"#,
+        ] {
+            assert!(!matches!(
+                login_error(400, &Body::from_whole(body)),
+                Error::RequestFailed { .. }
+            ));
+            assert!(matches!(
+                login_error(400, &Body::from_part(body)),
+                Error::RequestFailed { status: 400, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn every_endpoint_says_why_it_refused() {
+        const NO: (u16, &str) = (409, r#"{"message":"Not today."}"#);
+        // some ask for the cipher first
+        const CIPHER: (u16, &str) = (200, r#"{"collectionIds":[]}"#);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let once = || mock_answers(&[NO], false);
+        let after = || mock_answers(&[CIPHER, NO], false);
+        let add = |client: Client| {
+            client.add(
+                "token",
+                "u",
+                "2.n",
+                &crate::db::EntryData::SecureNote,
+                &[],
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
+        };
+        let collections = CollectionChange {
+            writable: vec![],
+            known: vec![],
+            collection_ids: vec![],
+        };
+        let mut hash = crate::locked::Vec::new();
+        hash.extend(std::iter::repeat_n(0, 32));
+        let hash = crate::locked::PasswordHash::new(hash);
+        let favorite = PartialChange::Favorite(true);
+        for (name, error) in [
+            ("sync", runtime.block_on(once().sync("token")).err()),
+            ("prelogin", runtime.block_on(once().prelogin("me")).err()),
+            (
+                "send_email_login",
+                runtime
+                    .block_on(once().send_email_login("me", "d", &hash, None))
+                    .err(),
+            ),
+            (
+                "cipher_async",
+                runtime.block_on(once().cipher_async("token", "c")).err(),
+            ),
+            ("cipher", once().cipher("token", "c").err()),
+            ("add", add(once()).err()),
+            ("edit", Some(edit(&after()))),
+            (
+                "set_collections",
+                after().set_collections("token", "c", &collections).err(),
+            ),
+            ("remove", once().remove("token", "c").err()),
+            ("trash", once().trash("token", "c").err()),
+            ("partial", after().partial("token", "c", &favorite).err()),
+            ("create_folder", once().create_folder("token", "2.n").err()),
+        ] {
+            let error = error.unwrap();
+            assert_eq!(
+                error.to_string(),
+                "api request returned error: 409: Not today.",
+                "{name}"
+            );
+            assert_eq!(
+                code_of(error),
+                crate::protocol::ErrorCode::Server { status: Some(409) },
+                "{name}"
+            );
+        }
+    }
+
+    // the answer may come from another server
+    #[test]
+    fn a_refused_icon_shows_the_status_only() {
+        let (url, _heads) = mock_icons(vec![(
+            "/icons/a.example/icon.png",
+            403,
+            String::new(),
+            br#"{"message":"Not today."}"#,
+        )]);
+        let client =
+            Client::new(&url, &url, &url, None, axum::http::HeaderMap::new());
+        let error = client
+            .icon(&format!("{url}/icons"), "a.example")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "api request returned error: 403");
+        assert_eq!(code_of(error), crate::protocol::ErrorCode::Forbidden);
+    }
+
+    #[test]
+    fn a_failed_refresh_says_the_servers_message() {
+        let client = mock_identity(
+            400,
+            r#"{"message":"Try later","error":"","error_description":"","errorModel":{"message":"Try later","object":"error"}}"#,
+        );
+        let error = client.exchange_refresh_token("old").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "api request returned error: 400: Try later"
+        );
+    }
+
+    #[test]
+    fn a_login_that_fails_otherwise_says_the_servers_message() {
+        // Vaultwarden, and Bitwarden's OAuth errors
+        for (body, message) in [
+            (
+                r#"{"message":"This user has been disabled","error":"","error_description":"","errorModel":{"message":"This user has been disabled","object":"error"}}"#,
+                ": This user has been disabled",
+            ),
+            (
+                r#"{"error":"unsupported_grant_type"}"#,
+                ": unsupported_grant_type",
+            ),
+            ("<html>Bad Request</html>", ""),
+            ("", ""),
+        ] {
+            let error = login_error(400, &Body::from_whole(body));
+            assert_eq!(
+                error.to_string(),
+                format!("api request returned error: 400{message}")
+            );
+            assert_eq!(
+                crate::error::code(&anyhow::Error::new(error)),
+                crate::protocol::ErrorCode::Server { status: Some(400) }
+            );
+        }
+    }
+
+    // these messages go to a prompt, to try again
+    #[test]
+    fn a_login_error_has_nothing_a_terminal_acts_on() {
+        for body in [
+            r#"{"error":"invalid_grant","error_description":"invalid_username_or_password","ErrorModel":{"Message":"Wrong\u001b[2K\npassword"}}"#,
+            r#"{"error":"","errorModel":{"message":"Token is invalid! IP: \u001b[2K\npassword"}}"#,
+            r#"{"error":"device_error","ErrorModel":{"Message":"Wrong\u001b[2K\npassword"}}"#,
+        ] {
+            let message = match login_error(400, &Body::from_whole(body)) {
+                Error::IncorrectPassword { message }
+                | Error::DeviceRejected { message } => message,
+                error => panic!("{error}"),
+            };
+            assert!(message.ends_with("?[2K password"), "{message:?}");
+        }
     }
 
     #[test]
@@ -3681,7 +3959,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            classify_login_error(&res, 400),
+            classify_login_error(&res).unwrap(),
             Error::IncorrectApiKey
         ));
     }
@@ -3694,7 +3972,7 @@ mod tests {
             r#"{"error":"invalid_grant","error_description":"Captcha required.","HCaptcha_SiteKey":"x"}"#,
         )
         .unwrap();
-        let error = classify_login_error(&res, 400);
+        let error = classify_login_error(&res).unwrap();
         assert!(matches!(error, Error::RegistrationRequired));
         assert_eq!(
             crate::error::code(&anyhow::Error::new(error)),
@@ -4117,7 +4395,7 @@ mod tests {
             providers,
             webauthn,
             ..
-        } = classify_login_error(&response, 400)
+        } = classify_login_error(&response).unwrap()
         else {
             panic!("expected two-factor challenge");
         };
@@ -4143,7 +4421,7 @@ mod tests {
             providers,
             webauthn,
             ..
-        } = classify_login_error(&response, 400)
+        } = classify_login_error(&response).unwrap()
         else {
             panic!("expected two-factor challenge");
         };
@@ -4169,7 +4447,7 @@ mod tests {
             providers,
             webauthn,
             ..
-        } = classify_login_error(&response, 400)
+        } = classify_login_error(&response).unwrap()
         else {
             panic!("expected two-factor challenge");
         };
@@ -4193,7 +4471,7 @@ mod tests {
             }))
             .unwrap();
         let Error::TwoFactorRequired { providers, .. } =
-            classify_login_error(&response, 400)
+            classify_login_error(&response).unwrap()
         else {
             panic!("not a two-step login")
         };
@@ -4222,7 +4500,7 @@ mod tests {
                 .unwrap();
             assert!(
                 matches!(
-                    classify_login_error(&response, 400),
+                    classify_login_error(&response).unwrap(),
                     Error::IncorrectPassword { .. }
                 ),
                 "{message}"
@@ -4245,7 +4523,7 @@ mod tests {
             .unwrap();
             assert!(
                 matches!(
-                    classify_login_error(&response, 400),
+                    classify_login_error(&response).unwrap(),
                     Error::IncorrectPassword { .. }
                 ),
                 "{message}"
