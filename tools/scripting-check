@@ -5974,7 +5974,8 @@ def proxies(server, password):
         for scheme, used in (("http", "http tunnel"), ("socks5h", "socks5h")):
             rbw.stop()
             proxy.used.clear()
-            rbw.env["ALL_PROXY"] = proxy.url(scheme)
+            # in capitals and between spaces, which count for nothing
+            rbw.env["ALL_PROXY"] = f" {scheme.upper()}{proxy.url(scheme)[len(scheme):]} "
             rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
             rbw.run("sync")
             # the agent subscribes in the background, so an edit can come
@@ -5989,6 +5990,38 @@ def proxies(server, password):
               "vault.invalid" in logs and proxy.PASSWORD not in logs
               and b64(f"{proxy.USER}:{proxy.PASSWORD}".encode()) not in logs
               and "access_token=ey" not in logs)
+
+        # a proxy that rbw can't use, for a server that it could reach
+        # without
+        rbw.stop()
+        rbw.run("config", "set", "base_url", server)
+        bad = proxy.url("socks6")
+        rbw.env["ALL_PROXY"] = bad
+
+        def refused_proxy(error):
+            return (error["code"] == "network" and "ALL_PROXY" in error["message"]
+                    and "socks6" not in error["message"]
+                    and proxy.PASSWORD not in error["message"])
+
+        error = rbw.error("login", "--password-stdin", stdin=password)
+        check("a proxy that rbw can't use is an error that names the variable alone",
+              refused_proxy(error), str(error))
+        rbw.stop()
+        rbw.env["NO_PROXY"] = "127.0.0.1,localhost"
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        rbw.run("sync", env=quiet)
+        rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 2, "name": "Not behind a proxy", "notes": "x"}))
+        check("not for a server that NO_PROXY names", True)
+        error = rbw.error("item", "create", env={"NO_PROXY": ""}, stdin=json.dumps({
+            "type": 2, "name": "x", "notes": "x"}))
+        check("a change of rbw's own doesn't go around it either",
+              refused_proxy(error), str(error))
+        rbw.run("sync", env={**quiet, "NO_PROXY": "", "ALL_PROXY": "",
+                             "HTTPS_PROXY": bad})
+        logs = agent_logs(home)
+        check("nor is its value in the logs",
+              "socks6" not in logs and proxy.PASSWORD not in logs)
     finally:
         rbw.stop()
         proxy.stop()

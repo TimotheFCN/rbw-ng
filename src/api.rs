@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt as _;
 use crate::json::{
     DeserializeJsonWithPath as _, DeserializeJsonWithPathAsync as _,
 };
+use crate::proxy::{Proxies, UseProxies as _};
 use crate::refusal::{one_line, Body, Refused as _, RefusedAsync as _};
 
 #[derive(
@@ -2343,14 +2344,22 @@ impl Client {
             self.extra_headers.is_empty(),
             self.client_cert_path.is_none(),
         ) {
-            (true, true) => return reqwest::redirect::Policy::default(),
-            (false, true) => "the extra_headers",
-            (true, false) => "the certificate of client_cert_path",
-            (false, false) => {
-                "the extra_headers and the certificate of client_cert_path"
-            }
+            (true, true) => None,
+            (false, true) => Some("the extra_headers"),
+            (true, false) => Some("the certificate of client_cert_path"),
+            (false, false) => Some(
+                "the extra_headers and the certificate of client_cert_path",
+            ),
         };
+        let proxies = Proxies::from_env();
         reqwest::redirect::Policy::custom(move |attempt| {
+            if let Err(error) = proxies.to(attempt.url()) {
+                return attempt.error(error);
+            }
+            let Some(receives) = receives else {
+                return reqwest::redirect::Policy::default()
+                    .redirect(attempt);
+            };
             let same_server = attempt
                 .previous()
                 .last()
@@ -2366,6 +2375,19 @@ impl Client {
                 ))
             }
         })
+    }
+
+    // The proxies for the requests to the server, checked to be usable for
+    // it. Requests to other hosts check them for each.
+    fn proxies(&self) -> Result<Proxies> {
+        let proxies = Proxies::from_env();
+        for url in [&self.base_url, &self.identity_url] {
+            // the requests themselves say when it isn't a URL
+            if let Ok(url) = url::Url::parse(url) {
+                proxies.to(&url)?;
+            }
+        }
+        Ok(proxies)
     }
 
     fn user_agent() -> String {
@@ -2407,6 +2429,7 @@ impl Client {
         redirect: reqwest::redirect::Policy,
     ) -> Result<reqwest::ClientBuilder> {
         let mut builder = reqwest::Client::builder()
+            .proxies(&self.proxies()?)
             .user_agent(Self::user_agent())
             .redirect(redirect)
             .default_headers(self.default_headers())
@@ -2503,6 +2526,7 @@ impl Client {
         redirect: reqwest::redirect::Policy,
     ) -> Result<reqwest::blocking::ClientBuilder> {
         let mut builder = reqwest::blocking::Client::builder()
+            .proxies(&self.proxies()?)
             .user_agent(Self::user_agent())
             .redirect(redirect)
             .default_headers(headers)
@@ -3278,8 +3302,10 @@ impl Client {
         // made only for a redirect off the server, which most icons don't
         // take: building a client loads the system's root certificates
         let mut elsewhere = None;
+        let proxies = Proxies::from_env();
         let deadline = std::time::Instant::now() + ICON_TIMEOUT;
         for _ in 0..=ICON_REDIRECTS {
+            proxies.to(&url)?;
             let client = if url.origin() == server {
                 &to_server
             } else if let Some(elsewhere) = &elsewhere {
@@ -3287,6 +3313,7 @@ impl Client {
             } else {
                 elsewhere.insert(
                     reqwest::blocking::Client::builder()
+                        .proxies(&proxies)
                         .user_agent(Self::user_agent())
                         .redirect(reqwest::redirect::Policy::none())
                         .connect_timeout(CONNECT_TIMEOUT)
@@ -3409,9 +3436,11 @@ impl Client {
         let server = url::Url::parse(&self.base_url)
             .map_err(|source| Error::InvalidUrl { source })?;
         let mut url = link.url.clone();
+        let proxies = Proxies::from_env();
         for _ in 0..=ATTACHMENT_REDIRECTS {
             storage_allowed(&server, &url, resolve)
                 .map_err(|reason| Error::AttachmentAddress { reason })?;
+            proxies.to(&url)?;
             let at_server = url.origin() == server.origin();
             let client = if at_server {
                 self.blocking_client_builder(
@@ -3420,6 +3449,7 @@ impl Client {
                 )?
             } else {
                 reqwest::blocking::Client::builder()
+                    .proxies(&proxies)
                     .user_agent(Self::user_agent())
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(CONNECT_TIMEOUT)
@@ -3666,6 +3696,7 @@ impl Client {
             after: axum::body::Bytes::new(),
             sent: std::sync::Arc::clone(&sent),
         };
+        let proxies = Proxies::from_env();
         let (client, request) = match upload.kind {
             UPLOAD_DIRECT => {
                 let boundary = uuid::Uuid::new_v4().simple().to_string();
@@ -3677,7 +3708,7 @@ impl Client {
                 )
                 .into();
                 body.after = format!("\r\n--{boundary}--\r\n").into();
-                self.upload_client(Some(self.default_headers()))?
+                self.upload_client(&proxies, Some(self.default_headers()))?
                     .post(self.api_url(&cipher_path(
                         id,
                         &["attachment", &upload.attachment_id],
@@ -3697,6 +3728,7 @@ impl Client {
                 let at_server = url::Url::parse(&self.base_url)
                     .is_ok_and(|server| server.origin() == url.origin());
                 self.upload_client(
+                    &proxies,
                     at_server.then(|| self.extra_headers.clone()),
                 )?
                 .put(url)
@@ -3715,13 +3747,9 @@ impl Client {
         let request = request.map_err(|source| Error::AttachmentUpload {
             source: source.without_url(),
         })?;
-        let proxies =
-            hyper_util::client::proxy::matcher::Matcher::from_system();
+        let proxied = proxies.to(request.url())?.is_some();
         if let Ok(mut sent) = sent.lock() {
-            sent.answer_within = answer_within(
-                size,
-                proxy_to(&proxies, request.url()).is_some(),
-            );
+            sent.answer_within = answer_within(size, proxied);
         }
         let azure = upload.kind == UPLOAD_AZURE;
         let answer = async {
@@ -3785,9 +3813,11 @@ impl Client {
     // the server.
     fn upload_client(
         &self,
+        proxies: &Proxies,
         headers: Option<axum::http::HeaderMap>,
     ) -> Result<reqwest::Client> {
         let mut builder = reqwest::Client::builder()
+            .proxies(proxies)
             .user_agent(Self::user_agent())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT);
@@ -4442,10 +4472,7 @@ fn storage_allowed(
 // to learn the name then, and what it leads to here says nothing of the
 // proxy's network.
 fn resolve(server: &url::Url) -> Vec<std::net::IpAddr> {
-    if !looked_up_here(
-        &hyper_util::client::proxy::matcher::Matcher::from_system(),
-        server,
-    ) {
+    if !looked_up_here(&Proxies::from_env(), server) {
         return vec![];
     }
     server
@@ -4458,22 +4485,12 @@ fn resolve(server: &url::Url) -> Vec<std::net::IpAddr> {
 
 // Whether requests to this address have its name looked up on this computer:
 // without a proxy, and for one that only takes addresses.
-fn looked_up_here(
-    proxies: &hyper_util::client::proxy::matcher::Matcher,
-    url: &url::Url,
-) -> bool {
-    proxy_to(proxies, url).is_none_or(|proxy| {
-        matches!(proxy.uri().scheme_str(), Some("socks4" | "socks5"))
+fn looked_up_here(proxies: &Proxies, url: &url::Url) -> bool {
+    proxies.to(url).is_ok_and(|proxy| {
+        proxy.is_none_or(|proxy| {
+            matches!(proxy.uri().scheme_str(), Some("socks4" | "socks5"))
+        })
     })
-}
-
-// The proxy that requests to this address go through. `proxies` are those
-// that reqwest finds by itself, in the same way.
-fn proxy_to(
-    proxies: &hyper_util::client::proxy::matcher::Matcher,
-    url: &url::Url,
-) -> Option<hyper_util::client::proxy::matcher::Intercept> {
-    proxies.intercept(&url.as_str().parse().ok()?)
 }
 
 // How long the answer to an upload of this size can take once all of it is
@@ -6057,8 +6074,6 @@ mod tests {
 
     #[test]
     fn a_proxy_looks_up_the_servers_name_itself() {
-        use hyper_util::client::proxy::matcher::Matcher;
-
         for (proxy, here) in [
             ("", true),
             ("socks5://127.0.0.1:1080", true),
@@ -6068,10 +6083,16 @@ mod tests {
             ("http://127.0.0.1:3128", false),
             ("https://127.0.0.1:3128", false),
             ("127.0.0.1:3128", false),
-            // ignored, as reqwest does
+            // SOCKS4
             ("socks://127.0.0.1:1080", true),
+            // no request goes out
+            ("nonsense://127.0.0.1:1080", false),
         ] {
-            let proxies = Matcher::builder().all(proxy).no("nas.lan").build();
+            let proxies = Proxies::read(|name| match name {
+                "ALL_PROXY" => Some(proxy.into()),
+                "NO_PROXY" => Some("nas.lan".into()),
+                _ => None,
+            });
             for scheme in ["http", "https"] {
                 let looked_up = |host| {
                     let url = format!("{scheme}://{host}:8080/vault");

@@ -451,6 +451,14 @@ pub enum Error {
     #[error("{message}")]
     InvalidGeneratorOptions { message: String },
 
+    // without the value, which can hold a password
+    #[error(
+        "{variable} doesn't name a proxy that rbw can use, such as \
+         http://HOST:PORT or socks5h://USER:PASSWORD@HOST:PORT, with special \
+         characters in the user and password percent-encoded"
+    )]
+    UnusableProxy { variable: &'static str },
+
     #[error("invalid url")]
     InvalidUrl { source: url::ParseError },
 
@@ -515,7 +523,8 @@ impl Error {
             Self::IconRead { .. }
             | Self::AttachmentDownload { .. }
             | Self::AttachmentUpload { .. }
-            | Self::UploadStalled => ErrorCode::Network,
+            | Self::UploadStalled
+            | Self::UnusableProxy { .. } => ErrorCode::Network,
             // a value encrypted in a way rbw doesn't decrypt
             Self::UnsupportedEncryption { .. }
             | Self::UnimplementedCipherStringType { .. }

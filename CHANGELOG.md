@@ -48,6 +48,14 @@
   error's code or the exit status. The server's text is kept to one line of at most
   500 characters, with control characters replaced and without what looks
   like a token, key or encrypted value.
+* When `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` names a proxy that rbw
+  can't use, requests to the servers it is for now fail with an error that
+  names the variable. rbw ignored such a value before, and connected directly.
+  Set the variable to nothing, or list the server in `NO_PROXY`, to connect
+  without a proxy.
+* Capitals and surrounding spaces in these variables, such as `SOCKS5H://`,
+  no longer make rbw ignore them, and `socks://`, which GNOME sets, now names
+  a SOCKS4 proxy, as it does for curl.
 
 ### Fixed
 

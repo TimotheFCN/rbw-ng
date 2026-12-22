@@ -17,6 +17,7 @@ pub mod locked;
 pub mod pinentry;
 mod prelude;
 pub mod protocol;
+pub mod proxy;
 pub mod pwgen;
 pub mod refusal;
 pub mod ssh;

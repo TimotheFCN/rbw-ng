@@ -446,14 +446,26 @@ The variable's scheme says what the proxy speaks:
 * `socks5://`: a SOCKS5 proxy, for which rbw looks up the name itself. It
   gives the proxy the first address it finds, so this fails when that is an
   IPv6 address and the proxy only has IPv4.
-
 * `socks4a://` and `socks4://`: the same two for a SOCKS4 proxy, without a
-  user or password.
+  user or password. `socks4://` only reaches servers with an IPv4 address.
+* `socks://`, which GNOME sets, means `socks4://`, as for curl. If the proxy
+  speaks SOCKS5 only, or is to look up the name, say `socks5h://` instead.
 
-Any other scheme, such as `socks://`, is ignored, and rbw connects directly.
+Capitals in the scheme and spaces around the value don't matter. The port of
+a SOCKS proxy is 1080 unless the value names one.
+
 A user and password go before the address, with special characters
 percent-encoded: `socks5h://user:p%40ss@proxy.example.com:1080`. rbw's
 errors and logs leave them out.
+
+`HTTPS_PROXY` and `HTTP_PROXY` go before `ALL_PROXY`, and a name in upper case
+goes before the same one in lower case. A value that rbw can't use, such as
+one with another scheme or with a space in the password, gives way to the next
+of these variables that is set. If none has a value that works, the request
+fails with `network`, and the error names the variable, without its value: rbw
+doesn't connect directly, except to the hosts that `NO_PROXY` lists. A
+variable set to nothing names no proxy, whatever the same one in lower case
+says.
 
 The agent logs in, syncs and listens to the server's notifications, with the
 variables it had when it started, while `rbw` makes the changes to entries

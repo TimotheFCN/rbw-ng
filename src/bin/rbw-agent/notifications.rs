@@ -81,8 +81,8 @@ async fn open_hub(access_token: &str) -> anyhow::Result<Websocket> {
 pub struct Connector {
     http: reqwest::Client,
     headers: axum::http::HeaderMap,
-    // read from the environment as reqwest does, by the same code
-    proxies: matcher::Matcher,
+    // those that `http` uses
+    proxies: rbw::proxy::Proxies,
 }
 
 impl Connector {
@@ -90,7 +90,7 @@ impl Connector {
         Ok(Self {
             http: client.notifications_client().await?,
             headers: client.notifications_headers(),
-            proxies: matcher::Matcher::from_system(),
+            proxies: rbw::proxy::Proxies::from_env(),
         })
     }
 
@@ -99,7 +99,7 @@ impl Connector {
         Self {
             http,
             headers: axum::http::HeaderMap::new(),
-            proxies: matcher::Matcher::builder().build(),
+            proxies: rbw::proxy::Proxies::none(),
         }
     }
 
@@ -132,7 +132,7 @@ impl Connector {
             .build()
             // the address holds the access token
             .map_err(reqwest::Error::without_url)?;
-        let response = if let Some(proxy) = self.tunnel_for(request.url()) {
+        let response = if let Some(proxy) = self.tunnel_for(request.url())? {
             send_through_tunnel(&proxy, request).await?
         } else {
             self.http
@@ -159,15 +159,15 @@ impl Connector {
     // would see the access token in the address, which proxies log, and
     // many don't pass the upgrade on. It does tunnel to https servers and
     // through SOCKS proxies.
-    fn tunnel_for(&self, url: &url::Url) -> Option<matcher::Intercept> {
-        if url.scheme() != "http" {
-            return None;
-        }
-        self.proxies
-            .intercept(&url.as_str().parse().ok()?)
-            .filter(|proxy| {
-                matches!(proxy.uri().scheme_str(), Some("http" | "https"))
-            })
+    // Fails for a proxy that rbw can't use, whatever the server.
+    fn tunnel_for(
+        &self,
+        url: &url::Url,
+    ) -> rbw::error::Result<Option<matcher::Intercept>> {
+        Ok(self.proxies.to(url)?.filter(|proxy| {
+            url.scheme() == "http"
+                && matches!(proxy.uri().scheme_str(), Some("http" | "https"))
+        }))
     }
 }
 
