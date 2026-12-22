@@ -25,6 +25,10 @@ static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
     caught: None,
 });
 
+// The signals that handle() leaves to its thread, once it did.
+static WAITED_FOR: std::sync::OnceLock<libc::sigset_t> =
+    std::sync::OnceLock::new();
+
 // A signal waits while this is locked.
 pub fn state() -> std::sync::MutexGuard<'static, State> {
     STATE
@@ -56,6 +60,25 @@ pub fn finish() {
     if let Some(signal) = state.caught {
         end(&state, signal);
     }
+}
+
+// Runs a program for the person, such as an editor, so that the signals reach
+// it: a program inherits which ones this thread leaves to the one that waits
+// for them, and would never get them. Not while they are held.
+pub fn let_through<T>(run: impl FnOnce() -> T) -> T {
+    let Some(signals) = WAITED_FOR.get() else {
+        return run();
+    };
+    let mask = |how| {
+        // SAFETY: the set is initialized, and is only read.
+        unsafe {
+            libc::pthread_sigmask(how, signals, std::ptr::null_mut());
+        }
+    };
+    mask(libc::SIG_UNBLOCK);
+    let result = run();
+    mask(libc::SIG_BLOCK);
+    result
 }
 
 // From now on, a signal that ends rbw does what this file says first. Call
@@ -99,6 +122,7 @@ fn start_waiting() -> std::io::Result<()> {
         }
         signals
     };
+    let _ = WAITED_FOR.set(signals);
     std::thread::Builder::new()
         .name("signals".to_string())
         .spawn(move || loop {

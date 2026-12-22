@@ -2720,25 +2720,53 @@ fn write_edit(
             ..entry.clone()
         },
     )?;
-    Ok(rbw::actions::edit(
-        access_token,
-        refresh_token,
-        user_id,
-        &entry.id,
-        entry.org_id.as_deref(),
-        name,
-        data,
-        fields,
-        notes.as_deref(),
-        entry.folder_id.as_deref(),
-        history,
-        entry.key.as_deref(),
-        // the server refuses the edit if the entry changed since this
-        // snapshot, instead of silently overwriting the other change
-        Some(revision_date),
-        None,
-        sealed.as_ref(),
-    )?)
+    save_edit(|before_put| {
+        rbw::actions::edit(
+            access_token,
+            refresh_token,
+            user_id,
+            &entry.id,
+            entry.org_id.as_deref(),
+            name,
+            data,
+            fields,
+            notes.as_deref(),
+            entry.folder_id.as_deref(),
+            history,
+            entry.key.as_deref(),
+            // the server refuses the edit if the entry changed since this
+            // snapshot, instead of silently overwriting the other change
+            Some(revision_date),
+            None,
+            sealed.as_ref(),
+            before_put,
+        )
+    })
+}
+
+// Saves an edit with rbw::actions::edit. A signal ends rbw at once, but for
+// the time in which the edit can have made an attachment unreadable that
+// another client just added: rbw then ends once the edit is undone, or once
+// main has printed that it isn't.
+pub fn save_edit<T>(
+    edit: impl FnOnce(&dyn Fn()) -> rbw::error::Result<T>,
+) -> anyhow::Result<T> {
+    // before the first request, which starts threads
+    crate::signals::handle()?;
+    let result = edit(&|| {
+        crate::signals::hold(
+            "interrupted: rbw ends once the server has the edit; interrupt \
+             again to end it at once",
+        );
+    });
+    if !matches!(
+        result,
+        Err(rbw::error::Error::AttachmentsStranded { .. }
+            | rbw::error::Error::AttachmentsUnclear { .. })
+    ) {
+        crate::signals::finish();
+    }
+    Ok(result?)
 }
 
 // Without a revision date the server can't detect a concurrent change, so
@@ -2936,7 +2964,8 @@ fn retry_after_conflict(
             format!("{}\n", value.as_deref().unwrap_or(""))
         }
     };
-    let (replayed, source) = rbw::edit::edit_from(&text, &help)?;
+    let (replayed, source) =
+        crate::signals::let_through(|| rbw::edit::edit_from(&text, &help))?;
     if source != rbw::edit::Source::Editor || !overwrite_confirmed(&replayed)
     {
         return Err(conflict

@@ -1115,9 +1115,11 @@ and the error codes are the same, and so is every way of unlocking.
 * An edit gives an entry without a key of its own a new one, unless it has
   attachments, which the new key wouldn't open. One that got its first
   attachment while the edit ran fails with `conflict`, and stays or is put
-  back as it was. If it can't be put back, the edit fails with `local_state`:
-  it is saved, and the message names the attachments that can't be opened
-  anymore.
+  back as it was. A signal waits for that. If it can't be put back, or
+  another client changed the entry since, which `rbw` leaves as it is, the
+  edit fails with `local_state`: the message names the attachments that
+  can't be opened anymore, or says that `rbw` can't tell. Try to download
+  them before you remove any.
 * `create` and `edit` seal the personal entries of such an account, as the
   official clients do. An edit keeps what `rbw` doesn't save of a sealed
   entry, values of a newer format included. Editing an entry saved before

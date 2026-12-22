@@ -449,6 +449,7 @@ pub fn edit(
     last_known_revision_date: Option<&str>,
     favorite: Option<bool>,
     sealed: Option<&crate::api::SealedCipher>,
+    before_put: &dyn Fn(),
 ) -> Result<(Option<RefreshedTokens>, crate::api::SavedCipher)> {
     with_exchange_refresh_token(access_token, refresh_token, |access_token| {
         edit_once(
@@ -466,6 +467,7 @@ pub fn edit(
             last_known_revision_date,
             favorite,
             sealed,
+            before_put,
         )
     })
 }
@@ -485,6 +487,7 @@ fn edit_once(
     last_known_revision_date: Option<&str>,
     favorite: Option<bool>,
     sealed: Option<&crate::api::SealedCipher>,
+    before_put: &dyn Fn(),
 ) -> Result<crate::api::SavedCipher> {
     let (client, _) = api_client()?;
     client.edit(
@@ -502,6 +505,7 @@ fn edit_once(
         last_known_revision_date,
         favorite,
         sealed,
+        before_put,
     )
 }
 

@@ -2935,6 +2935,9 @@ impl Client {
         }
     }
 
+    // `before_put` is called before the request that gives the cipher a key:
+    // from then on until this returns, rbw must not end, as an attachment
+    // that another client added can be unreadable until the edit is undone.
     pub fn edit(
         &self,
         access_token: &str,
@@ -2951,6 +2954,7 @@ impl Client {
         last_known_revision_date: Option<&str>,
         favorite: Option<bool>,
         sealed: Option<&SealedCipher>,
+        before_put: &dyn Fn(),
     ) -> Result<SavedCipher> {
         let data_req = cipher_req_data(data);
         let req = CiphersPutReq {
@@ -3006,6 +3010,9 @@ impl Client {
             );
         }
         let gives_key = gives_key(&req, &server);
+        if gives_key {
+            before_put();
+        }
         let saved = match self.put_cipher(access_token, id, &req) {
             // The server can have saved it all the same. An attachment that
             // it lists can be from before or from after, by a client that
@@ -6236,6 +6243,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &|| (),
             )
             .unwrap_err()
     }
@@ -6256,6 +6264,7 @@ mod tests {
             None,
             None,
             Some(sealed),
+            &|| (),
         )
     }
 
