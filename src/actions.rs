@@ -599,6 +599,93 @@ pub fn download_attachment(
     }
 }
 
+pub fn check_attachable(
+    access_token: &str,
+    refresh_token: &str,
+    to: &crate::api::AttachTo,
+) -> Result<(
+    Option<RefreshedTokens>,
+    (crate::api::CipherKey, Vec<String>),
+)> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.check_attachable(access_token, to)
+    })
+}
+
+pub fn check_attached(
+    access_token: &str,
+    refresh_token: &str,
+    to: &crate::api::AttachTo,
+    attachment_id: &str,
+    attachment: &crate::api::NewAttachment,
+) -> Result<(Option<RefreshedTokens>, Option<crate::api::CipherKey>)> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.check_attached(access_token, to, attachment_id, attachment)
+    })
+}
+
+// The three steps of adding an attachment only run again when the server
+// answered that it did nothing, as the access token expired.
+pub fn create_attachment(
+    access_token: &str,
+    refresh_token: &str,
+    to: &crate::api::AttachTo,
+    attachment: &crate::api::NewAttachment,
+) -> Result<(Option<RefreshedTokens>, crate::api::CreatedAttachment)> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.create_attachment(access_token, to, attachment)
+    })
+}
+
+pub fn upload_attachment(
+    access_token: &str,
+    refresh_token: &str,
+    id: &str,
+    upload: &crate::api::AttachmentUpload,
+    attachment: &crate::api::NewAttachment,
+    file: &std::fs::File,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<(Option<RefreshedTokens>, ())> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.upload_attachment(
+            access_token,
+            id,
+            upload,
+            attachment.file_name,
+            file,
+            attachment.size,
+            interrupted,
+        )
+    })
+}
+
+pub fn attachments(
+    access_token: &str,
+    refresh_token: &str,
+    id: &str,
+) -> Result<(Option<RefreshedTokens>, Vec<(String, String)>)> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.attachments(access_token, id)
+    })
+}
+
+pub fn delete_attachment(
+    access_token: &str,
+    refresh_token: &str,
+    id: &str,
+    attachment_id: &str,
+) -> Result<(Option<RefreshedTokens>, ())> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.delete_attachment(access_token, id, attachment_id)
+    })
+}
+
 pub fn create_folder(
     access_token: &str,
     refresh_token: &str,

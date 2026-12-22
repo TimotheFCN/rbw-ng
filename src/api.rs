@@ -1951,6 +1951,16 @@ const ATTACHMENT_REDIRECTS: usize = 5;
 // How much larger than announced the file of an attachment may be. Servers
 // accept uploads that are up to 1 MiB off the size the uploader announced.
 const ATTACHMENT_LEEWAY: u64 = 1024 * 1024;
+// The most that an upload can be: what Azure's storage takes in one request.
+// Servers have lower limits of their own.
+pub const UPLOAD_LIMIT: u64 = 5000 * 1024 * 1024;
+// How long the server can take to answer once it has the whole of a file,
+// which it, or a proxy in front of it, may only then pass on.
+const UPLOAD_ANSWER_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
+// The slowest connection, in bytes per second, on which a proxy that took a
+// file from rbw at once can still pass it on in time.
+const SLOWEST_PROXY: u64 = 16 * 1024;
 // How long to wait for a connection to the server, and for a request to
 // it: for the blocking requests, the whole of it, and for the others, each
 // read of the answer.
@@ -2044,6 +2054,193 @@ impl std::fmt::Debug for AttachmentLink {
 struct AttachmentRes {
     #[serde(rename = "Url", alias = "url")]
     url: String,
+}
+
+// The cipher of a new attachment, by the last sync.
+#[derive(Debug, Clone, Copy)]
+pub struct AttachTo<'a> {
+    pub id: &'a str,
+    pub revision_date: &'a str,
+}
+
+// What the attachments of a cipher are encrypted with on the server: the
+// cipher's own key, which the account's or the organization's encrypts, or
+// that one if the cipher has none. Clients encrypt the same key again when
+// they save a cipher, so another text here can be the same key (see
+// protocol::Action::SameEntryKey).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CipherKey {
+    pub key: Option<String>,
+    pub org_id: Option<String>,
+}
+
+impl CipherKey {
+    fn of(server: &serde_json::Value) -> Self {
+        Self {
+            key: text(server, "key").map(str::to_string),
+            org_id: text(server, "organizationId").map(str::to_string),
+        }
+    }
+}
+
+// A new attachment, whose contents the server doesn't have yet.
+#[derive(Debug, Clone, Copy)]
+pub struct NewAttachment<'a> {
+    // both encrypted
+    pub key: &'a str,
+    pub file_name: &'a str,
+    // of the encrypted contents
+    pub size: u64,
+}
+
+// How creating an attachment ended, unless the server surely didn't.
+#[derive(Debug)]
+pub enum CreatedAttachment {
+    Created(AttachmentUpload),
+    // it failed, but the server may have created it all the same, and rbw
+    // doesn't know its id
+    Unsure(Error),
+}
+
+// Where the contents of a new attachment go. The address opens the storage
+// to whoever knows it, so it isn't in the Debug output.
+#[derive(serde::Deserialize)]
+pub struct AttachmentUpload {
+    #[serde(rename = "attachmentId", alias = "AttachmentId")]
+    pub attachment_id: String,
+    #[serde(rename = "url", alias = "Url", default)]
+    url: Option<String>,
+    #[serde(rename = "fileUploadType", alias = "FileUploadType", default)]
+    kind: u8,
+    // the cipher once it has the attachment
+    #[serde(rename = "cipherResponse", alias = "CipherResponse", default)]
+    cipher: Option<serde_json::Value>,
+}
+
+impl AttachmentUpload {
+    // The key that the cipher had when the server created the attachment, or
+    // None if the answer doesn't say.
+    pub fn cipher_key(&self) -> Option<CipherKey> {
+        let cipher = self.cipher.as_ref()?;
+        get_ignore_case(cipher.as_object()?, "key")?;
+        Some(CipherKey::of(cipher))
+    }
+}
+
+impl std::fmt::Debug for AttachmentUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentUpload")
+            .field("attachment_id", &self.attachment_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+// Bitwarden's FileUploadType: the contents go to the server's API, or to
+// Azure's storage.
+const UPLOAD_DIRECT: u8 = 0;
+const UPLOAD_AZURE: u8 = 1;
+
+// The most that Azure's storage takes in one request, which depends on the
+// version of its API. A signed address names the version (sv) that it is
+// for. For other addresses, what Bitwarden's clients send in one request.
+// https://learn.microsoft.com/rest/api/storageservices/put-blob
+fn azure_limit(url: &url::Url) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    let version = url
+        .query_pairs()
+        .find(|(name, _)| name == "sv")
+        .map(|(_, version)| version);
+    match version.as_deref() {
+        // dates, which compare as text
+        Some(version) if version >= "2019-12-12" => UPLOAD_LIMIT,
+        Some(version) if version < "2016-05-31" => 64 * MIB,
+        _ => 256 * MIB,
+    }
+}
+
+// How far an upload has come.
+#[derive(Debug)]
+struct Sent {
+    // when the last piece was handed over to be sent, or some of what was
+    // handed over arrived
+    last: std::time::Instant,
+    all: bool,
+    // how long the answer can take once all is sent
+    answer_within: std::time::Duration,
+}
+
+// The body of an upload: a file, between what a multipart body has around
+// it. It is read piece by piece, as they are sent.
+struct UploadBody {
+    before: axum::body::Bytes,
+    file: std::fs::File,
+    left: u64,
+    after: axum::body::Bytes,
+    sent: std::sync::Arc<std::sync::Mutex<Sent>>,
+}
+
+impl UploadBody {
+    fn next(&mut self) -> std::io::Result<Option<axum::body::Bytes>> {
+        use std::io::Read as _;
+
+        if !self.before.is_empty() {
+            return Ok(Some(std::mem::take(&mut self.before)));
+        }
+        if self.left == 0 {
+            let after = std::mem::take(&mut self.after);
+            return Ok((!after.is_empty()).then_some(after));
+        }
+        let mut piece = vec![
+            0;
+            usize::try_from(self.left)
+                .map_or(UPLOAD_PIECE, |left| left
+                    .min(UPLOAD_PIECE))
+        ];
+        self.file.read_exact(&mut piece)?;
+        self.left -= piece.len() as u64;
+        Ok(Some(piece.into()))
+    }
+
+    fn left(&self) -> u64 {
+        self.left + self.before.len() as u64 + self.after.len() as u64
+    }
+}
+
+const UPLOAD_PIECE: usize = 64 * 1024;
+
+impl http_body::Body for UploadBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    // The file is on a disk of this computer, and nothing else runs
+    // meanwhile, so reading it here is fine.
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::io::Result<http_body::Frame<Self::Data>>>>
+    {
+        let this = self.get_mut();
+        let piece = this.next();
+        if let Ok(mut sent) = this.sent.lock() {
+            sent.last = std::time::Instant::now();
+            sent.all = this.left() == 0;
+        }
+        std::task::Poll::Ready(
+            piece
+                .map(|piece| piece.map(http_body::Frame::data))
+                .transpose(),
+        )
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left() == 0
+    }
+
+    // which becomes the Content-Length
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.left())
+    }
 }
 
 // DeviceType.LinuxDesktop, as per Bitwarden API device types.
@@ -3275,6 +3472,351 @@ impl Client {
         })
     }
 
+    // The key that a new attachment of the cipher must be encrypted with to
+    // be readable, and the ids of the attachments that the cipher has. Fails
+    // with a conflict if the cipher was deleted. Bitwarden refuses an
+    // attachment by itself after any change, by the revision date that
+    // create_attachment sends, which Vaultwarden doesn't look at.
+    pub fn check_attachable(
+        &self,
+        access_token: &str,
+        to: &AttachTo,
+    ) -> Result<(CipherKey, Vec<String>)> {
+        let server = self.cipher(access_token, to.id)?;
+        if text(&server, "deletedDate").is_some() {
+            return Err(Error::CipherOutOfDate);
+        }
+        Ok((
+            CipherKey::of(&server),
+            attachments_of(&server)
+                .filter_map(|attachment| text(attachment, "id"))
+                .map(str::to_string)
+                .collect(),
+        ))
+    }
+
+    // The key that opens an attachment once it is uploaded, if the server
+    // lists it as this client encrypted it. Another client that gave the
+    // cipher another key, and knew of the attachment, has encrypted the
+    // attachment's own key again.
+    pub fn check_attached(
+        &self,
+        access_token: &str,
+        to: &AttachTo,
+        attachment_id: &str,
+        attachment: &NewAttachment,
+    ) -> Result<Option<CipherKey>> {
+        let server = self.cipher(access_token, to.id)?;
+        let listed = attachments_of(&server).any(|listed| {
+            text(listed, "id") == Some(attachment_id)
+                && text(listed, "key") == Some(attachment.key)
+        });
+        Ok(listed.then(|| CipherKey::of(&server)))
+    }
+
+    // Announces a new attachment to the server, which then says where its
+    // contents go. An error means that the server created none: for any
+    // other than those that say so, whoever answered may have done it after
+    // the server created one.
+    pub fn create_attachment(
+        &self,
+        access_token: &str,
+        to: &AttachTo,
+        attachment: &NewAttachment,
+    ) -> Result<CreatedAttachment> {
+        let client = self.blocking_reqwest_client()?;
+        let res = client
+            .post(self.api_url(&cipher_path(to.id, &["attachment", "v2"])?))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(&serde_json::json!({
+                "key": attachment.key,
+                "fileName": attachment.file_name,
+                "fileSize": attachment.size,
+                "adminRequest": false,
+                "lastKnownRevisionDate": to.revision_date,
+            }))
+            .send();
+        let res = match res {
+            Ok(res) => res,
+            Err(source) if source.is_connect() || source.is_builder() => {
+                return Err(Error::Reqwest { source });
+            }
+            Err(source) => {
+                return Ok(CreatedAttachment::Unsure(Error::Reqwest {
+                    source,
+                }));
+            }
+        };
+        match res.status() {
+            status if status.is_success() => {
+                Ok(match res.json_with_path::<AttachmentUpload>() {
+                    Ok(upload) if is_id(&upload.attachment_id) => {
+                        CreatedAttachment::Created(upload)
+                    }
+                    Ok(upload) => {
+                        CreatedAttachment::Unsure(Error::InvalidId {
+                            id: upload.attachment_id,
+                        })
+                    }
+                    Err(error) => CreatedAttachment::Unsure(error),
+                })
+            }
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(Error::RequestUnauthorized)
+            }
+            reqwest::StatusCode::BAD_REQUEST => {
+                let body = res.refusal_body();
+                if body.whole().is_some_and(is_out_of_date) {
+                    Err(Error::CipherOutOfDate)
+                } else {
+                    Ok(CreatedAttachment::Unsure(Error::request_failed(
+                        400, &body.text,
+                    )))
+                }
+            }
+            _ => Ok(CreatedAttachment::Unsure(res.refused())),
+        }
+    }
+
+    // Sends the encrypted contents of a new attachment, all of `file`, which
+    // has `size` bytes. Never tries twice.
+    //
+    // They go to the server's API, or to the storage of a cloud provider at
+    // an address that the server names, which opens the storage to whoever
+    // knows it. So the address is in no error, and the rules of
+    // attachment_file hold for it too: the storage gets no access token, and
+    // the extra headers and the client certificate only within the server's
+    // origin. No redirect is followed: where one leads, the contents would
+    // go to too.
+    //
+    // There is no limit on how long it takes, only on how long nothing
+    // moves (see while_moving). `interrupted` is asked several times a second
+    // whether to give up.
+    pub fn upload_attachment(
+        &self,
+        access_token: &str,
+        id: &str,
+        upload: &AttachmentUpload,
+        file_name: &str,
+        file: &std::fs::File,
+        size: u64,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        use std::io::Seek as _;
+
+        let mut file = file
+            .try_clone()
+            .map_err(|source| Error::AttachmentFile { source })?;
+        file.rewind()
+            .map_err(|source| Error::AttachmentFile { source })?;
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Sent {
+            last: std::time::Instant::now(),
+            all: false,
+            answer_within: UPLOAD_ANSWER_TIMEOUT,
+        }));
+        let mut body = UploadBody {
+            before: axum::body::Bytes::new(),
+            file,
+            left: size,
+            after: axum::body::Bytes::new(),
+            sent: std::sync::Arc::clone(&sent),
+        };
+        let (client, request) = match upload.kind {
+            UPLOAD_DIRECT => {
+                let boundary = uuid::Uuid::new_v4().simple().to_string();
+                // an encrypted name is base64, and needs no escaping
+                body.before = format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; \
+                     name=\"data\"; filename=\"{file_name}\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n"
+                )
+                .into();
+                body.after = format!("\r\n--{boundary}--\r\n").into();
+                self.upload_client(Some(self.default_headers()))?
+                    .post(self.api_url(&cipher_path(
+                        id,
+                        &["attachment", &upload.attachment_id],
+                    )?))
+                    .header("Authorization", format!("Bearer {access_token}"))
+                    .header(
+                        "Content-Type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+            }
+            UPLOAD_AZURE => {
+                let url = self.upload_url(upload)?;
+                let limit = azure_limit(&url);
+                if size > limit {
+                    return Err(Error::UploadTooLarge { limit });
+                }
+                let at_server = url::Url::parse(&self.base_url)
+                    .is_ok_and(|server| server.origin() == url.origin());
+                self.upload_client(
+                    at_server.then(|| self.extra_headers.clone()),
+                )?
+                .put(url)
+                .header("x-ms-blob-type", "BlockBlob")
+            }
+            kind => {
+                return Err(Error::UploadAddress {
+                    reason: format!(
+                        "in a way that rbw doesn't know ({kind})"
+                    ),
+                });
+            }
+        }
+        .body(reqwest::Body::wrap(body))
+        .build_split();
+        let request = request.map_err(|source| Error::AttachmentUpload {
+            source: source.without_url(),
+        })?;
+        let proxies =
+            hyper_util::client::proxy::matcher::Matcher::from_system();
+        if let Ok(mut sent) = sent.lock() {
+            sent.answer_within = answer_within(
+                size,
+                proxy_to(&proxies, request.url()).is_some(),
+            );
+        }
+        let azure = upload.kind == UPLOAD_AZURE;
+        let answer = async {
+            let res = client.execute(request).await.map_err(|source| {
+                Error::AttachmentUpload {
+                    source: source.without_url(),
+                }
+            })?;
+            match res.status() {
+                // Azure answers nothing else to a file it stored
+                reqwest::StatusCode::CREATED if azure => Ok(()),
+                // what another host says of it isn't the server's reason
+                status if azure => Err(Error::UploadRefused {
+                    status: status.as_u16(),
+                }),
+                status if status.is_success() => Ok(()),
+                // most often from a web server in front of it, without
+                // a reason that a person would understand
+                reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
+                    Err(Error::RequestFailed {
+                        status: 413,
+                        message: Some(
+                            "the file is larger than the server, or a proxy \
+                             in front of it, takes"
+                                .to_string(),
+                        ),
+                    })
+                }
+                reqwest::StatusCode::UNAUTHORIZED => {
+                    Err(Error::RequestUnauthorized)
+                }
+                _ => Err(crate::refusal::RefusedAsync::refused(res).await),
+            }
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|source| Error::AttachmentFile { source })?
+            .block_on(while_moving(
+                answer,
+                &sent,
+                &crate::unsent::bytes,
+                interrupted,
+            ))
+    }
+
+    // Where the storage of a cloud provider takes a file.
+    fn upload_url(&self, upload: &AttachmentUpload) -> Result<url::Url> {
+        let server = url::Url::parse(&self.base_url)
+            .map_err(|source| Error::InvalidUrl { source })?;
+        let url = url::Url::parse(upload.url.as_deref().unwrap_or_default())
+            .map_err(|source| Error::UploadAddress {
+                reason: format!("an invalid address: {source}"),
+            })?;
+        storage_allowed(&server, &url, resolve)
+            .map_err(|reason| Error::UploadAddress { reason })?;
+        Ok(url)
+    }
+
+    // With the headers, and the client certificate, only for requests to
+    // the server.
+    fn upload_client(
+        &self,
+        headers: Option<axum::http::HeaderMap>,
+    ) -> Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(Self::user_agent())
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT);
+        // while_moving says when to give up: by itself, reqwest has the
+        // system do it after half a minute in which the server takes nothing
+        #[cfg(target_os = "linux")]
+        {
+            builder = builder.tcp_user_timeout(None);
+        }
+        if let Some(headers) = headers {
+            builder = builder.default_headers(headers);
+            if let Some(file) = &self.client_cert_path {
+                let buf = std::fs::read(file).map_err(|source| {
+                    Error::LoadClientCert {
+                        source,
+                        file: file.clone(),
+                    }
+                })?;
+                builder = builder.identity(Self::client_identity(&buf)?);
+            }
+        }
+        builder
+            .build()
+            .map_err(|source| Error::CreateReqwestClient { source })
+    }
+
+    // The attachments of a cipher as the server has them now: their ids and
+    // encrypted names. An id that rbw can't use is an error, as leaving the
+    // attachment out would say that it isn't there.
+    pub fn attachments(
+        &self,
+        access_token: &str,
+        id: &str,
+    ) -> Result<Vec<(String, String)>> {
+        attachments_of(&self.cipher(access_token, id)?)
+            .map(|attachment| {
+                let id = text(attachment, "id").unwrap_or_default();
+                let name = text(attachment, "fileName").unwrap_or_default();
+                if is_id(id) {
+                    Ok((id.to_string(), name.to_string()))
+                } else {
+                    Err(Error::InvalidId { id: id.to_string() })
+                }
+            })
+            .collect()
+    }
+
+    pub fn delete_attachment(
+        &self,
+        access_token: &str,
+        id: &str,
+        attachment_id: &str,
+    ) -> Result<()> {
+        let client = self.blocking_reqwest_client()?;
+        let res =
+            client
+                .delete(self.api_url(&cipher_path(
+                    id,
+                    &["attachment", attachment_id],
+                )?))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .send()
+                .map_err(|source| Error::Reqwest { source })?;
+        match res.status() {
+            reqwest::StatusCode::OK | reqwest::StatusCode::NO_CONTENT => {
+                Ok(())
+            }
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(Error::RequestUnauthorized)
+            }
+            _ => Err(res.refused()),
+        }
+    }
+
     pub fn create_folder(
         &self,
         access_token: &str,
@@ -3718,6 +4260,47 @@ fn classify_login_error(error_res: &ConnectErrorRes) -> Option<Error> {
     None
 }
 
+// The answer to an upload, unless the upload stops moving or is interrupted.
+// It moves when the system takes more of it, and also when the server
+// confirms some of what the system took: that can be megabytes, for which a
+// slow connection takes minutes. `unsent` says how much of it is left; behind
+// a proxy, that is what the proxy hasn't taken. It runs on a runtime of the
+// calling thread alone.
+#[allow(clippy::future_not_send)]
+async fn while_moving(
+    answer: impl std::future::Future<Output = Result<()>>,
+    sent: &std::sync::Mutex<Sent>,
+    unsent: &dyn Fn() -> Option<u64>,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<()> {
+    let mut answer = std::pin::pin!(answer);
+    let mut left = None;
+    loop {
+        tokio::select! {
+            result = &mut answer => return result,
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        if interrupted() {
+            return Err(Error::Interrupted);
+        }
+        let before = std::mem::replace(&mut left, unsent());
+        let stalled = sent.lock().is_ok_and(|mut sent| {
+            if left.zip(before).is_some_and(|(left, before)| left < before) {
+                sent.last = std::time::Instant::now();
+            }
+            sent.last.elapsed()
+                > if sent.all {
+                    sent.answer_within
+                } else {
+                    REQUEST_TIMEOUT
+                }
+        });
+        if stalled {
+            return Err(Error::UploadStalled);
+        }
+    }
+}
+
 // Whether an icon may come from this address outside the server: an https
 // one whose host isn't this computer or an address of a private network.
 // A name can still resolve to such an address, but the server chose to send
@@ -3783,7 +4366,7 @@ fn storage_allowed(
         return Ok(());
     }
     Err(format!(
-        "from {}, an address of this computer or a local network, where the \
+        "at {}, an address of this computer or a local network, where the \
          server, {}, isn't; a Vaultwarden does when its DOMAIN isn't set to \
          the address that rbw reaches it at",
         url.host_str().unwrap_or("no host"),
@@ -3811,19 +4394,31 @@ fn resolve(server: &url::Url) -> Vec<std::net::IpAddr> {
 }
 
 // Whether requests to this address have its name looked up on this computer:
-// without a proxy, and for one that only takes addresses. `proxies` are those
-// that reqwest finds by itself, in the same way.
+// without a proxy, and for one that only takes addresses.
 fn looked_up_here(
     proxies: &hyper_util::client::proxy::matcher::Matcher,
     url: &url::Url,
 ) -> bool {
-    url.as_str()
-        .parse()
-        .ok()
-        .and_then(|url: axum::http::Uri| proxies.intercept(&url))
-        .is_none_or(|proxy| {
-            matches!(proxy.uri().scheme_str(), Some("socks4" | "socks5"))
-        })
+    proxy_to(proxies, url).is_none_or(|proxy| {
+        matches!(proxy.uri().scheme_str(), Some("socks4" | "socks5"))
+    })
+}
+
+// The proxy that requests to this address go through. `proxies` are those
+// that reqwest finds by itself, in the same way.
+fn proxy_to(
+    proxies: &hyper_util::client::proxy::matcher::Matcher,
+    url: &url::Url,
+) -> Option<hyper_util::client::proxy::matcher::Intercept> {
+    proxies.intercept(&url.as_str().parse().ok()?)
+}
+
+// How long the answer to an upload of this size can take once all of it is
+// sent. That a proxy took all of it says nothing of the server: the proxy can
+// have it all in memory, and still be passing it on.
+fn answer_within(size: u64, proxied: bool) -> std::time::Duration {
+    let passing_on = if proxied { size / SLOWEST_PROXY } else { 0 };
+    UPLOAD_ANSWER_TIMEOUT + std::time::Duration::from_secs(passing_on)
 }
 
 // Where an address is, seen from this computer.
@@ -4555,6 +5150,545 @@ mod tests {
         url
     }
 
+    const ATTACH_TO: AttachTo = AttachTo {
+        id: "c",
+        revision_date: "2026-01-02T03:04:05Z",
+    };
+    const NEW_ATTACHMENT: NewAttachment = NewAttachment {
+        key: "2.key",
+        file_name: "2.name",
+        size: 65,
+    };
+
+    fn cipher_key(key: Option<&str>, org_id: Option<&str>) -> CipherKey {
+        CipherKey {
+            key: key.map(str::to_string),
+            org_id: org_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_cipher_says_what_opens_its_attachments() {
+        for (server, key, others) in [
+            (
+                r#"{"key":"2.k","organizationId":null}"#,
+                cipher_key(Some("2.k"), None),
+                &[][..],
+            ),
+            (
+                r#"{"Key":"2.k","organizationId":"o",
+                    "attachments":[{"id":"a"},{"Id":"b"}]}"#,
+                cipher_key(Some("2.k"), Some("o")),
+                &["a", "b"],
+            ),
+            (r#"{"attachments":null}"#, cipher_key(None, None), &[]),
+        ] {
+            assert_eq!(
+                mock_answers(&[(200, server)], false)
+                    .check_attachable("token", &ATTACH_TO)
+                    .unwrap(),
+                (key, others.iter().map(ToString::to_string).collect()),
+                "{server}"
+            );
+        }
+        assert!(matches!(
+            mock_answers(&[(200, r#"{"deletedDate":"2026"}"#)], false)
+                .check_attachable("token", &ATTACH_TO),
+            Err(Error::CipherOutOfDate)
+        ));
+    }
+
+    #[test]
+    fn a_new_attachment_says_what_opens_it() {
+        let key = |cipher: serde_json::Value| {
+            serde_json::from_value::<AttachmentUpload>(
+                json!({"attachmentId": "a", "cipherResponse": cipher}),
+            )
+            .unwrap()
+            .cipher_key()
+        };
+        assert_eq!(
+            key(json!({"Key": "2.k", "organizationId": "o"})),
+            Some(cipher_key(Some("2.k"), Some("o")))
+        );
+        assert_eq!(key(json!({"key": null})), Some(cipher_key(None, None)));
+        for unsaid in [json!(null), json!({}), json!([])] {
+            assert_eq!(key(unsaid), None);
+        }
+    }
+
+    // once it is uploaded
+    #[test]
+    fn a_cipher_can_get_another_key_with_its_attachments_or_without() {
+        for (server, key) in [
+            (
+                r#"{"key":"2.o","attachments":[{"id":"a","key":"2.key"}]}"#,
+                Some(cipher_key(Some("2.o"), None)),
+            ),
+            (
+                r#"{"attachments":[{"Id":"a","Key":"2.key"}]}"#,
+                Some(cipher_key(None, None)),
+            ),
+            // by a client that knew of the attachment
+            (
+                r#"{"key":"2.o","attachments":[{"id":"a","key":"2.new"}]}"#,
+                None,
+            ),
+            (
+                r#"{"key":"2.o","attachments":[{"id":"b","key":"2.key"}]}"#,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                mock_answers(&[(200, server)], false)
+                    .check_attached("token", &ATTACH_TO, "a", &NEW_ATTACHMENT)
+                    .unwrap(),
+                key,
+                "{server}"
+            );
+        }
+    }
+
+    #[test]
+    fn creating_an_attachment_tells_whether_there_can_be_one() {
+        let create = |status, body| {
+            mock_answers(&[(status, body)], false).create_attachment(
+                "token",
+                &ATTACH_TO,
+                &NEW_ATTACHMENT,
+            )
+        };
+        let Ok(CreatedAttachment::Created(created)) = create(
+            200,
+            r#"{"attachmentId":"a","url":"https://s.example/?sig=secret",
+                "fileUploadType":1,"cipherResponse":{}}"#,
+        ) else {
+            panic!("not created");
+        };
+        assert_eq!((created.attachment_id.as_str(), created.kind), ("a", 1));
+        assert!(!format!("{created:?}").contains("secret"));
+        // refused
+        assert!(matches!(
+            create(400, r#"{"message":"This item is out of date."}"#),
+            Err(Error::CipherOutOfDate)
+        ));
+        assert!(matches!(create(401, ""), Err(Error::RequestUnauthorized)));
+        // it may be there all the same
+        for (status, body, reason) in [
+            (200, "<html>", ""),
+            (200, "{}", ""),
+            // an id that leads to the cipher itself
+            (200, r#"{"attachmentId":".."}"#, "\"..\""),
+            (400, r#"{"message":"No storage."}"#, "400: No storage."),
+            (404, "", "404"),
+            (502, "", "502"),
+        ] {
+            let Ok(CreatedAttachment::Unsure(error)) = create(status, body)
+            else {
+                panic!("{status} {body}");
+            };
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        // nothing listens there
+        let client = Client::new(
+            "http://127.0.0.1:1",
+            "",
+            "",
+            None,
+            axum::http::HeaderMap::new(),
+        );
+        assert!(matches!(
+            client.create_attachment("token", &ATTACH_TO, &NEW_ATTACHMENT),
+            Err(Error::Reqwest { .. })
+        ));
+    }
+
+    fn direct() -> AttachmentUpload {
+        AttachmentUpload {
+            attachment_id: "a".to_string(),
+            // Vaultwarden's isn't a whole address
+            url: Some("/ciphers/c/attachment/a".to_string()),
+            kind: UPLOAD_DIRECT,
+            cipher: None,
+        }
+    }
+
+    fn azure(url: &str) -> AttachmentUpload {
+        AttachmentUpload {
+            attachment_id: "a".to_string(),
+            url: Some(url.to_string()),
+            kind: UPLOAD_AZURE,
+            cipher: None,
+        }
+    }
+
+    fn upload(
+        client: &Client,
+        to: &AttachmentUpload,
+        contents: &[u8],
+    ) -> Result<()> {
+        use std::io::Write as _;
+
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(contents).unwrap();
+        client.upload_attachment(
+            "token",
+            "c",
+            to,
+            "2.name",
+            &file,
+            contents.len() as u64,
+            &|| false,
+        )
+    }
+
+    // Answers one request, once all of it is read, which it hands over: its
+    // head and its body.
+    fn takes_a_file(
+        answer: &'static str,
+    ) -> (String, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+        use std::io::{BufRead as _, Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut stream = std::io::BufReader::new(stream);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut head).unwrap(), 0);
+            }
+            let head = head.to_lowercase();
+            let size = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .expect("the size is announced");
+            let mut body = vec![0; size.parse().unwrap()];
+            stream.read_exact(&mut body).unwrap();
+            tx.send((head, body)).unwrap();
+            stream.get_mut().write_all(answer.as_bytes()).unwrap();
+        });
+        (url, rx)
+    }
+
+    // larger than what the sockets hold
+    fn large() -> Vec<u8> {
+        (0..=250).cycle().take(20 * 1024 * 1024 + 7).collect()
+    }
+
+    #[test]
+    fn a_file_goes_to_the_server_as_a_form() {
+        for contents in [vec![], b"contents".to_vec(), large()] {
+            let (url, received) =
+                takes_a_file("HTTP/1.1 200 X\r\nContent-Length: 0\r\n\r\n");
+            let client =
+                Client::new(&url, &url, &url, None, cloudflare_headers());
+            upload(&client, &direct(), &contents).unwrap();
+            let (head, body) = received.recv().unwrap();
+            assert!(
+                head.starts_with("post /ciphers/c/attachment/a http"),
+                "{head}"
+            );
+            assert!(head.contains("authorization: bearer token\r\n"));
+            assert!(head.contains("cf-access-client-secret: secret\r\n"));
+            assert!(!head.contains("transfer-encoding"), "{head}");
+            let boundary = head
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(
+                        "content-type: multipart/form-data; boundary=",
+                    )
+                })
+                .unwrap();
+            let form = [
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; \
+                     name=\"data\"; filename=\"2.name\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+                &contents,
+                format!("\r\n--{boundary}--\r\n").as_bytes(),
+            ]
+            .concat();
+            assert!(body == form, "{}", contents.len());
+        }
+    }
+
+    #[test]
+    fn a_file_goes_to_azure_as_a_blob() {
+        for contents in [b"contents".to_vec(), large()] {
+            let (storage, received) =
+                takes_a_file("HTTP/1.1 201 X\r\nContent-Length: 0\r\n\r\n");
+            // the server is elsewhere
+            let url = "http://localhost:1";
+            let client =
+                Client::new(url, url, url, None, cloudflare_headers());
+            let to = azure(&format!("{storage}/blob?sv=2024-08-04&sig=s"));
+            upload(&client, &to, &contents).unwrap();
+            let (head, body) = received.recv().unwrap();
+            assert!(
+                head.starts_with("put /blob?sv=2024-08-04&sig=s http/1.1"),
+                "{head}"
+            );
+            let mut names: Vec<_> = head
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, _)| name)
+                .collect();
+            names.sort_unstable();
+            // nothing of the account
+            assert_eq!(
+                names,
+                [
+                    "accept",
+                    "accept-encoding",
+                    "content-length",
+                    "host",
+                    "user-agent",
+                    "x-ms-blob-type"
+                ]
+            );
+            assert!(head.contains("x-ms-blob-type: blockblob\r\n"));
+            assert!(body == contents);
+        }
+    }
+
+    #[test]
+    fn storage_answers_201_or_it_didnt_take_the_file() {
+        use crate::protocol::ErrorCode;
+
+        for (answer, status) in [
+            ("HTTP/1.1 200 X\r\nContent-Length: 0\r\n\r\n", 200),
+            // not followed: the address would get the file
+            (
+                "HTTP/1.1 307 X\r\nLocation: http://127.0.0.1:1/?sig=secret\
+                 \r\nContent-Length: 0\r\n\r\n",
+                307,
+            ),
+            ("HTTP/1.1 403 X\r\nContent-Length: 6\r\n\r\nsecret", 403),
+        ] {
+            let (storage, _received) = takes_a_file(answer);
+            let client = mock_answers(&[], false);
+            let to = azure(&format!("{storage}/?sig=secret"));
+            let error = upload(&client, &to, b"contents").unwrap_err();
+            let text = format!("{:#}", anyhow::Error::new(error));
+            assert_eq!(
+                text,
+                format!(
+                    "the server's storage refused the attachment's file: \
+                     {status}"
+                )
+            );
+            let error = Error::UploadRefused { status };
+            assert_eq!(
+                code_of(error),
+                ErrorCode::Server {
+                    status: Some(status)
+                }
+            );
+        }
+        // one that hangs up, and one that isn't there
+        let gone = raw_server(|_| {});
+        for storage in [gone.as_str(), "http://127.0.0.1:1"] {
+            let to = azure(&format!("{storage}/?sig=secret"));
+            let error =
+                upload(&mock_answers(&[], false), &to, &large()).unwrap_err();
+            let error = anyhow::Error::new(error);
+            assert_eq!(crate::error::code(&error), ErrorCode::Network);
+            let text = format!("{error:#} {error:?}");
+            assert!(!text.contains("secret"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_file_isnt_sent_just_anywhere() {
+        use crate::protocol::ErrorCode;
+
+        let url = "https://vault.example.com";
+        let client =
+            Client::new(url, url, url, None, axum::http::HeaderMap::new());
+        for address in [
+            "http://storage.example.com/?sig=secret",
+            "https://169.254.169.254/?sig=secret",
+            "https://127.0.0.1:1/?sig=secret",
+            "file:///secret",
+            "/ciphers/secret",
+        ] {
+            let error =
+                upload(&client, &azure(address), b"contents").unwrap_err();
+            assert!(!error.to_string().contains("secret"), "{error}");
+            assert!(
+                matches!(error, Error::UploadAddress { .. }),
+                "{address}: {error}"
+            );
+            assert_eq!(code_of(error), ErrorCode::Server { status: None });
+        }
+        let unknown = AttachmentUpload {
+            kind: 2,
+            ..direct()
+        };
+        assert!(matches!(
+            upload(&client, &unknown, b"contents").unwrap_err(),
+            Error::UploadAddress { .. }
+        ));
+    }
+
+    #[test]
+    fn azure_takes_so_much_at_once() {
+        const MIB: u64 = 1024 * 1024;
+        for (query, limit) in [
+            ("sv=2024-08-04&sig=a", 5000 * MIB),
+            ("sig=a&sv=2019-12-12", 5000 * MIB),
+            ("sv=2019-07-07", 256 * MIB),
+            ("sv=2016-05-31", 256 * MIB),
+            ("sv=2015-12-11", 64 * MIB),
+            ("sig=a", 256 * MIB),
+        ] {
+            // nothing listens there: a file that is too large isn't sent
+            let to = format!("http://127.0.0.1:1/?{query}");
+            assert_eq!(azure_limit(&url::Url::parse(&to).unwrap()), limit);
+            let send = |size| {
+                mock_answers(&[], false).upload_attachment(
+                    "token",
+                    "c",
+                    &azure(&to),
+                    "2.name",
+                    &tempfile::tempfile().unwrap(),
+                    size,
+                    &|| false,
+                )
+            };
+            assert!(matches!(
+                send(limit + 1).unwrap_err(),
+                Error::UploadTooLarge { .. }
+            ));
+            assert!(matches!(
+                send(limit).unwrap_err(),
+                Error::AttachmentUpload { .. }
+            ));
+        }
+    }
+
+    fn almost(limit: std::time::Duration) -> std::time::Duration {
+        limit.saturating_sub(std::time::Duration::from_millis(300))
+    }
+
+    #[test]
+    fn an_upload_ends_once_interrupted_or_stuck() {
+        use std::time::{Duration, Instant};
+
+        // takes the head and nothing else
+        let stuck = raw_server(|_| {
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let contents = large();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &contents).unwrap();
+        let start = Instant::now();
+        let error = mock_answers(&[], false)
+            .upload_attachment(
+                "token",
+                "c",
+                &azure(&stuck),
+                "2.name",
+                &file,
+                contents.len() as u64,
+                &|| start.elapsed() > Duration::from_millis(300),
+            )
+            .unwrap_err();
+        assert!(matches!(error, Error::Interrupted), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let left = std::cell::Cell::new(1000);
+        let arrives = || {
+            left.set(left.get() - 1);
+            Some(left.get())
+        };
+        let (stuck, unsaid) = (|| Some(1000), || None);
+        // 100 MiB, straight to the server and through a proxy
+        let direct = answer_within(100 * 1024 * 1024, false);
+        let proxied = answer_within(100 * 1024 * 1024, true);
+        assert_eq!(direct, UPLOAD_ANSWER_TIMEOUT);
+        assert_eq!(proxied, direct + Duration::from_secs(6400));
+        let cases: [(
+            bool,
+            Duration,
+            Duration,
+            &dyn Fn() -> Option<u64>,
+            bool,
+        ); 8] = [
+            (false, direct, REQUEST_TIMEOUT, &stuck, true),
+            (false, proxied, REQUEST_TIMEOUT, &stuck, true),
+            (false, direct, REQUEST_TIMEOUT, &unsaid, true),
+            (true, direct, REQUEST_TIMEOUT, &stuck, false),
+            (true, direct, direct, &stuck, true),
+            // a proxy that took it all may not have passed it on
+            (true, proxied, direct, &stuck, false),
+            // what the system took of it is still on its way
+            (false, direct, almost(REQUEST_TIMEOUT), &arrives, false),
+            (true, direct, almost(direct), &arrives, false),
+        ];
+        for (all, answer_within, quiet, unsent, stalled) in cases {
+            let sent = std::sync::Mutex::new(Sent {
+                last: Instant::now().checked_sub(quiet).unwrap(),
+                all,
+                answer_within,
+            });
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok(())
+            };
+            let result = runtime.block_on(while_moving(
+                answer,
+                &sent,
+                unsent,
+                &|| false,
+            ));
+            assert_eq!(
+                matches!(result, Err(Error::UploadStalled)),
+                stalled,
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_attachments_that_the_server_has() {
+        let has = |body| {
+            mock_answers(&[(200, body)], false)
+                .attachments("token", "c")
+                .unwrap()
+        };
+        assert_eq!(
+            has(
+                r#"{"attachments":[{"id":"a","fileName":"2.n"},{"id":"b"}]}"#
+            ),
+            [
+                ("a".to_string(), "2.n".to_string()),
+                ("b".to_string(), String::new())
+            ]
+        );
+        assert_eq!(has(r#"{"attachments":null}"#), []);
+        assert_eq!(has("{}"), []);
+        // not as if it weren't there
+        for body in [
+            r#"{"attachments":[{"id":"a"},{"id":".."}]}"#,
+            r#"{"attachments":[{"fileName":"2.n"}]}"#,
+        ] {
+            let error = mock_answers(&[(200, body)], false)
+                .attachments("token", "c")
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidId { .. }), "{error}");
+        }
+    }
+
     // the address opens the file to whoever reads it in an error or a log
     #[test]
     fn errors_dont_have_the_address_of_a_file() {
@@ -5006,9 +6140,16 @@ mod tests {
     fn nor_can_the_id_of_an_attachment() {
         let client = || mock_answers(&[], false);
         for id in ["", "..", "a/..", "a%2f"] {
+            let to = AttachmentUpload {
+                attachment_id: id.to_string(),
+                ..direct()
+            };
             for error in [
                 client().attachment_link("token", "c", id).unwrap_err(),
                 client().attachment_link("token", id, "a").unwrap_err(),
+                client().delete_attachment("token", "c", id).unwrap_err(),
+                client().delete_attachment("token", id, "a").unwrap_err(),
+                upload(&client(), &to, b"").unwrap_err(),
             ] {
                 assert!(matches!(error, Error::InvalidId { .. }), "{error}");
             }
@@ -5432,6 +6573,27 @@ mod tests {
             (
                 "attachment_link",
                 once().attachment_link("token", "c", "a").err(),
+            ),
+            (
+                "check_attachable",
+                once().check_attachable("token", &ATTACH_TO).err(),
+            ),
+            (
+                "create_attachment",
+                match once().create_attachment(
+                    "token",
+                    &ATTACH_TO,
+                    &NEW_ATTACHMENT,
+                ) {
+                    Ok(CreatedAttachment::Unsure(error)) => Some(error),
+                    result => result.err(),
+                },
+            ),
+            ("upload_attachment", upload(&once(), &direct(), b"").err()),
+            ("attachments", once().attachments("token", "c").err()),
+            (
+                "delete_attachment",
+                once().delete_attachment("token", "c", "a").err(),
             ),
             ("add", add(once()).err()),
             ("edit", Some(edit(&after()))),

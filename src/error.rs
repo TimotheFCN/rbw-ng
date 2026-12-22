@@ -241,6 +241,42 @@ pub enum Error {
     )]
     AttachmentTooLarge { announced: u64 },
 
+    #[error("failed to read the file to attach")]
+    FileToAttach { source: std::io::Error },
+
+    #[error(
+        "the file is larger than {} MiB, the most that a server's storage \
+         takes at once",
+        limit / (1024 * 1024)
+    )]
+    FileTooLarge { limit: u64 },
+
+    #[error(
+        "the server's storage takes at most {} MiB at once, and rbw doesn't \
+         upload a file in parts; attach it with an official client",
+        limit / (1024 * 1024)
+    )]
+    UploadTooLarge { limit: u64 },
+
+    // without the address, which holds a secret
+    #[error(
+        "the server names storage that rbw doesn't send the attachment's \
+         file to: {reason}"
+    )]
+    UploadAddress { reason: String },
+
+    #[error("the server's storage refused the attachment's file: {status}")]
+    UploadRefused { status: u16 },
+
+    #[error("failed to send the attachment's file")]
+    AttachmentUpload { source: reqwest::Error },
+
+    #[error("the server stopped taking the attachment's file")]
+    UploadStalled,
+
+    #[error("interrupted")]
+    Interrupted,
+
     #[error("the attachment's file is damaged: {reason}")]
     InvalidAttachment { reason: String },
 
@@ -400,6 +436,9 @@ pub enum Error {
         source: Box<Self>,
     },
 
+    #[error("the server gave the new attachment the id of another: {id}")]
+    AttachmentIdTaken { id: String },
+
     #[error("invalid profile: {reason}")]
     InvalidProfile { reason: String },
 
@@ -454,25 +493,31 @@ impl Error {
             | Self::AttachmentsStranded { .. }
             | Self::AttachmentsUnclear { .. } => ErrorCode::LocalState,
             Self::InvalidProfile { .. }
-            | Self::InvalidGeneratorOptions { .. } => ErrorCode::InvalidInput,
+            | Self::InvalidGeneratorOptions { .. }
+            | Self::FileTooLarge { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,
             Self::IconTooLarge
             | Self::InvalidId { .. }
+            | Self::AttachmentIdTaken { .. }
             | Self::CollectionsUnknown
             | Self::AttachmentAddress { .. }
-            | Self::AttachmentTooLarge { .. } => {
+            | Self::AttachmentTooLarge { .. }
+            | Self::UploadAddress { .. } => {
                 ErrorCode::Server { status: None }
             }
-            Self::IconRead { .. } | Self::AttachmentDownload { .. } => {
-                ErrorCode::Network
-            }
+            Self::IconRead { .. }
+            | Self::AttachmentDownload { .. }
+            | Self::AttachmentUpload { .. }
+            | Self::UploadStalled => ErrorCode::Network,
             // a value encrypted in a way rbw doesn't decrypt
             Self::UnsupportedEncryption { .. }
             | Self::UnimplementedCipherStringType { .. }
-            | Self::TooOldCipherStringType { .. } => ErrorCode::Unsupported,
+            | Self::TooOldCipherStringType { .. }
+            | Self::UploadTooLarge { .. } => ErrorCode::Unsupported,
             Self::RequestFailed { status: 403, .. } => ErrorCode::Forbidden,
             Self::RequestFailed { status: 404, .. } => ErrorCode::NotFound,
-            Self::RequestFailed { status, .. } => ErrorCode::Server {
+            Self::RequestFailed { status, .. }
+            | Self::UploadRefused { status } => ErrorCode::Server {
                 status: Some(*status),
             },
             Self::Reqwest { source }

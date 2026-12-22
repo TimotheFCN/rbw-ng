@@ -22,6 +22,7 @@ pub mod refusal;
 pub mod ssh;
 pub mod text;
 pub mod totp;
+mod unsent;
 pub mod uri_match;
 pub mod wordlist;
 pub mod xaes;
