@@ -784,6 +784,7 @@ impl SyncResCipher {
                         attachment,
                     )
                     .ok()
+                    .filter(|attachment| is_id(&attachment.id))
                     .and_then(|attachment| {
                         Some(crate::db::Attachment {
                             size: attachment_size(&attachment.size)?,
@@ -2857,15 +2858,15 @@ impl Client {
         attachment_id: &str,
     ) -> Result<AttachmentLink> {
         let client = self.blocking_reqwest_client()?;
-        let res = client
-            .get(self.api_url(&format!(
-                "/ciphers/{}/attachment/{}",
-                urlencoding::encode(id),
-                urlencoding::encode(attachment_id)
-            )))
-            .header("Authorization", format!("Bearer {access_token}"))
-            .send()
-            .map_err(|source| Error::Reqwest { source })?;
+        let res =
+            client
+                .get(self.api_url(&cipher_path(
+                    id,
+                    &["attachment", attachment_id],
+                )?))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .send()
+                .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
             reqwest::StatusCode::OK => {
                 let res: AttachmentRes = res.json_with_path()?;
@@ -4119,6 +4120,7 @@ mod tests {
             // one that is wrong costs only itself
             {"id": "c", "fileName": null, "key": "2.k", "size": "73"},
             {"id": "d", "fileName": "2.f", "key": "2.k", "size": "large"},
+            {"id": "..", "fileName": "2.f", "key": "2.k", "size": "73"},
             "e",
         ]));
         assert_eq!(
@@ -4171,10 +4173,10 @@ mod tests {
             r#"{"id":"a","url":"https://storage.example/f?sig=secret","size":"73"}"#,
             cloudflare_headers(),
         );
-        let link = client.attachment_link("access", "c/1", "../a").unwrap();
+        let link = client.attachment_link("access", "c-1", "a_2").unwrap();
         let head = head.recv().unwrap();
         assert!(
-            head.starts_with("GET /ciphers/c%2F1/attachment/..%2Fa HTTP"),
+            head.starts_with("GET /ciphers/c-1/attachment/a_2 HTTP"),
             "{head}"
         );
         assert!(head.to_lowercase().contains("authorization: bearer access"));
@@ -4742,6 +4744,20 @@ mod tests {
             error.to_string(),
             r#"the id "\u{1b}[2J" isn't one that a Bitwarden server gives"#
         );
+    }
+
+    // where one of `..` would name the cipher itself
+    #[test]
+    fn nor_can_the_id_of_an_attachment() {
+        let client = || mock_answers(&[], false);
+        for id in ["", "..", "a/..", "a%2f"] {
+            for error in [
+                client().attachment_link("token", "c", id).unwrap_err(),
+                client().attachment_link("token", id, "a").unwrap_err(),
+            ] {
+                assert!(matches!(error, Error::InvalidId { .. }), "{error}");
+            }
+        }
     }
 
     // Answers one request after the other with these statuses and bodies, of
