@@ -2395,7 +2395,16 @@ def scenario(server, password):
         untrusted_local_copies(rbw, quiet, password, before, item_id)
         minted_values(rbw)
         read_commands(rbw, quiet, server, email, password)
+        # what an agent leaves that quits between writing the vault and
+        # renaming it into place
+        saved = [os.path.join(folder, name) for folder, _, files in os.walk(home)
+                 for name in files if name.endswith(f":{email}.json")]
+        for path in saved:
+            shutil.copy(path, f"{path}.1.0.tmp")
         rbw.run("purge")
+        check("purge leaves no copy of the vault",
+              len(saved) == 1
+              and not any(email in name for _, _, files in os.walk(home) for name in files))
         check("purge signs out", rbw.json("status", "--json")["status"] == "unauthenticated")
         check("purge removes the session",
               not any("session.json" in files for _, _, files in os.walk(home)))

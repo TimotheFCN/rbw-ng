@@ -3799,13 +3799,8 @@ pub fn purge(all: bool) -> anyhow::Result<()> {
     stop_agent()?;
 
     remove_db()?;
-    if let Err(e) = std::fs::remove_file(rbw::dirs::session_file()) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(e).context("failed to remove the session");
-        }
-    }
-
-    Ok(())
+    rbw::db::remove_with_temp_files(&rbw::dirs::session_file())
+        .context("failed to remove the session")
 }
 
 #[derive(serde::Serialize)]
