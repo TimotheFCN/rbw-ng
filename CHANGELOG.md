@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-12-22
+
 ### Added
 
 * SOCKS5 proxies: `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` can name one,
