@@ -3822,26 +3822,77 @@ pub fn lock() -> anyhow::Result<()> {
 }
 
 pub fn purge(all: bool) -> anyhow::Result<()> {
+    // one thing that stays doesn't keep the others
+    let mut errors = vec![];
     if all {
-        crate::service::uninstall_if_installed()?;
-        stop_agent()?;
+        errors.extend(crate::service::uninstall_if_installed().err());
+        errors.extend(stop_agent().err());
         for dir in rbw::dirs::profile_dirs() {
-            match std::fs::remove_dir_all(&dir) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(e).with_context(|| {
-                        format!("failed to remove {}", dir.display())
-                    });
-                }
-                _ => {}
+            remove_folder(&dir, &mut errors);
+        }
+    } else {
+        errors.extend(stop_agent().err());
+        errors.extend(remove_db().err());
+        errors.extend(
+            rbw::db::remove_with_temp_files(&rbw::dirs::session_file())
+                .context("failed to remove the session")
+                .err(),
+        );
+    }
+    all_errors(errors)
+}
+
+// Removes a folder with everything in it that can be removed, where
+// remove_dir_all stops at the first thing that can't. Fine if it isn't there.
+fn remove_folder(folder: &std::path::Path, errors: &mut Vec<anyhow::Error>) {
+    let gone = |result: std::io::Result<()>| match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let Err(error) = gone(std::fs::remove_dir_all(folder)) else {
+        return;
+    };
+    let before = errors.len();
+    // not into the folder that a link leads to
+    if std::fs::symlink_metadata(folder).is_ok_and(|it| it.is_dir()) {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten()
+        {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                remove_folder(&path, errors);
+            } else if let Err(e) = gone(std::fs::remove_file(&path)) {
+                errors.push(
+                    anyhow::Error::new(e).context(format!(
+                        "failed to remove {}",
+                        path.display()
+                    )),
+                );
             }
         }
-        return Ok(());
+        if gone(std::fs::remove_dir(folder)).is_ok() {
+            return;
+        }
     }
-    stop_agent()?;
+    // what is in it says why it stays
+    if errors.len() == before {
+        errors.push(
+            anyhow::Error::new(error)
+                .context(format!("failed to remove {}", folder.display())),
+        );
+    }
+}
 
-    remove_db()?;
-    rbw::db::remove_with_temp_files(&rbw::dirs::session_file())
-        .context("failed to remove the session")
+// Several errors as one, with the code of the first.
+fn all_errors(mut errors: Vec<anyhow::Error>) -> anyhow::Result<()> {
+    if errors.len() < 2 {
+        return errors.pop().map_or(Ok(()), Err);
+    }
+    let messages: Vec<_> =
+        errors.iter().map(|error| format!("{error:#}")).collect();
+    Err(rbw::error::coded(
+        rbw::error::code(&errors[0]),
+        messages.join("; "),
+    ))
 }
 
 #[derive(serde::Serialize)]
@@ -5947,6 +5998,72 @@ mod test {
     // A name written by someone else, as the agent would return it.
     const PAYLOAD: &str =
         "AUDIT\u{1b}]52;c;RVZJTA==\u{7}\rspoofed\u{1b}[2KEND";
+
+    #[test]
+    fn what_cant_be_removed_doesnt_keep_the_rest() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("profile");
+        let elsewhere = dir.path().join("elsewhere");
+        let kept = folder.join("locked");
+        for folder in [&kept, &folder.join("open/deeper"), &elsewhere] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for file in [
+            &kept.join("stays"),
+            &folder.join("a"),
+            &folder.join("z"),
+            &folder.join("open/deeper/file"),
+            &elsewhere.join("file"),
+        ] {
+            std::fs::write(file, "").unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere, folder.join("link")).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(
+                &kept,
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+        };
+        mode(0o500);
+        // root removes it anyway
+        if std::fs::write(kept.join("new"), "").is_err() {
+            let mut errors = vec![];
+            remove_folder(&folder, &mut errors);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let error = format!("{:#}", errors[0]);
+            assert!(error.contains("locked/stays: "), "{error}");
+            let left: Vec<_> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(left, ["locked"]);
+        }
+        mode(0o700);
+        let mut errors = vec![];
+        remove_folder(&folder, &mut errors);
+        // nor is it an error that it is gone
+        remove_folder(&folder, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!folder.exists() && elsewhere.join("file").exists());
+    }
+
+    #[test]
+    fn several_errors_are_one_with_the_first_code() {
+        let error = |text: &'static str| anyhow::anyhow!(text);
+        assert!(all_errors(vec![]).is_ok());
+        assert_eq!(
+            all_errors(vec![error("a")]).unwrap_err().to_string(),
+            "a"
+        );
+        let agent = rbw::error::coded(rbw::protocol::ErrorCode::Agent, "a");
+        let both = all_errors(vec![agent, error("c").context("b")]);
+        let both = both.unwrap_err();
+        assert_eq!(both.to_string(), "a; b: c");
+        assert_eq!(rbw::error::code(&both), rbw::protocol::ErrorCode::Agent);
+    }
 
     #[test]
     fn a_sealed_entry_that_doesnt_open_is_told_apart() {

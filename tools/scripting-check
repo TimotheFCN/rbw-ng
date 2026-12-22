@@ -4297,7 +4297,13 @@ def scenario(server, password):
                  for name in files if name.endswith(f":{email}.json")]
         for path in saved:
             shutil.copy(path, f"{path}.1.0.tmp")
-        rbw.run("purge")
+        # one that can't be removed, as a folder isn't by a purge
+        stays = f"{saved[0]}.2.0.tmp"
+        os.mkdir(stays)
+        error = rbw.error("purge")
+        os.rmdir(stays)
+        check("a purge that something keeps from removing the vault says so",
+              "failed to remove" in error["message"], str(error))
         check("purge leaves no copy of the vault",
               len(saved) == 1
               and not any(email in name for _, _, files in os.walk(home) for name in files))

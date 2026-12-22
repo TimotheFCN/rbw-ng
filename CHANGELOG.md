@@ -77,6 +77,10 @@
   in the cache folder, with the login's tokens and the encrypted entries,
   which nothing removed later. It now removes such copies, also ones left
   by an earlier purge or crash.
+* `rbw purge` and `rbw purge --all` stopped at the first thing they couldn't
+  remove, and left the rest: when the agent didn't stop, for example, the
+  local vault and the session stayed. They now remove everything they can,
+  and then fail with what is left.
 * The agent's connection to the server's notifications ignored
   `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`, so behind a
   proxy, changes made elsewhere only showed up at the next periodic sync.
