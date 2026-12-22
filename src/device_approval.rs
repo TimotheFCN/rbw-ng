@@ -5,7 +5,8 @@ use rand_8::RngCore as _;
 use sha2::Digest as _;
 
 use crate::{
-    cipherstring::CipherString, error::coded, locked, protocol::ErrorCode,
+    cipherstring::CipherString, error::coded,
+    json::DeserializeJsonWithPathAsync as _, locked, protocol::ErrorCode,
 };
 
 pub struct Client {
@@ -201,13 +202,18 @@ async fn read_response<T: serde::de::DeserializeOwned>(
         ));
     }
     // Never propagate server bodies or reqwest errors with secret URLs.
-    response.json().await.map_err(|error| {
-        if error.is_decode() {
-            anyhow::anyhow!("invalid device approval response")
-        } else {
-            network_error(error)
-        }
-    })
+    response
+        .json_with_path()
+        .await
+        .map_err(|error| match error {
+            crate::error::Error::AnswerTooLarge { .. } => error.into(),
+            crate::error::Error::Reqwest { source }
+                if !source.is_decode() =>
+            {
+                network_error(source)
+            }
+            _ => anyhow::anyhow!("invalid device approval response"),
+        })
 }
 
 fn network_error(_: reqwest::Error) -> anyhow::Error {

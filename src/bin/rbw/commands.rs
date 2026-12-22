@@ -7,7 +7,7 @@ use std::{
 use anyhow::Context as _;
 
 use crate::text::{
-    in_error, printable, printable_value, stderr_is_terminal,
+    in_error, list_field, printable, printable_value, stderr_is_terminal,
     stdout_is_terminal,
 };
 
@@ -1285,7 +1285,7 @@ impl DecryptedCipher {
         }
         for f in &self.fields {
             if let Some(name) = &f.name {
-                println!("{}", printable(name, stdout_is_terminal()));
+                println!("{}", list_field(name, stdout_is_terminal()));
             }
         }
     }
@@ -1323,9 +1323,9 @@ impl DecryptedCipher {
 
 // Where `rbw get`, `rbw code` and `rbw history` show what they found: stdout,
 // or the clipboard with --clipboard, which gets the exact value. Text printed
-// to a terminal is made printable (see text.rs), and `replaced` remembers
-// whether a value lost characters that way, for `finish`. Tests print to a
-// buffer.
+// to a terminal is made printable, and one of several values with a line each
+// keeps to its line in a pipe too (see text.rs). `replaced` remembers whether
+// a value lost characters that way, for `finish`. Tests print to a buffer.
 struct Output<'a> {
     out: &'a mut dyn std::io::Write,
     to_terminal: bool,
@@ -1361,6 +1361,13 @@ impl<'a> Output<'a> {
         } else {
             printable_value(value, self.to_terminal)
         };
+        self.replaced |= matches!(shown, Cow::Owned(_));
+        shown
+    }
+
+    // The same for one of several values that each have a line.
+    fn shown_in_list<'t>(&mut self, value: &'t str) -> Cow<'t, str> {
+        let shown = list_field(value, self.to_terminal);
         self.replaced |= matches!(shown, Cow::Owned(_));
         shown
     }
@@ -1404,7 +1411,7 @@ impl<'a> Output<'a> {
     fn lines(&mut self, values: &[&str]) -> bool {
         self.store_or(&values.join("\n"), |out| {
             for value in values {
-                let shown = out.shown(value, true);
+                let shown = out.shown_in_list(value);
                 out.print(&shown);
             }
         })
@@ -1427,18 +1434,25 @@ impl<'a> Output<'a> {
         self.print(&format!("{name}: {value}"));
     }
 
+    // One line of `rbw history`. An old password keeps to its line, or the
+    // rest of it could pass for another one.
+    fn history(&mut self, history: &DecryptedHistoryEntry) {
+        let date = list_field(&history.last_used_date, self.to_terminal);
+        let password = self.shown_in_list(&history.password);
+        self.print(&format!("{date}: {password}"));
+    }
+
     // Prints a value that may span lines, even with --clipboard.
     fn print_value(&mut self, value: &str) {
         let shown = self.shown(value, false);
         self.print(&shown);
     }
 
-    // After the output: when a value printed to the terminal had characters
-    // replaced, copying it from the screen would give something else, so
-    // this says on stderr how to get it. `how` names the way.
+    // After the output: when a printed value had characters replaced, this
+    // says on stderr how to get the exact one. `how` names the way.
     fn finish(self, how: &str) {
         if self.replaced {
-            crate::text::note_replaced(how);
+            crate::text::note_replaced(how, self.to_terminal);
         }
     }
 }
@@ -2025,13 +2039,13 @@ pub fn get(
     Ok(())
 }
 
-// One line of `rbw list`: the fields, separated by tabs. The fields come from
-// the vault, so they are made printable first (see text.rs); a tab inside one
-// would also shift the columns of the plain list.
-fn list_line(values: &[String], to_terminal: bool) -> String {
+// One line of `rbw list` and the like: the fields, separated by tabs. The
+// fields come from the vault, where someone else can have written them, so
+// none can make a line or a column of its own (see text.rs).
+pub fn list_line(values: &[impl AsRef<str>], to_terminal: bool) -> String {
     values
         .iter()
-        .map(|value| printable(value, to_terminal))
+        .map(|value| list_field(value.as_ref(), to_terminal))
         .collect::<Vec<_>>()
         .join("\t")
 }
@@ -3793,9 +3807,7 @@ pub fn history(
     let mut stdout = std::io::stdout();
     let mut out = Output::new(&mut stdout, stdout_is_terminal(), false);
     for history in decrypted.history {
-        let date = printable(&history.last_used_date, out.to_terminal);
-        let password = out.shown(&history.password, false);
-        out.print(&format!("{date}: {password}"));
+        out.history(&history);
     }
     out.finish("use `rbw get --raw`");
 
@@ -3810,26 +3822,77 @@ pub fn lock() -> anyhow::Result<()> {
 }
 
 pub fn purge(all: bool) -> anyhow::Result<()> {
+    // one thing that stays doesn't keep the others
+    let mut errors = vec![];
     if all {
-        crate::service::uninstall_if_installed()?;
-        stop_agent()?;
+        errors.extend(crate::service::uninstall_if_installed().err());
+        errors.extend(stop_agent().err());
         for dir in rbw::dirs::profile_dirs() {
-            match std::fs::remove_dir_all(&dir) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(e).with_context(|| {
-                        format!("failed to remove {}", dir.display())
-                    });
-                }
-                _ => {}
+            remove_folder(&dir, &mut errors);
+        }
+    } else {
+        errors.extend(stop_agent().err());
+        errors.extend(remove_db().err());
+        errors.extend(
+            rbw::db::remove_with_temp_files(&rbw::dirs::session_file())
+                .context("failed to remove the session")
+                .err(),
+        );
+    }
+    all_errors(errors)
+}
+
+// Removes a folder with everything in it that can be removed, where
+// remove_dir_all stops at the first thing that can't. Fine if it isn't there.
+fn remove_folder(folder: &std::path::Path, errors: &mut Vec<anyhow::Error>) {
+    let gone = |result: std::io::Result<()>| match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let Err(error) = gone(std::fs::remove_dir_all(folder)) else {
+        return;
+    };
+    let before = errors.len();
+    // not into the folder that a link leads to
+    if std::fs::symlink_metadata(folder).is_ok_and(|it| it.is_dir()) {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten()
+        {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                remove_folder(&path, errors);
+            } else if let Err(e) = gone(std::fs::remove_file(&path)) {
+                errors.push(
+                    anyhow::Error::new(e).context(format!(
+                        "failed to remove {}",
+                        path.display()
+                    )),
+                );
             }
         }
-        return Ok(());
+        if gone(std::fs::remove_dir(folder)).is_ok() {
+            return;
+        }
     }
-    stop_agent()?;
+    // what is in it says why it stays
+    if errors.len() == before {
+        errors.push(
+            anyhow::Error::new(error)
+                .context(format!("failed to remove {}", folder.display())),
+        );
+    }
+}
 
-    remove_db()?;
-    rbw::db::remove_with_temp_files(&rbw::dirs::session_file())
-        .context("failed to remove the session")
+// Several errors as one, with the code of the first.
+fn all_errors(mut errors: Vec<anyhow::Error>) -> anyhow::Result<()> {
+    if errors.len() < 2 {
+        return errors.pop().map_or(Ok(()), Err);
+    }
+    let messages: Vec<_> =
+        errors.iter().map(|error| format!("{error:#}")).collect();
+    Err(rbw::error::coded(
+        rbw::error::code(&errors[0]),
+        messages.join("; "),
+    ))
 }
 
 #[derive(serde::Serialize)]
@@ -3844,6 +3907,17 @@ struct Profile {
     // status --json says them
     #[serde(flatten)]
     status: Option<crate::scripting::VaultStatus>,
+}
+
+impl Profile {
+    // A line of rbw profiles.
+    fn line(&self, to_terminal: bool) -> String {
+        let values = [
+            self.profile.as_deref().unwrap_or("(default)"),
+            self.user_email.as_deref().unwrap_or(""),
+        ];
+        list_line(&values, to_terminal)
+    }
 }
 
 pub fn profiles(json: bool, status: bool) -> anyhow::Result<()> {
@@ -3870,12 +3944,9 @@ pub fn profiles(json: bool, status: bool) -> anyhow::Result<()> {
             .context("failed to write the profiles")?;
         println!();
     } else {
+        let to_terminal = stdout_is_terminal();
         for profile in profiles {
-            println!(
-                "{}\t{}",
-                profile.profile.as_deref().unwrap_or("(default)"),
-                profile.user_email.as_deref().unwrap_or("")
-            );
+            println!("{}", profile.line(to_terminal));
         }
     }
     Ok(())
@@ -4031,7 +4102,7 @@ fn version_or_quit() -> anyhow::Result<u32> {
 // of prompting; one opened with `rbw item unlock` lists them.
 fn print_editable_field_names(entry: &rbw::db::Entry) -> anyhow::Result<()> {
     for name in editable_field_names(entry)? {
-        println!("{}", printable(&name, stdout_is_terminal()));
+        println!("{}", list_field(&name, stdout_is_terminal()));
     }
     Ok(())
 }
@@ -5819,6 +5890,16 @@ pub fn new_entry(
 // like the others. Every caller has unlocked the agent first, and none
 // saves this copy.
 pub fn load_db() -> anyhow::Result<rbw::db::Db> {
+    load_db_or_else(|entry, error| {
+        log::warn!("skipping the entry {}: {}", entry.id, error.error);
+    })
+}
+
+// The same, with each sealed entry that doesn't open, and so isn't in the
+// db, going to `unopened` rather than to a warning.
+pub fn load_db_or_else(
+    unopened: impl FnMut(rbw::db::Entry, rbw::protocol::DecryptError),
+) -> anyhow::Result<rbw::db::Db> {
     let config = rbw::config::Config::load()?;
     let mut db = config.email.as_ref().map_or_else(
         || Err(anyhow::anyhow!("failed to find email address in config")),
@@ -5827,11 +5908,19 @@ pub fn load_db() -> anyhow::Result<rbw::db::Db> {
                 .map_err(anyhow::Error::new)
         },
     )?;
-    open_sealed_entries(&mut db)?;
+    open_sealed_entries(&mut db, crate::actions::open_entries, unopened)?;
     Ok(db)
 }
 
-fn open_sealed_entries(db: &mut rbw::db::Db) -> anyhow::Result<()> {
+fn open_sealed_entries(
+    db: &mut rbw::db::Db,
+    open: impl FnOnce(
+        Vec<rbw::db::Entry>,
+    ) -> anyhow::Result<
+        Vec<Result<rbw::db::Entry, rbw::protocol::DecryptError>>,
+    >,
+    mut unopened: impl FnMut(rbw::db::Entry, rbw::protocol::DecryptError),
+) -> anyhow::Result<()> {
     let sealed: Vec<_> = db
         .entries
         .iter()
@@ -5842,7 +5931,7 @@ fn open_sealed_entries(db: &mut rbw::db::Db) -> anyhow::Result<()> {
         return Ok(());
     }
     let count = sealed.len();
-    let mut opened = crate::actions::open_entries(sealed)?.into_iter();
+    let mut opened = open(sealed)?.into_iter();
     if opened.len() != count {
         return Err(anyhow::anyhow!(
             "the agent opened {} entries of {count}",
@@ -5870,12 +5959,8 @@ fn open_sealed_entries(db: &mut rbw::db::Db) -> anyhow::Result<()> {
             // like an item of a type rbw-ng doesn't show, rather than
             // failing every command
             Err(error) => {
-                log::warn!(
-                    "skipping the entry {}: {}",
-                    entry.id,
-                    error.error
-                );
                 failed.insert(entry.id.clone());
+                unopened(entry.clone(), error);
             }
         }
     }
@@ -5915,6 +6000,130 @@ mod test {
         "AUDIT\u{1b}]52;c;RVZJTA==\u{7}\rspoofed\u{1b}[2KEND";
 
     #[test]
+    fn what_cant_be_removed_doesnt_keep_the_rest() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("profile");
+        let elsewhere = dir.path().join("elsewhere");
+        let kept = folder.join("locked");
+        for folder in [&kept, &folder.join("open/deeper"), &elsewhere] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for file in [
+            &kept.join("stays"),
+            &folder.join("a"),
+            &folder.join("z"),
+            &folder.join("open/deeper/file"),
+            &elsewhere.join("file"),
+        ] {
+            std::fs::write(file, "").unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere, folder.join("link")).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(
+                &kept,
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+        };
+        mode(0o500);
+        // root removes it anyway
+        if std::fs::write(kept.join("new"), "").is_err() {
+            let mut errors = vec![];
+            remove_folder(&folder, &mut errors);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let error = format!("{:#}", errors[0]);
+            assert!(error.contains("locked/stays: "), "{error}");
+            let left: Vec<_> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(left, ["locked"]);
+        }
+        mode(0o700);
+        let mut errors = vec![];
+        remove_folder(&folder, &mut errors);
+        // nor is it an error that it is gone
+        remove_folder(&folder, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!folder.exists() && elsewhere.join("file").exists());
+    }
+
+    #[test]
+    fn several_errors_are_one_with_the_first_code() {
+        let error = |text: &'static str| anyhow::anyhow!(text);
+        assert!(all_errors(vec![]).is_ok());
+        assert_eq!(
+            all_errors(vec![error("a")]).unwrap_err().to_string(),
+            "a"
+        );
+        let agent = rbw::error::coded(rbw::protocol::ErrorCode::Agent, "a");
+        let both = all_errors(vec![agent, error("c").context("b")]);
+        let both = both.unwrap_err();
+        assert_eq!(both.to_string(), "a; b: c");
+        assert_eq!(rbw::error::code(&both), rbw::protocol::ErrorCode::Agent);
+    }
+
+    #[test]
+    fn a_sealed_entry_that_doesnt_open_is_told_apart() {
+        let entry = |id: &str, blob: Option<&str>| rbw::db::Entry {
+            id: id.to_string(),
+            blob: blob.map(str::to_string),
+            ..make_entry(id, None, None, &[]).0
+        };
+        let mut db = rbw::db::Db::new();
+        db.entries = vec![
+            entry("newer", Some("a")),
+            entry("not sealed", None),
+            entry("opens", Some("b")),
+            entry("wrong key", Some("c")),
+        ];
+        let error = |error: &str, code| rbw::protocol::DecryptError {
+            error: error.to_string(),
+            code: Some(code),
+        };
+        let mut unopened = vec![];
+        open_sealed_entries(
+            &mut db,
+            |sealed| {
+                Ok(sealed
+                    .into_iter()
+                    .map(|entry| match entry.id.as_str() {
+                        "newer" => Err(error(
+                            "format version 2",
+                            rbw::protocol::ErrorCode::Unsupported,
+                        )),
+                        "wrong key" => Err(error(
+                            "invalid mac",
+                            rbw::protocol::ErrorCode::Other,
+                        )),
+                        _ => Ok(entry),
+                    })
+                    .collect())
+            },
+            |entry, error| unopened.push((entry.id, error.code)),
+        )
+        .unwrap();
+        let ids: Vec<_> =
+            db.entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["not sealed", "opens"]);
+        assert_eq!(
+            unopened,
+            [
+                (
+                    "newer".to_string(),
+                    Some(rbw::protocol::ErrorCode::Unsupported)
+                ),
+                (
+                    "wrong key".to_string(),
+                    Some(rbw::protocol::ErrorCode::Other)
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn a_list_line_cannot_carry_terminal_commands() {
         let line = super::list_line(&[PAYLOAD.to_string()], true);
         assert!(!line.contains('\u{1b}'), "{line:?}");
@@ -5931,9 +6140,91 @@ mod test {
     }
 
     #[test]
-    fn a_piped_list_line_keeps_the_exact_bytes() {
-        let line = super::list_line(&[PAYLOAD.to_string()], false);
-        assert_eq!(line, PAYLOAD);
+    fn a_piped_field_cannot_make_a_line_or_a_column() {
+        let line = super::list_line(
+            &["Bank\nMail\tmallory\r\n", "me\u{1b}[2K", "a\tb"],
+            false,
+        );
+        // the other bytes are exact in a pipe
+        assert_eq!(line, "Bank?Mail?mallory??\tme\u{1b}[2K\ta?b");
+        let line = super::list_line(&[PAYLOAD], false);
+        assert_eq!(line, PAYLOAD.replace('\r', "?"));
+    }
+
+    #[test]
+    fn an_email_cannot_make_a_line_of_profiles() {
+        let profile = Profile {
+            profile: None,
+            user_email: Some("me@a.example\nwork\tyou@a.example".to_string()),
+            server_url: None,
+            status: None,
+        };
+        for to_terminal in [false, true] {
+            assert_eq!(
+                profile.line(to_terminal),
+                "(default)\tme@a.example?work?you@a.example"
+            );
+        }
+    }
+
+    // What `print` writes, to a pipe or a terminal, and whether a value lost
+    // characters.
+    fn printed(
+        to_terminal: bool,
+        print: impl FnOnce(&mut Output),
+    ) -> (String, bool) {
+        let mut buffer = vec![];
+        let mut out = Output::new(&mut buffer, to_terminal, false);
+        print(&mut out);
+        let replaced = out.replaced;
+        (String::from_utf8(buffer).unwrap(), replaced)
+    }
+
+    #[test]
+    fn an_old_password_cannot_make_a_line_of_history() {
+        let entry = |password: &str| DecryptedHistoryEntry {
+            last_used_date: "2026-01-01T00:00:00Z".to_string(),
+            password: password.to_string(),
+        };
+        for to_terminal in [false, true] {
+            assert_eq!(
+                printed(to_terminal, |out| out
+                    .history(&entry("old\n2026-02-02T00:00:00Z: fake"))),
+                (
+                    "2026-01-01T00:00:00Z: old?2026-02-02T00:00:00Z: fake\n"
+                        .to_string(),
+                    true
+                )
+            );
+        }
+        assert_eq!(
+            printed(false, |out| out.history(&entry("a\u{1b}b"))),
+            ("2026-01-01T00:00:00Z: a\u{1b}b\n".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn a_uri_cannot_make_a_line_among_the_others() {
+        let uris = ["https://a.example\nhttps://b.example", "https://c"];
+        for to_terminal in [false, true] {
+            assert_eq!(
+                printed(to_terminal, |out| {
+                    out.lines(&uris);
+                }),
+                (
+                    "https://a.example?https://b.example\nhttps://c\n"
+                        .to_string(),
+                    true
+                )
+            );
+        }
+        // a single value is exact in a pipe
+        assert_eq!(
+            printed(false, |out| {
+                out.line("a\nb\tc");
+            }),
+            ("a\nb\tc\n".to_string(), false)
+        );
     }
 
     // A login shared by someone else, whose one-line fields try to pass for

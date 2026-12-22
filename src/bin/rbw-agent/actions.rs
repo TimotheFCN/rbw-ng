@@ -284,10 +284,25 @@ pub async fn login(
                 }
             }
         }
+    } else {
+        finish_login(&db, state).await?;
     }
 
     respond_ack(sock).await?;
 
+    Ok(())
+}
+
+// A login saves its tokens before it syncs. If that sync failed, the db has
+// a login but no private key, which only a sync brings and unlocking needs:
+// sync now, or logging in again would never get further.
+pub async fn finish_login(
+    db: &rbw::db::Db,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) -> anyhow::Result<()> {
+    if db.protected_private_key.is_none() {
+        sync(None, state).await?;
+    }
     Ok(())
 }
 
@@ -1322,6 +1337,7 @@ fn learn_sync(
     db.organizations = synced.organizations;
     db.collections = synced.collections;
     db.left_out_keys = synced.left_out_keys;
+    db.unknown_items = Some(synced.unknown_items);
     // a locked vault can't vouch for the new vault, nor can one that is
     // about to lock; the old MACs still do if it didn't change, as they
     // are checked against it
@@ -1609,6 +1625,41 @@ fn closing_item_key(
         },
         |item| is_item_key(state, item, key),
     ))
+}
+
+// The own key of an entry of the local copy, if it has one, and what keeps
+// the entry closed to a caller that wants something encrypted with it. The
+// local copy can have another entry's key in this one's place: a key that
+// isn't one of the vault as the agent last synced it is stale, and what keeps
+// the entry it belongs to closed counts too.
+fn local_entry_key(
+    state: &crate::state::State,
+    entry: &rbw::db::Entry,
+) -> anyhow::Result<(Option<rbw::locked::Keys>, Vec<crate::reprompt::Closed>)>
+{
+    let Some(known) = &state.known else {
+        return Err(anyhow::anyhow!(
+            "the agent doesn't know yet which entries ask for the master \
+             password again; try again"
+        ));
+    };
+    if entry.key.as_ref().is_some_and(|key| {
+        !known
+            .item_keys()
+            .any(|item| item.key == *key && item.org_id == entry.org_id)
+    }) {
+        return Err(stale_value());
+    }
+    let mut closed = known.closing_entry(entry)?;
+    let Some(encrypted) = &entry.key else {
+        return Ok((None, closed));
+    };
+    let org_id = entry.org_id.as_deref();
+    let key = item_key(state, encrypted, org_id)?;
+    closed.extend(closing_item_key(state, encrypted, org_id, &key)?);
+    closed.sort_unstable();
+    closed.dedup();
+    Ok((Some(key), closed))
 }
 
 // Whether the encrypted key of an item is this key.
@@ -2029,35 +2080,7 @@ async fn new_attachment_in_request(
             "failed to find encryption keys in in-memory state"
         ));
     }
-    let Some(known) = &state.known else {
-        return Err(anyhow::anyhow!(
-            "the agent doesn't know yet which entries ask for the master \
-             password again; try again"
-        ));
-    };
-    // the local copy can have another entry's key in this one's place
-    if entry.key.as_ref().is_some_and(|key| {
-        !known
-            .item_keys()
-            .any(|item| item.key == *key && item.org_id == entry.org_id)
-    }) {
-        return Err(stale_value());
-    }
-    let mut closed = known.closing_entry(entry)?;
-    let entry_key = entry
-        .key
-        .as_deref()
-        .map(|entry_key| item_key(state, entry_key, entry.org_id.as_deref()))
-        .transpose()?;
-    if let (Some(encrypted), Some(key)) = (&entry.key, &entry_key) {
-        closed.extend(closing_item_key(
-            state,
-            encrypted,
-            entry.org_id.as_deref(),
-            key,
-        )?);
-        closed.dedup();
-    }
+    let (entry_key, closed) = local_entry_key(state, entry)?;
     for closed in closed {
         check_reprompt(state, environment, &closed, request).await?;
     }
@@ -2354,7 +2377,12 @@ async fn seal(
     client: Option<&crate::sock::Sock>,
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<Option<rbw::api::SealedCipher>> {
-    learn_known(&state).await?;
+    // a new item gets a new key
+    if entry.id.is_empty() {
+        learn_known(&state).await?;
+    } else {
+        learn_item_keys(&state).await?;
+    }
     // what the item is now, by the agent's own copy rather than by what
     // the caller says: whether it is sealed, its key and its organization
     let db = load_db().await?;
@@ -2552,18 +2580,13 @@ async fn seal_plaintexts(
     // of the local copy, which is decrypted to be sealed again when the
     // copy isn't sealed: the copy is a file another program could have put
     // another entry's values in, or older ones, so each is checked as
-    // Decrypt checks it. A sync since seal read the local copy makes the
+    // Decrypt checks it, and the item's key as Encrypt checks it: what the
+    // caller writes is sealed with it. A sync since seal read the local copy makes the
     // copy older too, when it changed the entry; rbw takes that for a
     // conflict.
-    let closed = match (base, &state.known) {
-        (None, _) => vec![],
-        (Some(base), Some(known)) => known.closing_entry(base)?,
-        (Some(_), None) => {
-            return Err(anyhow::anyhow!(
-                "the agent doesn't know yet which entries ask for the \
-                 master password again; try again"
-            ));
-        }
+    let closed = match base {
+        Some(base) => local_entry_key(state, base)?.1,
+        None => vec![],
     };
     for closed in closed {
         check_reprompt(state, environment, &closed, &mut request).await?;
@@ -3255,6 +3278,96 @@ mod test {
         }
     }
 
+    // an entry without reprompt, with the key of one that has it: what the
+    // caller writes would be sealed with that key
+    #[tokio::test]
+    async fn seal_uses_no_key_that_reprompt_keeps_closed() {
+        use rbw::cipherstring::CipherString;
+
+        let account = keys();
+        let new_key =
+            || rbw::locked::Keys::generate(rbw::locked::KeyKind::AesCbcHmac);
+        let wrap = |key: &_| {
+            CipherString::encrypt_key(&account, key)
+                .unwrap()
+                .to_string()
+        };
+        let (note_key, bank_key, trashed_key) =
+            (new_key(), new_key(), new_key());
+        let entry = |id: &str, key: &_, reprompt| rbw::db::Entry {
+            key: Some(wrap(key)),
+            ..login(key, id, "password", reprompt)
+        };
+        let note = entry("note", &note_key, false);
+        let bank = entry("bank", &bank_key, true);
+        let bank_name = bank.name.clone();
+        // under the account's key
+        let plain = login(&account, "note", "password", false);
+        let trashed = wrap(&trashed_key);
+        for (note, bank) in [
+            (note.clone(), bank.clone()),
+            (
+                as_sealed(&note, sealed(&note_key, &note)),
+                as_sealed(&bank, sealed(&bank_key, &bank)),
+            ),
+        ] {
+            // knows the name also when the bank's item is sealed
+            let named = rbw::db::Entry {
+                name: bank_name.clone(),
+                ..login(&account, "named", "password", false)
+            };
+            let mut state =
+                crate::state::State::unlocked_for_test(account.clone());
+            state.set_known(crate::reprompt::Known::new(
+                &[note.clone(), bank.clone(), plain.clone(), named.clone()],
+                &[],
+                &[],
+                &[rbw::db::ItemKey {
+                    org_id: None,
+                    key: trashed.clone(),
+                }],
+            ));
+            let seal = async |state: &mut _, base: &rbw::db::Entry| {
+                let edit = minted(state, &account, "note");
+                seal_plaintexts(
+                    state,
+                    &noninteractive(),
+                    None,
+                    Some(base),
+                    &edit,
+                )
+                .await
+                .map(|_| ())
+            };
+            seal(&mut state, &note).await.unwrap();
+            for open in [&note, &plain] {
+                let with = |key: &String| rbw::db::Entry {
+                    key: Some(key.clone()),
+                    // which a list shows, and so is open
+                    name: bank_name.clone(),
+                    ..open.clone()
+                };
+                assert_eq!(
+                    code(
+                        seal(&mut state, &with(bank.key.as_ref().unwrap()))
+                            .await
+                    ),
+                    rbw::protocol::ErrorCode::RepromptRequired
+                );
+                // another encryption of it, a key that isn't one of the
+                // vault, and one of an item in the trash
+                for key in [&wrap(&bank_key), &wrap(&new_key()), &trashed] {
+                    assert_eq!(
+                        code(seal(&mut state, &with(key)).await),
+                        rbw::protocol::ErrorCode::StaleValue
+                    );
+                }
+            }
+            state.unlock_entry("bank");
+            seal(&mut state, &bank).await.unwrap();
+        }
+    }
+
     fn attachment(
         name: String,
         key: &rbw::cipherstring::CipherString,
@@ -3861,6 +3974,7 @@ mod test {
             organizations: vec![],
             collections: vec![],
             left_out_keys: vec![],
+            unknown_items: vec![],
         };
         let mut password = rbw::locked::Vec::new();
         password.extend(fixture["password"].as_str().unwrap().bytes());
@@ -3919,6 +4033,7 @@ mod test {
             organizations: vec![],
             collections: vec![],
             left_out_keys: vec![],
+            unknown_items: vec![],
         }
     }
 

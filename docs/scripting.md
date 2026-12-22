@@ -421,6 +421,11 @@ seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
 `ssh_confirm_ttl` or `ssh_unlock_with_device` applies to a running agent at
 once, without locking the vault; any other change stops the agent.
 
+With `client_cert_path` or `extra_headers` set, a redirect from the server is
+followed only within its scheme, host and port, or from `http` to `https` on
+the same host at the usual ports, so that the certificate and the headers go
+to no other server. Any other redirect is an error that says so.
+
 ### Proxies
 
 `rbw` and the agent send their requests through the proxy that
@@ -441,14 +446,31 @@ The variable's scheme says what the proxy speaks:
 * `socks5://`: a SOCKS5 proxy, for which rbw looks up the name itself. It
   gives the proxy the first address it finds, so this fails when that is an
   IPv6 address and the proxy only has IPv4.
-
 * `socks4a://` and `socks4://`: the same two for a SOCKS4 proxy, without a
-  user or password.
+  user or password. `socks4://` only reaches servers with an IPv4 address.
+* `socks://`, which GNOME sets, means `socks4://`, as for curl. If the proxy
+  speaks SOCKS5 only, or is to look up the name, say `socks5h://` instead.
 
-Any other scheme, such as `socks://`, is ignored, and rbw connects directly.
+Capitals in the scheme and spaces around the value don't matter. The port of
+a SOCKS proxy is 1080 unless the value names one.
+
 A user and password go before the address, with special characters
 percent-encoded: `socks5h://user:p%40ss@proxy.example.com:1080`. rbw's
 errors and logs leave them out.
+
+An `https://` proxy that asks for a client certificate gets the one that
+`client_cert_path` sets for the server, as rbw can't keep one for each. With
+that setting, only use such a proxy if it may see the certificate, or reach
+it with one of the other schemes.
+
+`HTTPS_PROXY` and `HTTP_PROXY` go before `ALL_PROXY`, and a name in upper case
+goes before the same one in lower case. A value that rbw can't use, such as
+one with another scheme or with a space in the password, gives way to the next
+of these variables that is set. If none has a value that works, the request
+fails with `network`, and the error names the variable, without its value: rbw
+doesn't connect directly, except to the hosts that `NO_PROXY` lists. A
+variable set to nothing names no proxy, whatever the same one in lower case
+says.
 
 The agent logs in, syncs and listens to the server's notifications, with the
 variables it had when it started, while `rbw` makes the changes to entries
@@ -534,6 +556,7 @@ never by name.
 | `rbw item list` | every entry, without secrets |
 | `rbw item list --secrets` | every entry, with passwords, codes' secrets, notes, custom fields and password history |
 | `rbw item list --type login\|note\|card\|identity\|ssh-key` | the entries of one type only, with or without `--secrets` |
+| `rbw item list --with-left-out` | an object with the entries in `items`, and in `leftOut` those that `rbw` can't show (see below); with or without the options above |
 | `rbw item get ID` | one entry, with its secrets |
 | `rbw item get ID --with-code` | the same, with a login's current code in `totpCode`, as `rbw item code` prints it |
 | `rbw item get ID --field username\|password\|totp\|notes` | one value; for `totp`, the current code |
@@ -589,6 +612,57 @@ fails rather than find another entry (see
 Reading that entry, with `rbw item get` or `rbw get` and its id, fails with
 `unsupported`. Rotating the account's encryption key in the web vault
 re-encrypts it in the current format.
+
+`rbw item list --with-left-out` says which entries are missing from the list,
+for a program that shows it:
+
+```json
+{"items":[],"leftOut":[{"code":"unsupported","id":"5b0f…","type":1}]}
+```
+
+* `items` is the array that `rbw item list` prints without the option, with
+  the same `--secrets` and `--type`.
+* `leftOut` is always there, and empty when nothing is missing. Each has the
+  entry's `id`, its `type` as Bitwarden numbers them (`null` if the server
+  sent none), and a `code`, one of those under [Errors](#errors). It never
+  has a name or another value of the entry.
+* These entries are in `leftOut`:
+  * with the code `unsupported`, one with a value in a format that `rbw` can't
+    decrypt, as above, or sealed in a format that it doesn't know (see
+    [Accounts with Bitwarden's newer
+    encryption](#accounts-with-bitwardens-newer-encryption)). So is one of a
+    type that `rbw` doesn't know, such as a passport (any `type` but 1 to 5),
+    and one that the server sent without its values;
+  * with the code `other`, a damaged one: a value, the entry's key or a sealed
+    entry that doesn't decrypt with the vault's keys, or that isn't valid.
+    Without the option, one that isn't sealed fails the whole command.
+* Only the values that the list would show count. An entry with a damaged
+  password is in `items` without `--secrets`, and in `leftOut` with it. The
+  name of an attachment that doesn't decrypt doesn't leave the entry out: its
+  `fileName` is `null`, with a warning on stderr.
+* If not one value of the list decrypts, the command fails (`other`), as the
+  vault may be the reason rather than its entries: another program may have
+  locked it at that moment. Any failure that isn't an entry's own, such as
+  `locked` or `network`, fails the command too.
+* Entries that are archived or in the trash, and those that `--type` leaves
+  out, aren't in it. With `--type`, an entry of a type that `rbw` doesn't know
+  never is.
+* An entry that asks for the master password again is in `items` without its
+  secrets, as without the option, and only in `leftOut` when `rbw` can't read
+  what it would show of it.
+* There is no warning on stderr about the entries in `leftOut`, nor about
+  those that would be in it if they weren't archived or left out by `--type`.
+* `rbw item get ID` gives the reason in words for an entry that isn't sealed,
+  in its error. For a sealed one, it fails with `not_found`, and the reason is
+  in a warning on stderr. It also fails with `not_found`, without a reason,
+  for an entry of a type that `rbw` doesn't know or without its values.
+* A local vault from before rbw-ng 1.23 doesn't tell whether there are entries
+  of types that `rbw` doesn't know. `rbw` then syncs first, and the command
+  fails if that does, with `network` for one, rather than say that nothing is
+  missing.
+* `leftOut` is as good as the local copy of the vault, which is a file of the
+  same user. It says what the last sync brought that `rbw` can't show, not
+  whether another program took entries out of that file since.
 
 `--with-code` spares a program that shows a login with its code a second
 command. A login without a TOTP secret, or with one that isn't a valid secret,
@@ -720,9 +794,12 @@ token. The same holds at every redirect. `rbw` follows a link only to an
 `https` address, or an `http` one if the server's own address is `http`,
 and not to an address on this computer or a private network unless the
 server itself is there, by its address or by where its name leads on this
-computer. Behind a proxy that looks up names itself (any but `socks5://`
-and `socks4://`), only the address counts: `rbw` doesn't look up the name
-then. It follows none to a link-local address, such as
+computer. The same goes for where the name in the link leads: `rbw` connects
+only to those of its addresses that it would follow a link to. Behind a proxy
+that looks up names itself (any but `socks5://`, `socks4://` and `socks://`),
+`rbw` looks up neither name, and can't tell where they lead: it then follows
+a link with a name, even if the proxy finds it on a private network, and
+refuses one with such an address. It follows none to a link-local address, such as
 `169.254.169.254`, but the server's own. A Vaultwarden makes links with its
 `DOMAIN` setting: when `rbw` doesn't follow them, set it to the address
 that `base_url` has. Errors and logs never hold a link.
@@ -841,8 +918,8 @@ FILE --output PATH`, `rbw attachment add NAME --file PATH [--name FILE]` and
 that name, the command fails (`other`) and lists their ids. `rbw attachment
 add` prints nothing. `rbw attachment list` prints the id, the size and the name
 of each attachment, with tabs between them, or with `--raw` the JSON above.
-Line breaks, tabs and other control characters in a name show as `?` there, in
-a pipe too; the JSON has the name as it is.
+Line breaks and tabs in a name show as `?` there, as in `rbw list` (see
+below); the JSON has the name as it is.
 
 ### `rbw get`, `rbw list` and `rbw search`
 
@@ -901,6 +978,22 @@ matches, rather than going on to a live entry that matches less closely:
 with an archived `foo` and a live `foobar`, `rbw get foo`, `rbw edit foo`
 and `rbw remove foo` fail instead of acting on `foobar`. The error's code
 stays `other`, as for any name that finds no entry.
+
+`rbw list` and `rbw search` print a line for each entry, with tabs between
+the fields of `--fields`. Another member of an organization can choose what
+an entry there is called, so a line break or a tab inside a field is printed
+as `?`, in a pipe too: a name can't make a line or a column of its own that
+reads as another entry. Every character that Python's `str.splitlines` takes
+for a line break counts as one, not only LF and CR. The other characters are
+as in the vault in a pipe, and on a terminal, those it would act on are `?`
+too. The same goes for the other output with a line for each thing:
+`--list-fields` and `--list-editable-fields`, `rbw get --field uris` and
+`--field address`, `rbw history`, `rbw attachment list` and `rbw profiles`.
+When that changes an address or an old password, a note on stderr says so. The
+exact values are in the JSON of `--raw` and `rbw item`. Any other value that
+`rbw get` prints is exact in a pipe, line breaks included. So are the values
+of `rbw get --full`, where a line can then be part of the value before it:
+read `--raw` in a program.
 
 `rbw list --has-totp` and `rbw search --has-totp` keep only the logins that
 have an authenticator (TOTP) key, those to which `rbw item list` gives

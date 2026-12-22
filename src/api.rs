@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt as _;
 use crate::json::{
     DeserializeJsonWithPath as _, DeserializeJsonWithPathAsync as _,
 };
+use crate::proxy::{Proxies, UseProxies as _};
 use crate::refusal::{one_line, Body, Refused as _, RefusedAsync as _};
 
 #[derive(
@@ -489,6 +490,7 @@ pub struct SyncData {
     pub collections: Vec<crate::db::Collection>,
     // of the items that entries leaves out (see Db::left_out_keys)
     pub left_out_keys: Vec<crate::db::ItemKey>,
+    pub unknown_items: Vec<crate::db::UnknownItem>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -985,6 +987,28 @@ impl SyncRes {
             })
             .collect();
         (entries, left_out_keys)
+    }
+
+    // The items that aren't among the entries though a person has them in
+    // the vault: neither archived nor in the trash (see Db::unknown_items).
+    fn unknown_items(
+        &self,
+        entries: &[crate::db::Entry],
+    ) -> Vec<crate::db::UnknownItem> {
+        let known: std::collections::HashSet<_> =
+            entries.iter().map(|entry| entry.id.as_str()).collect();
+        self.ciphers
+            .iter()
+            .filter(|cipher| {
+                cipher.deleted_date.is_none()
+                    && cipher.archived_date.is_none()
+                    && !known.contains(cipher.id.as_str())
+            })
+            .map(|cipher| crate::db::UnknownItem {
+                id: cipher.id.clone(),
+                ty: cipher.ty,
+            })
+            .collect()
     }
 
     // The organizations, named by their id when the server sends no name.
@@ -1966,7 +1990,7 @@ const SLOWEST_PROXY: u64 = 16 * 1024;
 // read of the answer.
 const CONNECT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(15);
-const REQUEST_TIMEOUT: std::time::Duration =
+pub(crate) const REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(60);
 const READ_TIMEOUT: std::time::Duration = REQUEST_TIMEOUT;
 
@@ -2311,28 +2335,59 @@ impl Client {
     }
 
     // reqwest sends default headers along when it follows a redirect to
-    // another host, and extra headers can hold secrets such as a Cloudflare
-    // Access token. With extra headers set, only follow redirects that stay
-    // on the same host.
+    // another host, and offers the client certificate to any server that
+    // asks for one. Extra headers can hold secrets such as a Cloudflare
+    // Access token, and a certificate says who its owner is. With either
+    // set, only follow redirects that stay on the same server.
     fn redirect_policy(&self) -> reqwest::redirect::Policy {
-        if self.extra_headers.is_empty() {
-            return reqwest::redirect::Policy::default();
-        }
-        reqwest::redirect::Policy::custom(|attempt| {
-            let same_host = attempt.previous().first().is_some_and(|first| {
-                first.host_str() == attempt.url().host_str()
-            });
+        let receives = match (
+            self.extra_headers.is_empty(),
+            self.client_cert_path.is_none(),
+        ) {
+            (true, true) => None,
+            (false, true) => Some("the extra_headers"),
+            (true, false) => Some("the certificate of client_cert_path"),
+            (false, false) => Some(
+                "the extra_headers and the certificate of client_cert_path",
+            ),
+        };
+        let proxies = Proxies::from_env();
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if let Err(error) = proxies.to(attempt.url()) {
+                return attempt.error(error);
+            }
+            let Some(receives) = receives else {
+                return reqwest::redirect::Policy::default()
+                    .redirect(attempt);
+            };
+            let same_server = attempt
+                .previous()
+                .last()
+                .is_some_and(|from| same_server(from, attempt.url()));
             if attempt.previous().len() > 10 {
                 attempt.error("too many redirects")
-            } else if same_host {
+            } else if same_server {
                 attempt.follow()
             } else {
-                attempt.error(
-                    "refusing to follow a redirect to another host, which \
-                     would receive the extra_headers",
-                )
+                attempt.error(format!(
+                    "refusing to follow a redirect to another server, which \
+                     would receive {receives}"
+                ))
             }
         })
+    }
+
+    // The proxies for the requests to the server, checked to be usable for
+    // it. Requests to other hosts check them for each.
+    fn proxies(&self) -> Result<Proxies> {
+        let proxies = Proxies::from_env();
+        for url in [&self.base_url, &self.identity_url] {
+            // the requests themselves say when it isn't a URL
+            if let Ok(url) = url::Url::parse(url) {
+                proxies.to(&url)?;
+            }
+        }
+        Ok(proxies)
     }
 
     fn user_agent() -> String {
@@ -2374,6 +2429,7 @@ impl Client {
         redirect: reqwest::redirect::Policy,
     ) -> Result<reqwest::ClientBuilder> {
         let mut builder = reqwest::Client::builder()
+            .proxies(&self.proxies()?)
             .user_agent(Self::user_agent())
             .redirect(redirect)
             .default_headers(self.default_headers())
@@ -2470,6 +2526,7 @@ impl Client {
         redirect: reqwest::redirect::Policy,
     ) -> Result<reqwest::blocking::ClientBuilder> {
         let mut builder = reqwest::blocking::Client::builder()
+            .proxies(&self.proxies()?)
             .user_agent(Self::user_agent())
             .redirect(redirect)
             .default_headers(headers)
@@ -2510,7 +2567,10 @@ impl Client {
         }
         // a web page instead of JSON: some other site
         let prelogin_res: PreloginRes =
-            res.json_with_path().await.map_err(|_| Error::WrongServer)?;
+            res.json_with_path().await.map_err(|error| match error {
+                Error::AnswerTooLarge { .. } => error,
+                _ => Error::WrongServer,
+            })?;
         Ok((
             prelogin_res.kdf,
             prelogin_res.kdf_iterations,
@@ -2775,6 +2835,7 @@ impl Client {
                         .collect();
                     sync_res.entries(&folders)
                 };
+                let unknown_items = sync_res.unknown_items(&entries);
                 let organizations = sync_res.organizations();
                 let collections = sync_res.collections();
                 let protected_org_keys = sync_res
@@ -2802,6 +2863,7 @@ impl Client {
                     organizations,
                     collections,
                     left_out_keys,
+                    unknown_items,
                 })
             }
             reqwest::StatusCode::UNAUTHORIZED => {
@@ -3240,8 +3302,10 @@ impl Client {
         // made only for a redirect off the server, which most icons don't
         // take: building a client loads the system's root certificates
         let mut elsewhere = None;
+        let proxies = Proxies::from_env();
         let deadline = std::time::Instant::now() + ICON_TIMEOUT;
         for _ in 0..=ICON_REDIRECTS {
+            proxies.to(&url)?;
             let client = if url.origin() == server {
                 &to_server
             } else if let Some(elsewhere) = &elsewhere {
@@ -3249,6 +3313,7 @@ impl Client {
             } else {
                 elsewhere.insert(
                     reqwest::blocking::Client::builder()
+                        .proxies(&proxies)
                         .user_agent(Self::user_agent())
                         .redirect(reqwest::redirect::Policy::none())
                         .connect_timeout(CONNECT_TIMEOUT)
@@ -3371,9 +3436,11 @@ impl Client {
         let server = url::Url::parse(&self.base_url)
             .map_err(|source| Error::InvalidUrl { source })?;
         let mut url = link.url.clone();
+        let proxies = Proxies::from_env();
         for _ in 0..=ATTACHMENT_REDIRECTS {
             storage_allowed(&server, &url, resolve)
                 .map_err(|reason| Error::AttachmentAddress { reason })?;
+            proxies.to(&url)?;
             let at_server = url.origin() == server.origin();
             let client = if at_server {
                 self.blocking_client_builder(
@@ -3382,9 +3449,15 @@ impl Client {
                 )?
             } else {
                 reqwest::blocking::Client::builder()
+                    .proxies(&proxies)
                     .user_agent(Self::user_agent())
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(CONNECT_TIMEOUT)
+                    .dns_resolver(std::sync::Arc::new(StorageLookup {
+                        server: server.clone(),
+                        url: url.clone(),
+                        ipv4_first: proxies.want_ipv4(),
+                    }))
                     // of each read, once the body comes
                     .timeout(REQUEST_TIMEOUT)
             }
@@ -3394,6 +3467,9 @@ impl Client {
             .map_err(|source| Error::CreateReqwestClient { source })?;
             let mut res =
                 client.get(url.clone()).send().map_err(|source| {
+                    if let Some(reason) = StorageRefused::of(&source) {
+                        return Error::AttachmentAddress { reason };
+                    }
                     Error::Reqwest {
                         source: source.without_url(),
                     }
@@ -3628,6 +3704,7 @@ impl Client {
             after: axum::body::Bytes::new(),
             sent: std::sync::Arc::clone(&sent),
         };
+        let proxies = Proxies::from_env();
         let (client, request) = match upload.kind {
             UPLOAD_DIRECT => {
                 let boundary = uuid::Uuid::new_v4().simple().to_string();
@@ -3639,7 +3716,7 @@ impl Client {
                 )
                 .into();
                 body.after = format!("\r\n--{boundary}--\r\n").into();
-                self.upload_client(Some(self.default_headers()))?
+                self.upload_client(&proxies, Some(self.default_headers()))?
                     .post(self.api_url(&cipher_path(
                         id,
                         &["attachment", &upload.attachment_id],
@@ -3656,11 +3733,25 @@ impl Client {
                 if size > limit {
                     return Err(Error::UploadTooLarge { limit });
                 }
-                let at_server = url::Url::parse(&self.base_url)
-                    .is_ok_and(|server| server.origin() == url.origin());
-                self.upload_client(
-                    at_server.then(|| self.extra_headers.clone()),
-                )?
+                let server = url::Url::parse(&self.base_url)
+                    .map_err(|source| Error::InvalidUrl { source })?;
+                if server.origin() == url.origin() {
+                    self.upload_client(
+                        &proxies,
+                        Some(self.extra_headers.clone()),
+                    )?
+                } else {
+                    self.upload_client_builder(&proxies, None)?
+                        .dns_resolver(std::sync::Arc::new(StorageLookup {
+                            server,
+                            url: url.clone(),
+                            ipv4_first: proxies.want_ipv4(),
+                        }))
+                        .build()
+                        .map_err(|source| Error::CreateReqwestClient {
+                            source,
+                        })?
+                }
                 .put(url)
                 .header("x-ms-blob-type", "BlockBlob")
             }
@@ -3677,17 +3768,16 @@ impl Client {
         let request = request.map_err(|source| Error::AttachmentUpload {
             source: source.without_url(),
         })?;
-        let proxies =
-            hyper_util::client::proxy::matcher::Matcher::from_system();
+        let proxied = proxies.to(request.url())?.is_some();
         if let Ok(mut sent) = sent.lock() {
-            sent.answer_within = answer_within(
-                size,
-                proxy_to(&proxies, request.url()).is_some(),
-            );
+            sent.answer_within = answer_within(size, proxied);
         }
         let azure = upload.kind == UPLOAD_AZURE;
         let answer = async {
             let res = client.execute(request).await.map_err(|source| {
+                if let Some(reason) = StorageRefused::of(&source) {
+                    return Error::UploadAddress { reason };
+                }
                 Error::AttachmentUpload {
                     source: source.without_url(),
                 }
@@ -3743,13 +3833,25 @@ impl Client {
         Ok(url)
     }
 
-    // With the headers, and the client certificate, only for requests to
-    // the server.
     fn upload_client(
         &self,
+        proxies: &Proxies,
         headers: Option<axum::http::HeaderMap>,
     ) -> Result<reqwest::Client> {
+        self.upload_client_builder(proxies, headers)?
+            .build()
+            .map_err(|source| Error::CreateReqwestClient { source })
+    }
+
+    // With the headers, and the client certificate, only for requests to
+    // the server.
+    fn upload_client_builder(
+        &self,
+        proxies: &Proxies,
+        headers: Option<axum::http::HeaderMap>,
+    ) -> Result<reqwest::ClientBuilder> {
         let mut builder = reqwest::Client::builder()
+            .proxies(proxies)
             .user_agent(Self::user_agent())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT);
@@ -3771,9 +3873,7 @@ impl Client {
                 builder = builder.identity(Self::client_identity(&buf)?);
             }
         }
-        builder
-            .build()
-            .map_err(|source| Error::CreateReqwestClient { source })
+        Ok(builder)
     }
 
     // The attachments of a cipher as the server has them now: their ids and
@@ -4084,11 +4184,14 @@ fn sso_callback(
         return SsoCallback::Stray;
     }
     if let Some(error) = params.get("error") {
-        let description = params
-            .get("error_description")
-            .map_or_else(String::new, |description| {
-                format!(": {description}")
-            });
+        // whatever the browser was sent here with
+        let error = crate::refusal::one_line(error);
+        let description = params.get("error_description").map_or_else(
+            String::new,
+            |description| {
+                format!(": {}", crate::refusal::one_line(description))
+            },
+        );
         return SsoCallback::Failed(Error::FailedToProcessSSOCallback {
             msg: format!("the SSO login failed with {error}{description}"),
         });
@@ -4311,6 +4414,18 @@ async fn while_moving(
     }
 }
 
+// Whether a redirect stays on the server it comes from: at the same scheme,
+// host and port, or from http to https on the same host, each at its usual
+// port.
+fn same_server(from: &url::Url, to: &url::Url) -> bool {
+    from.origin() == to.origin()
+        || (from.scheme() == "http"
+            && to.scheme() == "https"
+            && from.host() == to.host()
+            && from.port().is_none()
+            && to.port().is_none())
+}
+
 // Whether an icon may come from this address outside the server: an https
 // one whose host isn't this computer or an address of a private network.
 // A name can still resolve to such an address, but the server chose to send
@@ -4325,10 +4440,9 @@ fn icon_redirect_allowed(url: &url::Url) -> bool {
 // nor from a link-local one, where clouds keep the secrets of their machines.
 //
 // A server is often reached by a name of the network that it is in, so
-// `resolve` says where its own name leads. The name in a link isn't looked
-// up, and can lead to such an address: that tells the server nothing, as the
-// request carries nothing of the account, and what answers stays here unless
-// it is the attachment.
+// `resolve` says where its own name leads. Where the name in a link leads is
+// for StorageLookup, which looks it up for the connection itself: the answer
+// could be another one by then.
 fn storage_allowed(
     server: &url::Url,
     url: &url::Url,
@@ -4352,47 +4466,159 @@ fn storage_allowed(
     {
         return Ok(());
     }
-    // the addresses of the server
-    let addresses = match server.host() {
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(ip.into()),
+        Some(url::Host::Ipv6(ip)) => Some(ip.into()),
+        _ => None,
+    };
+    if there.is_some_and(|there| {
+        server_near(server, &server_addresses(server, resolve), there, ip)
+    }) {
+        return Ok(());
+    }
+    Err(not_near(server, &format!("at {},", host(url))))
+}
+
+// The addresses that the server has, or that its name leads to.
+fn server_addresses(
+    server: &url::Url,
+    resolve: impl FnOnce(&url::Url) -> Vec<std::net::IpAddr>,
+) -> Vec<std::net::IpAddr> {
+    match server.host() {
         Some(url::Host::Ipv4(ip)) => vec![ip.into()],
         Some(url::Host::Ipv6(ip)) => vec![ip.into()],
         _ => resolve(server),
-    };
-    let ip = match url.host() {
-        Some(url::Host::Ipv4(ip)) => Some(ip.into()),
-        Some(url::Host::Ipv6(ip)) => Some(ip.to_canonical()),
-        _ => None,
-    };
-    let near = |server| match there {
-        Some(Place::Loopback) => server == Place::Loopback,
-        Some(Place::Private) => server != Place::Public,
-        _ => false,
-    };
-    if place(server).into_iter().any(near)
-        || addresses.iter().any(|address| {
-            Some(address.to_canonical()) == ip || near(place_of(*address))
-        })
-    {
-        return Ok(());
     }
-    Err(format!(
-        "at {}, an address of this computer or a local network, where the \
+}
+
+// Whether the server is where something else is that isn't public: at the
+// same address, or also on this computer or a private network.
+fn server_near(
+    server: &url::Url,
+    addresses: &[std::net::IpAddr],
+    there: Place,
+    ip: Option<std::net::IpAddr>,
+) -> bool {
+    let near = |server| match there {
+        Place::Loopback => server == Place::Loopback,
+        Place::Private => server != Place::Public,
+        Place::LinkLocal | Place::Public => false,
+    };
+    place(server).into_iter().any(near)
+        || addresses.iter().any(|address| {
+            Some(address.to_canonical()) == ip.map(|ip| ip.to_canonical())
+                || near(place_of(*address))
+        })
+}
+
+fn not_near(server: &url::Url, at: &str) -> String {
+    format!(
+        "{at} an address of this computer or a local network, where the \
          server, {}, isn't; a Vaultwarden does when its DOMAIN isn't set to \
          the address that rbw reaches it at",
-        url.host_str().unwrap_or("no host"),
-        server.host_str().unwrap_or("no host"),
-    ))
+        host(server),
+    )
 }
+
+fn host(url: &url::Url) -> &str {
+    url.host_str().unwrap_or("no host")
+}
+
+// Looks up the name in a link to the contents of an attachment, for the
+// connection to it. It leaves out the addresses that storage_allowed refuses
+// in a link: those of this computer, its network or its cloud, unless the
+// server is there too. The names of proxies, which can well be there, are
+// looked up as they are. A proxy that looks up names itself gets the name
+// instead, and no such check.
+struct StorageLookup {
+    server: url::Url,
+    url: url::Url,
+    ipv4_first: bool,
+}
+
+impl reqwest::dns::Resolve for StorageLookup {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let server = self.server.clone();
+        let url = self.url.clone();
+        let ipv4_first = self.ipv4_first;
+        Box::pin(async move {
+            let mut addresses =
+                crate::proxy::look_up(name.as_str(), ipv4_first).await?;
+            if url.host_str() == Some(name.as_str())
+                && url.host() != server.host()
+            {
+                addresses = tokio::task::spawn_blocking(move || {
+                    storage_addresses(&server, &url, addresses, resolve)
+                })
+                .await??;
+            }
+            let addresses: reqwest::dns::Addrs =
+                Box::new(addresses.into_iter());
+            Ok(addresses)
+        })
+    }
+}
+
+// Those of the addresses that the name in the link leads to that rbw may
+// connect to, or an error if there are none.
+fn storage_addresses(
+    server: &url::Url,
+    url: &url::Url,
+    mut addresses: Vec<std::net::SocketAddr>,
+    resolve: impl FnOnce(&url::Url) -> Vec<std::net::IpAddr>,
+) -> std::result::Result<Vec<std::net::SocketAddr>, StorageRefused> {
+    let public = |ip: std::net::IpAddr| place_of(ip) == Place::Public;
+    // most storage is public, whatever the server is
+    if addresses.iter().all(|address| public(address.ip())) {
+        return Ok(addresses);
+    }
+    let servers = server_addresses(server, resolve);
+    addresses.retain(|address| {
+        let ip = address.ip();
+        public(ip) || server_near(server, &servers, place_of(ip), Some(ip))
+    });
+    if addresses.is_empty() {
+        return Err(StorageRefused(not_near(
+            server,
+            &format!("at {}, whose name leads to", host(url)),
+        )));
+    }
+    Ok(addresses)
+}
+
+// Why StorageLookup gives no address.
+#[derive(Debug)]
+struct StorageRefused(String);
+
+impl StorageRefused {
+    // The reason that is behind the error of a request, if it is this.
+    fn of(error: &reqwest::Error) -> Option<String> {
+        let mut error: Option<&(dyn std::error::Error + 'static)> =
+            Some(error);
+        while let Some(cause) = error {
+            if let Some(Self(reason)) = cause.downcast_ref() {
+                return Some(reason.clone());
+            }
+            error = cause.source();
+        }
+        None
+    }
+}
+
+impl std::fmt::Display for StorageRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StorageRefused {}
 
 // The addresses that the name of the server leads to, none if it can't be
 // looked up or if a proxy looks it up instead of rbw. The DNS server isn't
 // to learn the name then, and what it leads to here says nothing of the
 // proxy's network.
 fn resolve(server: &url::Url) -> Vec<std::net::IpAddr> {
-    if !looked_up_here(
-        &hyper_util::client::proxy::matcher::Matcher::from_system(),
-        server,
-    ) {
+    if !looked_up_here(&Proxies::from_env(), server) {
         return vec![];
     }
     server
@@ -4405,22 +4631,12 @@ fn resolve(server: &url::Url) -> Vec<std::net::IpAddr> {
 
 // Whether requests to this address have its name looked up on this computer:
 // without a proxy, and for one that only takes addresses.
-fn looked_up_here(
-    proxies: &hyper_util::client::proxy::matcher::Matcher,
-    url: &url::Url,
-) -> bool {
-    proxy_to(proxies, url).is_none_or(|proxy| {
-        matches!(proxy.uri().scheme_str(), Some("socks4" | "socks5"))
+fn looked_up_here(proxies: &Proxies, url: &url::Url) -> bool {
+    proxies.to(url).is_ok_and(|proxy| {
+        proxy.is_none_or(|proxy| {
+            matches!(proxy.uri().scheme_str(), Some("socks4" | "socks5"))
+        })
     })
-}
-
-// The proxy that requests to this address go through. `proxies` are those
-// that reqwest finds by itself, in the same way.
-fn proxy_to(
-    proxies: &hyper_util::client::proxy::matcher::Matcher,
-    url: &url::Url,
-) -> Option<hyper_util::client::proxy::matcher::Intercept> {
-    proxies.intercept(&url.as_str().parse().ok()?)
 }
 
 // How long the answer to an upload of this size can take once all of it is
@@ -4918,6 +5134,78 @@ mod tests {
     }
 
     #[test]
+    fn a_redirect_takes_no_headers_or_certificate_to_another_server() {
+        let (elsewhere, elsewhere_heads) =
+            mock_icons(vec![("/end", 200, String::new(), b"")]);
+        let (url, _heads) = mock_icons(vec![
+            ("/here", 302, "/end".into(), b""),
+            ("/end", 200, String::new(), b""),
+            // the same host, at another port
+            ("/away", 302, format!("{elsewhere}/end"), b""),
+        ]);
+        let cert = std::path::Path::new("/cert.pem");
+        let none = axum::http::HeaderMap::new;
+        for (cert, headers, receives) in [
+            (None, none(), None),
+            (None, cloudflare_headers(), Some("the extra_headers")),
+            (
+                Some(cert),
+                none(),
+                Some("the certificate of client_cert_path"),
+            ),
+            (
+                Some(cert),
+                cloudflare_headers(),
+                Some("the extra_headers and"),
+            ),
+        ] {
+            let client = Client::new(&url, &url, &url, cert, headers);
+            let http = reqwest::blocking::Client::builder()
+                .redirect(client.redirect_policy())
+                .no_proxy()
+                .build()
+                .unwrap();
+            let get = |path| http.get(format!("{url}{path}")).send();
+            assert!(get("/here").unwrap().status().is_success());
+            let Some(receives) = receives else {
+                assert!(get("/away").unwrap().status().is_success());
+                elsewhere_heads.recv().unwrap();
+                continue;
+            };
+            let error = anyhow::Error::new(get("/away").unwrap_err());
+            assert!(
+                format!("{error:#}")
+                    .contains(&format!("would receive {receives}")),
+                "{error:#}"
+            );
+            assert!(elsewhere_heads.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn a_redirect_stays_on_the_server_or_adds_tls_to_it() {
+        for (from, to, same) in [
+            ("https://v.example/a", "https://v.example/b", true),
+            ("https://v.example", "https://v.example:443", true),
+            ("http://v.example", "https://v.example", true),
+            ("http://v.example:80", "https://v.example:443", true),
+            ("https://v.example", "http://v.example", false),
+            ("https://v.example", "https://v.example:8443", false),
+            ("http://v.example", "https://v.example:8443", false),
+            ("http://v.example:8080", "https://v.example", false),
+            ("https://v.example", "https://w.v.example", false),
+            ("http://v.example", "https://w.example", false),
+        ] {
+            let url = |url| url::Url::parse(url).unwrap();
+            assert_eq!(
+                same_server(&url(from), &url(to)),
+                same,
+                "{from} {to}"
+            );
+        }
+    }
+
+    #[test]
     fn a_sync_keeps_the_keys_of_the_items_it_leaves_out() {
         let sync: SyncRes = serde_json::from_value(json!({
             "profile": {
@@ -4944,6 +5232,40 @@ mod tests {
             key: key.to_string(),
         };
         assert_eq!(left_out_keys, [key(None, "2.b"), key(Some("o"), "2.c")]);
+    }
+
+    #[test]
+    fn a_sync_tells_which_items_are_of_a_type_rbw_doesnt_know() {
+        let sync: SyncRes = serde_json::from_value(json!({
+            "profile": {
+                "id": "u", "key": "2.k", "privateKey": "2.p",
+                "organizations": [],
+            },
+            "folders": [],
+            "ciphers": [
+                {"id": "note", "name": "2.n", "reprompt": 0, "type": 2,
+                 "secureNote": {"type": 0}},
+                {"id": "passport", "name": "2.n", "reprompt": 1, "type": 8},
+                {"id": "trash", "name": "2.n", "reprompt": 0, "type": 8,
+                 "deletedDate": "2026-12-22"},
+                {"id": "archived", "name": "2.n", "reprompt": 0, "type": 8,
+                 "archivedDate": "2026-12-22"},
+                {"id": "empty", "name": "2.n", "reprompt": 0},
+            ],
+        }))
+        .unwrap();
+        let (entries, _) = sync.entries(&std::collections::HashMap::new());
+        let item = |id: &str, ty| crate::db::UnknownItem {
+            id: id.to_string(),
+            ty,
+        };
+        let unknown = sync.unknown_items(&entries);
+        assert_eq!(unknown, [item("passport", Some(8)), item("empty", None)]);
+        // the local copy has the id and the type, and nothing else
+        assert_eq!(
+            serde_json::to_value(&unknown[0]).unwrap(),
+            json!({"id": "passport", "type": 8})
+        );
     }
 
     #[test]
@@ -5843,9 +6165,86 @@ mod tests {
         }
         assert!(allowed("https://localhost", "https://192.168.1.6/f"));
         assert!(!allowed("https://localhost", "http://localhost/f"));
-        // names aren't looked up for a link
+        // where a name leads is StorageLookup's to say
         assert!(allowed("http://vault.lan", "http://vault.lan:9000/f"));
         assert!(allowed("http://vault.lan", "http://minio.lan/f"));
+    }
+
+    #[test]
+    fn a_name_may_lead_a_file_to_where_an_address_may() {
+        let url = |url| url::Url::parse(url).unwrap();
+        for (server, servers, at, left) in [
+            // the storage of a cloud provider
+            (
+                "https://v.example",
+                "1.1.1.1",
+                "8.8.8.8 9.9.9.9",
+                "8.8.8.8 9.9.9.9",
+            ),
+            // what a server on the internet has no business with
+            ("https://v.example", "1.1.1.1", "127.0.0.1 ::1", ""),
+            ("https://v.example", "1.1.1.1", "192.168.1.1", ""),
+            ("https://v.example", "1.1.1.1", "169.254.169.254", ""),
+            (
+                "https://v.example",
+                "1.1.1.1",
+                "::ffff:10.0.0.1 fd00::1",
+                "",
+            ),
+            (
+                "https://v.example",
+                "1.1.1.1",
+                "10.0.0.1 8.8.8.8",
+                "8.8.8.8",
+            ),
+            // nothing is known of a server that a proxy looks up
+            ("https://v.example", "", "192.168.1.1", ""),
+            // a server on the network, by its address or its name
+            ("https://10.0.0.5", "", "10.0.0.6", "10.0.0.6"),
+            ("https://v.example", "10.0.0.5", "10.0.0.6", "10.0.0.6"),
+            ("https://v.example", "10.0.0.5", "127.0.0.1", ""),
+            ("https://v.example", "10.0.0.5", "169.254.169.254", ""),
+            // and on this computer
+            (
+                "http://localhost",
+                "127.0.0.1",
+                "::1 10.0.0.6",
+                "::1 10.0.0.6",
+            ),
+            // at the same address, whichever it is
+            ("https://v.example", "fe80::1", "fe80::1 fe80::2", "fe80::1"),
+        ] {
+            let ips = |ips: &str| -> Vec<std::net::IpAddr> {
+                ips.split_whitespace()
+                    .map(|ip| ip.parse().unwrap())
+                    .collect()
+            };
+            let found = storage_addresses(
+                &url(server),
+                &url("https://files.example/f?sig=secret"),
+                ips(at).into_iter().map(|ip| (ip, 0).into()).collect(),
+                |_| ips(servers),
+            );
+            match found {
+                Ok(found) => {
+                    let found: Vec<_> =
+                        found.iter().map(std::net::SocketAddr::ip).collect();
+                    assert_eq!(found, ips(left), "{server} {servers} {at}");
+                }
+                Err(StorageRefused(reason)) => {
+                    assert_eq!(left, "", "{server} {servers} {at}");
+                    assert!(
+                        reason.starts_with(
+                            "at files.example, whose name leads to an \
+                             address of this computer or a local network, \
+                             where the server, v.example, isn't"
+                        ),
+                        "{reason}"
+                    );
+                    assert!(!reason.contains("secret"), "{reason}");
+                }
+            }
+        }
     }
 
     // as a Vaultwarden that is reached by a name of the network, with its
@@ -5898,8 +6297,6 @@ mod tests {
 
     #[test]
     fn a_proxy_looks_up_the_servers_name_itself() {
-        use hyper_util::client::proxy::matcher::Matcher;
-
         for (proxy, here) in [
             ("", true),
             ("socks5://127.0.0.1:1080", true),
@@ -5909,10 +6306,16 @@ mod tests {
             ("http://127.0.0.1:3128", false),
             ("https://127.0.0.1:3128", false),
             ("127.0.0.1:3128", false),
-            // ignored, as reqwest does
+            // SOCKS4
             ("socks://127.0.0.1:1080", true),
+            // no request goes out
+            ("nonsense://127.0.0.1:1080", false),
         ] {
-            let proxies = Matcher::builder().all(proxy).no("nas.lan").build();
+            let proxies = Proxies::read(|name| match name {
+                "ALL_PROXY" => Some(proxy.into()),
+                "NO_PROXY" => Some("nas.lan".into()),
+                _ => None,
+            });
             for scheme in ["http", "https"] {
                 let looked_up = |host| {
                     let url = format!("{scheme}://{host}:8080/vault");
@@ -7375,6 +7778,11 @@ mod tests {
             (
                 "error=access_denied&error_description=Denied&state=st4te",
                 "the SSO login failed with access_denied: Denied",
+            ),
+            // the address can be anyone's words
+            (
+                "error=a%0Ab%1B%5B2J&error_description=x%0D%0Ay%07&state=st4te",
+                "the SSO login failed with a b?[2J: x y?",
             ),
             ("state=st4te", "the browser came back without a code"),
         ] {

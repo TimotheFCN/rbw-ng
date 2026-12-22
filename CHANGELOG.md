@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-12-22
+
 ### Added
 
 * SOCKS5 proxies: `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` can name one,
@@ -30,6 +32,12 @@
   `attachments` (`id`, `fileName`, `size` and `sizeName`), and every entry
   that `rbw item` prints has `hasAttachments`. Both are empty or `false` for
   a local vault from an earlier version until its next sync.
+* `rbw item list --with-left-out` prints an object, `{"items":[…],
+  "leftOut":[…]}`, so that a program can tell when the list is incomplete:
+  `leftOut` has the id, the type and an error code of each entry that rbw
+  can't read or whose type it doesn't know, such as passports. A damaged
+  entry is there too, rather than fail the whole list. Without the option,
+  nothing changes.
 
 ### Changed
 
@@ -42,6 +50,14 @@
   error's code or the exit status. The server's text is kept to one line of at most
   500 characters, with control characters replaced and without what looks
   like a token, key or encrypted value.
+* When `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` names a proxy that rbw
+  can't use, requests to the servers it is for now fail with an error that
+  names the variable. rbw ignored such a value before, and connected directly.
+  Set the variable to nothing, or list the server in `NO_PROXY`, to connect
+  without a proxy.
+* Capitals and surrounding spaces in these variables, such as `SOCKS5H://`,
+  no longer make rbw ignore them, and `socks://`, which GNOME sets, now names
+  a SOCKS4 proxy, as it does for curl.
 
 ### Fixed
 
@@ -54,18 +70,37 @@
   names the attachment that can't be opened anymore, or says that rbw can't
   tell.
 * A program could have the agent encrypt values with the own key of an entry
-  that asks for the master password again, without that password. The agent
-  now wants the entry to have been opened since the vault was unlocked. The
-  first edit after the update makes it sync once.
+  that asks for the master password again, without that password, and, on an
+  account with Bitwarden's newer encryption, by editing the local copy of the
+  vault, have it seal a whole item with that key. The agent now wants the
+  entry to have been opened since the vault was unlocked. The first edit
+  after the update makes it sync once.
 * When a login or a token refresh failed in a way rbw doesn't know, the
   agent's log quoted the server's whole response, which could hold control
   characters and tokens. It now has only the server's message, made safe in
   the same way. So are the server's messages about a wrong password or code,
   which prompts show.
+* The error of an SSO login that the identity provider ended quoted the
+  address that the browser came back with as it was. It is now made safe in
+  the same way.
 * `rbw purge` during a sync could leave a temporary copy of the vault file
   in the cache folder, with the login's tokens and the encrypted entries,
   which nothing removed later. It now removes such copies, also ones left
   by an earlier purge or crash.
+* `rbw purge` and `rbw purge --all` stopped at the first thing they couldn't
+  remove, and left the rest: when the agent didn't stop, for example, the
+  local vault and the session stayed. They now remove everything they can,
+  and then fail with what is left.
+* A server, or whoever answered in its place, could fill the computer's
+  memory with an answer that never ended. rbw now reads at most 512 MiB of
+  one, unpacked, which is room for a vault of over 100,000 entries, and
+  says so when there is more.
+* With `client_cert_path` set, a redirect of the server's to another one took
+  the client certificate there, if that one asked for it. And with
+  `extra_headers` set, these went along to another port of the same host, or
+  from `https` to `http`. With either set, rbw now follows only redirects
+  within the same scheme, host and port, and from `http` to `https` at the
+  usual ports.
 * The agent's connection to the server's notifications ignored
   `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`, so behind a
   proxy, changes made elsewhere only showed up at the next periodic sync.
@@ -82,6 +117,21 @@
 * A new device verification code that bitwarden.com refused was called an
   incorrect two-step login code. The error now says that it is incorrect or
   older than 5 minutes, when these codes expire, and how to get a new one.
+* When the sync right after a login failed, because the connection dropped for
+  example, logging in again failed with `not logged in` until `rbw sync` had
+  worked once. `rbw login` now syncs again instead.
+* A name, username or folder with a line break or a tab in it could make a
+  line or a column of its own in `rbw list` and `rbw search` when a program
+  read them, though not on a terminal. Another member of an organization
+  could name an entry so that a script took part of the name for another
+  entry. Line breaks and tabs in a field are now printed as `?` in a pipe
+  too; the other characters stay as they are there. The same goes for
+  `--list-fields`, `--list-editable-fields`, `rbw get --field uris` and
+  `--field address`, `rbw history` and `rbw profiles`. In `rbw history`, a
+  line break or a tab in an old password is now `?` on a terminal too, where
+  the rest of the password took lines of its own before; `rbw get --raw` has
+  the exact password. JSON output and single values, such as a password or a
+  note, are exact as before.
 
 ## [1.22.1] - 2026-12-20
 

@@ -617,6 +617,9 @@ async fn socks4a_and_socks4_proxies_work_too() {
     for (scheme, host, asked) in [
         ("socks4a", "vault.invalid", "name vault.invalid 80"),
         ("socks4", "127.0.0.1", "127.0.0.1 80"),
+        // as GNOME writes it; it can only be given an IPv4 address
+        ("socks", "localhost", "127.0.0.1 80"),
+        ("  SOCKS4A", "vault.invalid", "name vault.invalid 80"),
     ] {
         let server = Server::start(false).await;
         let proxy = Proxy::start(&server, false).await;
@@ -632,6 +635,32 @@ async fn socks4a_and_socks4_proxies_work_too() {
         assert_all_succeeded(&output);
         assert_eq!(proxy.asked(), [asked; 3]);
     }
+}
+
+#[tokio::test]
+async fn nothing_goes_around_a_proxy_that_cant_be_used() {
+    let server = Server::start(false).await;
+    let base_url = format!("http://localhost:{}", server.port);
+    let value = format!("socks6://{USER}:{PASSWORD}@127.0.0.1:1080");
+    let output = run_requests(&base_url, &[("ALL_PROXY", &value)]).await;
+    for kind in ["websocket", "prelogin", "icon"] {
+        assert!(
+            output.lines().any(|line| {
+                line.starts_with(&format!("{kind}: ALL_PROXY doesn't"))
+            }),
+            "{output}"
+        );
+    }
+    assert!(server.heads.lock().unwrap().is_empty());
+
+    // for a server that it is for
+    let output = run_requests(
+        &base_url,
+        &[("ALL_PROXY", &value), ("NO_PROXY", "localhost")],
+    )
+    .await;
+    assert_all_succeeded(&output);
+    assert_eq!(server.heads.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

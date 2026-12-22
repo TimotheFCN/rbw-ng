@@ -339,6 +339,22 @@ def old_cipher_format(rbw, quiet, server, email, password):
           result.stderr.count("left out 2 entries") == 1
           and old_id in result.stderr and closed in result.stderr
           and result.stderr.count("rotate your account encryption key") == 1, result.stderr)
+    too_old = lambda entry_id, ty: {"id": entry_id, "type": ty, "code": "unsupported"}
+    for options in ((), ("--secrets",), ("--type", "login"), ("--type", "note", "--secrets"),
+                    ("--type", "card")):
+        ty = options[1] if "--type" in options else None
+        expected = [left for left, name in ((too_old(old_id, 2), "note"),
+                                            (too_old(closed, 1), "login"))
+                    if ty in (None, name)]
+        result = rbw.run("item", "list", "--with-left-out", *options, env=quiet)
+        listed = json.loads(result.stdout)
+        check(" ".join(("item list --with-left-out", *options, "says what is left out")),
+              set(listed) == {"items", "leftOut"}
+              and listed["items"] == rbw.json("item", "list", *options, env=quiet)
+              and by_id(listed["leftOut"]) == by_id(expected),
+              str(listed["leftOut"]))
+        check("without a warning", result.stderr == "", result.stderr)
+    damaged_entries(rbw, quiet, seal, create, too_old(old_id, 2), too_old(closed, 1), call)
     listed = [item["id"] for item in rbw.json("item", "list", "--secrets", env=quiet)]
     check("item list --secrets leaves out a closed entry with a value too old",
           closed not in listed and enterprise in listed, str(listed))
@@ -360,6 +376,12 @@ def old_cipher_format(rbw, quiet, server, email, password):
     rbw.run("sync", env=quiet)
     check("and removes nothing",
           rbw.json("item", "get", enterprise, env=quiet)["name"] == "Gitea Enterprise")
+    call(f"/api/ciphers/{old_id}/archive", method="PUT")
+    call(f"/api/ciphers/{closed}/delete", method="PUT")
+    rbw.run("sync", env=quiet)
+    listed = rbw.json("item", "list", "--with-left-out", env=quiet)
+    check("archived entries and those in the trash aren't left out, and leftOut is still there",
+          listed["leftOut"] == [] and len(listed["items"]) > 0, str(listed["leftOut"]))
     for cipher in (old_id, closed, enterprise):
         call(f"/api/ciphers/{cipher}", method="DELETE")
 
@@ -387,6 +409,43 @@ def old_cipher_format(rbw, quiet, server, email, password):
         for gone in (folder, work):
             call(f"/api/folders/{gone}", method="DELETE")
         rbw.run("sync", env=quiet)
+
+
+def by_id(entries):
+    return sorted(entries, key=lambda entry: entry["id"])
+
+
+def damaged_entries(rbw, quiet, seal, create, old, closed, call):
+    """A value or an entry key under another key fails item list, after the
+    warning about the entries it leaves out. With --with-left-out, only the
+    entry is missing."""
+    from_elsewhere = lambda text: encrypt(secrets.token_bytes(32), secrets.token_bytes(32), text)
+    before = rbw.json("item", "list", env=quiet)
+    damaged = lambda entry_id, ty: {"id": entry_id, "type": ty, "code": "other"}
+    name = damaged(create(type=2, name=from_elsewhere(b"x"), secureNote={"type": 0}), 2)
+    key = damaged(create(type=1, name=seal("x"), key=from_elsewhere(bytes(64)),
+                         login={"username": seal("x")}), 1)
+    secret = damaged(create(type=2, name=seal("Damaged note"), notes=from_elsewhere(b"x"),
+                            secureNote={"type": 0}), 2)
+    rbw.run("sync", env=quiet)
+    result = rbw.run("item", "list", env={**quiet, "RBW_ERROR_FORMAT": "json"}, check=False)
+    lines = result.stderr.splitlines()
+    check("a damaged entry fails item list", result.returncode == 1 and result.stdout == ""
+          and json.loads(lines[-1])["code"] == "other", str(result))
+    for options, expected in (((), [old, closed, name, key]),
+                              (("--secrets",), [old, closed, name, key, secret]),
+                              (("--type", "note"), [old, name])):
+        result = rbw.run("item", "list", "--with-left-out", *options, env=quiet)
+        listed = json.loads(result.stdout)
+        check(" ".join(("but not item list --with-left-out", *options)),
+              by_id(listed["leftOut"]) == by_id(expected)
+              and result.stderr == "", str(listed["leftOut"]) + result.stderr)
+        if not options:
+            check("which has all the others", [item for item in listed["items"]
+                                               if item["id"] != secret["id"]] == before)
+    for entry in (name, key, secret):
+        call(f"/api/ciphers/{entry['id']}", method="DELETE")
+    rbw.run("sync", env=quiet)
 
 
 def ambiguous_names(rbw, quiet):
@@ -1270,6 +1329,16 @@ def v2_seal_over(rbw, before, entry_id, bank_id):
     answer = seal_over({**current, "blob": local_entry(db, bank_id)["blob"]})
     check("nor over another entry's sealed item, which reprompt keeps closed",
           answer.get("code") == {"code": "reprompt_required"}, str(answer))
+    # what the caller writes would be sealed with the closed entry's key
+    bank = local_entry(db, bank_id)
+    answer = seal_over({**current, "key": bank["key"]})
+    check("nor with the key of such an entry",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
+    unsealed = next(entry for entry in db["entries"] if not entry.get("blob")
+                    and not entry["org_id"] and not entry["master_password_reprompt"])
+    answer = seal_over({**unsealed, "id": entry_id, "key": bank["key"]})
+    check("nor when the entry isn't sealed yet",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
 
 
 def untrusted_local_copies(rbw, quiet, password, before, entry_id):
@@ -1415,6 +1484,7 @@ def read_commands(rbw, quiet, server, email, password):
     created = archived_entries(rbw, quiet, call, seal, create)
     created += undecryptable_values(rbw, quiet, seal, create)
     created += custom_fields(rbw, quiet, seal, create)
+    created += faked_lines(rbw, quiet, seal, create)
     created += with_totp(rbw, quiet, call, seal, create)
     for cipher in created:
         rbw.run("item", "delete", cipher, env=quiet)
@@ -1593,6 +1663,53 @@ def custom_fields(rbw, quiet, seal, create):
     check("get --list-fields lists them",
           get("Read note", "--list-fields") == "notes\npin\nsecret\nenabled\n")
     return [note, card, login]
+
+
+def faked_lines(rbw, quiet, seal, create):
+    """A field can't make a line or a column of its own in the output with
+    a line for each record, and single values stay exact in a pipe."""
+    name = "Read fake\nBank\tmallory\r\x85\u2028\x1b[2Kend"
+    shown = "Read fake?Bank?mallory???\x1b[2Kend"
+    password = "one\ntwo\tthree\r\n"
+    fake = create(name, notes=seal("a\n\tb"), fields=[
+        {"type": 0, "name": seal("pin\npassword"), "value": seal("12\n\t34")}],
+        login={"username": seal("me\tyou\nthem"), "password": seal(password),
+               "uris": [{"uri": seal("https://a.example\nhttps://b.example"), "match": None},
+                        {"uri": seal("https://c.example"), "match": None}]},
+        passwordHistory=[{"lastUsedDate": "2026-01-02T03:04:05.000Z",
+                          "password": seal("old\n2026-02-03T00:00:00Z: fake")}])
+    rbw.run("sync", env=quiet)
+    # bytes, as reading text would turn CR into LF
+    out = lambda *args: rbw.run(*args, env=quiet, text=False).stdout.decode()
+    line = f"{fake}\t{shown}\tme?you?them\n"
+    raw = json.loads(out("list", "--raw"))
+    listed = out("list", "--fields", "id,name,user")
+    check("a name can't make a line or a column of list in a pipe",
+          line in listed.splitlines(keepends=True)
+          and [row.split("\t")[0] for row in listed.splitlines()] == [e["id"] for e in raw]
+          and all(row.count("\t") == 2 for row in listed.splitlines()), listed)
+    found = out("search", "Read fake", "--fields", "id,name,user")
+    check("nor of search", found == line, repr(found))
+    check("list --raw has the name as it is",
+          name in [entry["name"] for entry in raw], str(raw))
+    fields = out("get", fake, "--list-fields")
+    check("a field's name can't make a line of --list-fields",
+          "pin?password\n" in fields and fields.count("password") == 2, repr(fields))
+    fields = out("get", fake, "--list-editable-fields")
+    check("nor of --list-editable-fields", "pin?password\n" in fields, repr(fields))
+    uris = rbw.run("get", fake, "--field", "uris", env=quiet)
+    check("an address can't make a line among the others, and a note says so",
+          uris.stdout == "https://a.example?https://b.example\nhttps://c.example\n"
+          and "--raw for the exact value" in uris.stderr, str(uris))
+    history = out("history", fake)
+    check("an old password can't make a line of history",
+          history.endswith(": old?2026-02-03T00:00:00Z: fake\n")
+          and history.count("\n") == 1, repr(history))
+    check("a password, a note and a field are exact in a pipe",
+          out("get", fake) == password + "\n"
+          and out("get", fake, "--field", "notes") == "a\n\tb\n"
+          and out("get", fake, "--field", "pin") == "12\n\t34\n")
+    return [fake]
 
 
 def with_totp(rbw, quiet, call, seal, create):
@@ -2423,7 +2540,8 @@ def attachments(rbw, quiet, server, email, password, user_key, shared_id):
               "item", "attachment", "list", own_id, env=quiet) if a["fileName"] == bad})
     lines = rbw.run("attachment", "list", "Own key files", env=quiet).stdout.split("\n")
     check("nor makes a line of its own in attachment list, not even in a pipe",
-          f"{named['id']}\t{named['size']} Bytes\t../../?]0;x??.bashrc" in lines, str(lines))
+          f"{named['id']}\t{named['size']} Bytes\t../../\x1b]0;x\x07?.bashrc" in lines,
+          str(lines))
 
     # reprompt
     for args in (["item", "attachment", "list", closed_id],
@@ -2753,8 +2871,8 @@ class Middleman:
         self.server = server.rstrip("/")
         # called before the body of a request is read, with its method and
         # path, and after, with the body too: that one returns the status and
-        # the body to answer with, None to ask the server, or an exception
-        # to hang up
+        # the body to answer with, and where to redirect to if anywhere, None
+        # to ask the server, or an exception to hang up
         self.arriving = lambda method, path: None
         self.before = lambda method, path, body: None
         # called with the path and the body of each answer: returns the
@@ -2799,8 +2917,10 @@ class Middleman:
                     status, answer = changed
                 self.reply(status, answer)
 
-            def reply(self, status, answer):
+            def reply(self, status, answer, location=None):
                 self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(answer)))
                 try:
@@ -2822,6 +2942,31 @@ class Middleman:
     def stop(self):
         self.http.shutdown()
         self.http.server_close()
+
+
+def interrupted_login(server, password):
+    """A login whose first sync fails can be finished by logging in again."""
+    if not server.startswith("http://"):
+        return
+    email = f"scripting-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    proxy = Middleman(server)
+    rbw = Rbw(home, proxy.url, email)
+    login = lambda: rbw.error("login", "--password-stdin", stdin=password)["code"]
+    try:
+        proxy.before = lambda method, path, body: (
+            (500, b"") if path.startswith("/api/sync") else None)
+        check("a login fails when its sync does", login() == "server")
+        check("and again, for the same reason", login() == "server")
+        proxy.before = lambda method, path, body: None
+        rbw.run("login", "--password-stdin", stdin=password)
+        check("the next login syncs and unlocks",
+              rbw.json("item", "list", env={"RBW_NONINTERACTIVE": "1"}) == [])
+    finally:
+        rbw.run("stop-agent", check=False)
+        proxy.stop()
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def attachment_failures(server, password):
@@ -4179,7 +4324,13 @@ def scenario(server, password):
                  for name in files if name.endswith(f":{email}.json")]
         for path in saved:
             shutil.copy(path, f"{path}.1.0.tmp")
-        rbw.run("purge")
+        # one that can't be removed, as a folder isn't by a purge
+        stays = f"{saved[0]}.2.0.tmp"
+        os.mkdir(stays)
+        error = rbw.error("purge")
+        os.rmdir(stays)
+        check("a purge that something keeps from removing the vault says so",
+              "failed to remove" in error["message"], str(error))
         check("purge leaves no copy of the vault",
               len(saved) == 1
               and not any(email in name for _, _, files in os.walk(home) for name in files))
@@ -4428,6 +4579,21 @@ def scenario_v2(server, password):
               {"Sealed login", "Keyless note", "Bank", "Deploy key", "Old login",
                "Account key login", "Family router"} <= set(listed), str(sorted(listed)))
         check("an item of a type rbw-ng doesn't show is left out", "Passport" not in listed)
+        with_left_out = rbw.json("item", "list", "--with-left-out", env=quiet)
+        check("and --with-left-out says so", with_left_out["leftOut"] == [
+                  {"id": ids["Passport"], "type": 8, "code": "unsupported"}]
+              and with_left_out["items"] == rbw.json("item", "list", env=quiet),
+              str(with_left_out["leftOut"]))
+        check("but not among the logins", rbw.json(
+            "item", "list", "--type", "login", "--with-left-out", env=quiet)["leftOut"] == [])
+        # as a version before 1.23 leaves the local copy
+        path, db = local_vault(rbw)
+        check("the local copy has them", [item["id"] for item in db.pop("unknown_items")]
+              == [ids["Passport"]])
+        save_local_vault(path, db)
+        check("one from an earlier version syncs, rather than say that nothing is missing",
+              rbw.json("item", "list", "--with-left-out", env=quiet) == with_left_out)
+        v2_unopened(rbw, quiet, call, user_key, ids["Passport"])
         got = rbw.json("item", "get", ids["Sealed login"], env=quiet)
         check("get opens a sealed item",
               got["login"]["password"] == "sealed-password" and got["notes"] == "sealed notes"
@@ -4578,6 +4744,55 @@ def scenario_v2(server, password):
     finally:
         rbw.stop()
         shutil.rmtree(home, ignore_errors=True)
+
+
+def v2_unopened(rbw, quiet, call, user_key, passport_id):
+    """Sealed items that don't open are skipped with a warning, or are in
+    leftOut with item list --with-left-out."""
+    user_id = call("/api/accounts/profile")["id"]
+    before = rbw.json("item", "list", env=quiet)
+
+    def create(ty, type_data, key=user_key, version=1):
+        data = json.loads(sealed_item(key, {"name": "Unopened", "notes": None,
+                                            "typeData": type_data}))
+        return call("/api/ciphers", {
+            "type": ty, "name": None, "encryptedFor": user_id, "key": None,
+            "data": json.dumps({**data, "format_version": version})})["id"]
+
+    note = {"type": "secureNote", "secureNoteType": 0}
+    newer = create(1, {"type": "login", "username": "u"}, version=2)
+    wrong_key = create(2, note, key=Key.new())
+    archived = create(2, note, key=Key.new())
+    call(f"/api/ciphers/{archived}/archive", method="PUT")
+    rbw.run("sync", env=quiet)
+    newer_left_out = {"id": newer, "type": 1, "code": "unsupported"}
+    wrong_left_out = {"id": wrong_key, "type": 2, "code": "other"}
+    result = rbw.run("item", "list", env=quiet)
+    check("sealed items that don't open are left out of item list, with a warning each",
+          json.loads(result.stdout) == before and len(result.stderr.splitlines()) == 3
+          and all(f"skipping the entry {left}: " in result.stderr
+                  for left in (newer, wrong_key, archived)), result.stderr)
+    passport = {"id": passport_id, "type": 8, "code": "unsupported"}
+    for options, expected in (((), [newer_left_out, wrong_left_out, passport]),
+                              (("--secrets",), [newer_left_out, wrong_left_out, passport]),
+                              (("--type", "login"), [newer_left_out]),
+                              (("--type", "note"), [wrong_left_out]),
+                              (("--type", "card"), [])):
+        result = rbw.run("item", "list", "--with-left-out", *options, env=quiet)
+        listed = json.loads(result.stdout)
+        check(" ".join(("and in leftOut, without a warning, with", *(options or ["no option"]))),
+              by_id(listed["leftOut"]) == by_id(expected)
+              and result.stderr == ""
+              and listed["items"] == rbw.json("item", "list", *options, env=quiet),
+              str(listed["leftOut"]) + result.stderr)
+    result = rbw.run("item", "get", wrong_key, env={**quiet, "RBW_ERROR_FORMAT": "json"},
+                     check=False)
+    check("item get of one fails with not_found, after a warning with the reason",
+          json.loads(result.stderr.splitlines()[-1])["code"] == "not_found"
+          and f"skipping the entry {wrong_key}: " in result.stderr, result.stderr)
+    for cipher in (newer, wrong_key, archived):
+        call(f"/api/ciphers/{cipher}", method="DELETE")
+    rbw.run("sync", env=quiet)
 
 
 def v2_unsealed(server, password):
@@ -5784,7 +5999,8 @@ def proxies(server, password):
         for scheme, used in (("http", "http tunnel"), ("socks5h", "socks5h")):
             rbw.stop()
             proxy.used.clear()
-            rbw.env["ALL_PROXY"] = proxy.url(scheme)
+            # in capitals and between spaces, which count for nothing
+            rbw.env["ALL_PROXY"] = f" {scheme.upper()}{proxy.url(scheme)[len(scheme):]} "
             rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
             rbw.run("sync")
             # the agent subscribes in the background, so an edit can come
@@ -5799,10 +6015,60 @@ def proxies(server, password):
               "vault.invalid" in logs and proxy.PASSWORD not in logs
               and b64(f"{proxy.USER}:{proxy.PASSWORD}".encode()) not in logs
               and "access_token=ey" not in logs)
+
+        # a proxy that rbw can't use, for a server that it could reach
+        # without
+        rbw.stop()
+        rbw.run("config", "set", "base_url", server)
+        bad = proxy.url("socks6")
+        rbw.env["ALL_PROXY"] = bad
+
+        def refused_proxy(error):
+            return (error["code"] == "network" and "ALL_PROXY" in error["message"]
+                    and "socks6" not in error["message"]
+                    and proxy.PASSWORD not in error["message"])
+
+        error = rbw.error("login", "--password-stdin", stdin=password)
+        check("a proxy that rbw can't use is an error that names the variable alone",
+              refused_proxy(error), str(error))
+        rbw.stop()
+        rbw.env["NO_PROXY"] = "127.0.0.1,localhost"
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        rbw.run("sync", env=quiet)
+        rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 2, "name": "Not behind a proxy", "notes": "x"}))
+        check("not for a server that NO_PROXY names", True)
+        error = rbw.error("item", "create", env={"NO_PROXY": ""}, stdin=json.dumps({
+            "type": 2, "name": "x", "notes": "x"}))
+        check("a change of rbw's own doesn't go around it either",
+              refused_proxy(error), str(error))
+        rbw.run("sync", env={**quiet, "NO_PROXY": "", "ALL_PROXY": "",
+                             "HTTPS_PROXY": bad})
+        logs = agent_logs(home)
+        check("nor is its value in the logs",
+              "socks6" not in logs and proxy.PASSWORD not in logs)
     finally:
         rbw.stop()
         proxy.stop()
         shutil.rmtree(home, ignore_errors=True)
+
+
+def private_name():
+    """This computer's own name, if it only leads to addresses of it or of a
+    private network, as in most hosts files."""
+    import ipaddress
+    import socket
+
+    name = socket.gethostname().lower()
+    try:
+        found = {info[4][0].split("%")[0] for info in socket.getaddrinfo(name, 0)}
+    except OSError:
+        found = set()
+    if name != "localhost" and found and not any(
+            ipaddress.ip_address(ip).is_global for ip in found):
+        return name
+    print("skip names that lead to a private address: this computer's own doesn't")
+    return None
 
 
 def proxied_attachments(server, password):
@@ -5826,6 +6092,7 @@ def proxied_attachments(server, password):
     with open(new, "wb") as file:
         file.write(contents)
     download = ["item", "attachment", "get", note_id, file_id, "--stdout"]
+    private = private_name()
 
     def links_to(host):
         """Has the server's links lead to this host."""
@@ -5874,6 +6141,32 @@ def proxied_attachments(server, password):
             check("a link to a private address isn't followed, not even through a proxy",
                   error["code"] == "server" and "10.1.2.3" in error["message"], str(error))
 
+            # this computer's own name leads to a private address too, but the
+            # server isn't there for all rbw knows
+            if private:
+                port = storage.url.rsplit(":", 1)[1]
+                there = f"{private}:{port}".encode()
+                links_to(there)
+                storage.asked.clear()
+                error = rbw.error(*download, env={"NO_PROXY": private})
+                check("nor is one to a name that leads to a private address",
+                      error["code"] == "server" and storage.asked == []
+                      and f"{private}, whose name leads" in error["message"], str(error))
+                before = server_attachments(call, note_id)
+
+                def to_private(path, body):
+                    given = to_storage(path, body)
+                    return given and (200, given[1].replace(b"files.invalid", there))
+
+                front.change = to_private
+                error = rbw.error("item", "attachment", "add", note_id, "--file", new,
+                                  env={"NO_PROXY": private})
+                check("nor is a file sent to one, and nothing is left attached",
+                      error["code"] == "server" and storage.asked == []
+                      and f"{private}, whose name leads" in error["message"]
+                      and server_attachments(call, note_id) == before,
+                      str(error))
+
             for host, there in ((b"vault.invalid", front), (b"files.invalid", storage)):
                 front.change = to_storage if there is storage else lambda path, body: None
                 for seen in (front.asked, storage.asked, proxy.used, stored):
@@ -5898,6 +6191,74 @@ def proxied_attachments(server, password):
         proxy.stop()
         front.stop()
         storage.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def client_certificate(folder):
+    """A file with a certificate and its key, for client_cert_path."""
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "client")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                   .public_key(key.public_key()).serial_number(1).not_valid_before(now)
+                   .not_valid_after(now + datetime.timedelta(days=1))
+                   .sign(key, hashes.SHA256()))
+    path = os.path.join(folder, "client.pem")
+    with open(path, "wb") as f:
+        f.write(certificate.public_bytes(serialization.Encoding.PEM))
+        f.write(key.private_bytes(serialization.Encoding.PEM,
+                                  serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption()))
+    return path
+
+
+def redirects(server, password):
+    """The server redirects: what is only for it, the extra headers and the
+    client certificate, goes to no other one."""
+    if not server.startswith("http://"):
+        return
+    email = f"scripting-redirect-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    front, elsewhere = Middleman(server), Middleman(server)
+    rbw = Rbw(home, front.url, email)
+
+    def away(method, path, body):
+        return 307, b"", elsewhere.url + path
+
+    try:
+        for key, value, name in (
+                ("client_cert_path", client_certificate(home), "client_cert_path"),
+                ("extra_headers.X-Front-Door", "open", "extra_headers")):
+            front.before = lambda method, path, body: None
+            rbw.run("config", "set", key, value)
+            rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+            front.before = lambda method, path, body: None if "again" in path else (
+                307, b"", f"{path}{'&' if '?' in path else '?'}again=1")
+            rbw.run("sync", env=quiet)
+            check(f"with {name}, a redirect within the server is followed",
+                  any("again" in path for path, _ in front.asked))
+            front.before = away
+            for args, stdin in (
+                    (["sync"], None),
+                    (["item", "create"], json.dumps({"type": 2, "name": "x", "notes": "y"}))):
+                error = rbw.error(*args, stdin=stdin)
+                check(f"but none to another one ({' '.join(args)})",
+                      "refusing to follow a redirect" in error["message"]
+                      and name in error["message"] and elsewhere.asked == [], str(error))
+            rbw.run("config", "unset", key)
+        rbw.run("sync", check=False, env=quiet)
+        check("without either, redirects lead elsewhere", elsewhere.asked != [])
+    finally:
+        rbw.stop()
+        front.stop()
+        elsewhere.stop()
         shutil.rmtree(home, ignore_errors=True)
 
 
@@ -6002,6 +6363,7 @@ def main():
             print(f"{PASSED} checks passed")
             return
         scenario(args.server, args.password)
+        interrupted_login(args.server, args.password)
         attachment_failures(args.server, args.password)
         upload_failures(args.server, args.password)
         upload_races(args.server, args.password)
@@ -6015,6 +6377,7 @@ def main():
         wrong_server(args.server, args.password)
         sync_errors(args.server, args.password)
         proxies(args.server, args.password)
+        redirects(args.server, args.password)
         proxied_attachments(args.server, args.password)
         cold_start(args.server)
         if args.v2:
