@@ -18,6 +18,14 @@
   again ask for it. Old attachments without a key of their own are listed,
   but have to be upgraded in the web vault ("Fix encryption") before they
   can be downloaded.
+* Attachments can be added and removed. `rbw attachment add NAME --file
+  PATH` attaches a file, and `rbw attachment remove NAME --name FILE`
+  removes one; `rbw item attachment add ID --file PATH` and `rbw item
+  attachment delete ID ATTACHMENT_ID` take ids, for programs. `--stdin
+  --name FILE` attaches what stdin gives. An attachment that is added never
+  replaces one of the same name, and one that is removed is gone for good:
+  attachments don't go to the trash. An upload that fails or is interrupted
+  leaves nothing attached.
 * `rbw item get` and `rbw item list --secrets` give each entry's
   `attachments` (`id`, `fileName`, `size` and `sizeName`), and every entry
   that `rbw item` prints has `hasAttachments`. Both are empty or `false` for
