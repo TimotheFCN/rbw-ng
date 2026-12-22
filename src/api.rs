@@ -538,6 +538,27 @@ struct SyncResCipher {
     // the sealed values of a V2 account's item (see blob.rs)
     #[serde(rename = "Data", alias = "data", default)]
     data: Option<serde_json::Value>,
+    // read one by one (see attachments)
+    #[serde(rename = "Attachments", alias = "attachments", default)]
+    attachments: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct SyncResAttachment {
+    #[serde(rename = "Id", alias = "id")]
+    id: String,
+    #[serde(rename = "FileName", alias = "fileName")]
+    file_name: String,
+    #[serde(rename = "Key", alias = "key", default)]
+    key: Option<String>,
+    #[serde(rename = "Size", alias = "size")]
+    size: serde_json::Value,
+}
+
+// The size of an attachment, which the server sends as a string of digits.
+fn attachment_size(size: &serde_json::Value) -> Option<u64> {
+    size.as_u64()
+        .or_else(|| size.as_str().and_then(|size| size.trim().parse().ok()))
 }
 
 // A cipher's values sealed as one blob (see blob.rs), as a write sends them:
@@ -716,7 +737,41 @@ impl SyncResCipher {
             archived: self.archived_date.is_some(),
             read_only: self.edit == Some(false),
             blob: None,
+            attachments: Some(self.attachments()),
         })
+    }
+
+    // The attachments the server sent, leaving out any it sent wrong. Their
+    // url isn't kept: it is a secret, and expires.
+    fn attachments(&self) -> Vec<crate::db::Attachment> {
+        self.attachments
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|attachment| {
+                let parsed =
+                    <SyncResAttachment as serde::Deserialize>::deserialize(
+                        attachment,
+                    )
+                    .ok()
+                    .and_then(|attachment| {
+                        Some(crate::db::Attachment {
+                            size: attachment_size(&attachment.size)?,
+                            id: attachment.id,
+                            file_name: attachment.file_name,
+                            key: attachment.key,
+                        })
+                    });
+                if parsed.is_none() {
+                    log::warn!(
+                        "ignoring an attachment of the entry {} from sync",
+                        self.id
+                    );
+                }
+                parsed
+            })
+            .collect()
     }
 
     // The blob of a sealed item, which Bitwarden's clients and servers tell
@@ -804,6 +859,7 @@ impl SyncResCipher {
             archived: self.archived_date.is_some(),
             read_only: self.edit == Some(false),
             blob: Some(blob.to_string()),
+            attachments: Some(self.attachments()),
         })
     }
 }
@@ -3550,6 +3606,65 @@ mod tests {
             None
         );
         assert!(elsewhere_heads.try_recv().is_err());
+    }
+
+    #[test]
+    fn synced_entries_have_their_attachments() {
+        let entry = |attachments: serde_json::Value| {
+            let cipher: SyncResCipher = serde_json::from_value(json!({
+                "id": "c", "name": "2.n", "reprompt": 0,
+                "secureNote": {"type": 0}, "attachments": attachments,
+            }))
+            .unwrap();
+            let mut sealed = cipher.clone();
+            sealed.ty = Some(2);
+            let sealed = sealed
+                .to_sealed_entry(&std::collections::HashMap::new(), "{}");
+            let entry = cipher.to_entry(&std::collections::HashMap::new());
+            assert_eq!(
+                sealed.unwrap().attachments,
+                entry.clone().unwrap().attachments
+            );
+            entry.unwrap()
+        };
+        let attachment =
+            |id: &str, key: Option<&str>, size| crate::db::Attachment {
+                id: id.to_string(),
+                file_name: "2.f".to_string(),
+                key: key.map(ToString::to_string),
+                size,
+            };
+        let url = "https://vault.example/a?token=secret";
+        let synced = entry(json!([
+            {"id": "a", "fileName": "2.f", "key": "2.k", "size": "73",
+             "sizeName": "73 Bytes", "url": url, "object": "attachment"},
+            {"Id": "b", "FileName": "2.f", "Key": null, "Size": 5, "Url": url},
+            // one that is wrong costs only itself
+            {"id": "c", "fileName": null, "key": "2.k", "size": "73"},
+            {"id": "d", "fileName": "2.f", "key": "2.k", "size": "large"},
+            "e",
+        ]));
+        assert_eq!(
+            synced.attachments(),
+            [attachment("a", Some("2.k"), 73), attachment("b", None, 5)]
+        );
+        // the local copy doesn't keep the address
+        let saved = serde_json::to_string(&synced).unwrap();
+        assert!(!saved.contains("token"), "{saved}");
+        for none in [json!(null), json!([]), json!("wrong")] {
+            assert_eq!(entry(none).attachments, Some(vec![]));
+        }
+        // a local copy from before attachments
+        let mut older: serde_json::Value =
+            serde_json::from_str(&saved).unwrap();
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("attachments")
+            .unwrap();
+        let older: crate::db::Entry = serde_json::from_value(older).unwrap();
+        assert_eq!(older.attachments, None);
+        assert_eq!(older.attachments(), []);
     }
 
     #[test]

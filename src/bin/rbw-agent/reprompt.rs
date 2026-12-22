@@ -327,6 +327,7 @@ mod test {
             archived: false,
             read_only: false,
             blob: None,
+            attachments: None,
         }
     }
 

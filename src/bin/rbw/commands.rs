@@ -5760,6 +5760,7 @@ pub fn new_entry(
         archived: false,
         read_only: false,
         blob: None,
+        attachments: None,
     }
 }
 
@@ -8722,6 +8723,7 @@ mod test {
             archived: false,
             read_only: false,
             blob: None,
+            attachments: None,
         }
     }
 
@@ -9677,6 +9679,7 @@ mod test {
                 archived: false,
                 read_only: false,
                 blob: None,
+                attachments: None,
             },
             DecryptedSearchCipher {
                 id: id.to_string(),
@@ -10121,6 +10124,7 @@ mod test_editable_fields {
             archived: false,
             read_only: false,
             blob: None,
+            attachments: None,
         }
     }
 
