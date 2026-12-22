@@ -100,7 +100,7 @@ impl Proxies {
 
     // Whether requests go through a SOCKS4 proxy that takes addresses, which
     // can only be IPv4 ones.
-    fn want_ipv4(&self) -> bool {
+    pub(crate) fn want_ipv4(&self) -> bool {
         [&self.http, &self.https].iter().any(|proxy| {
             matches!(&proxy.setting, Setting::Use(url)
                 if url.scheme() == "socks4")
@@ -236,14 +236,23 @@ struct Ipv4First;
 impl reqwest::dns::Resolve for Ipv4First {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {
-            let mut addresses: Vec<_> =
-                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            addresses.sort_by_key(std::net::SocketAddr::is_ipv6);
             let addresses: reqwest::dns::Addrs =
-                Box::new(addresses.into_iter());
+                Box::new(look_up(name.as_str(), true).await?.into_iter());
             Ok(addresses)
         })
     }
+}
+
+pub(crate) async fn look_up(
+    name: &str,
+    ipv4_first: bool,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let mut addresses: Vec<_> =
+        tokio::net::lookup_host((name, 0)).await?.collect();
+    if ipv4_first {
+        addresses.sort_by_key(std::net::SocketAddr::is_ipv6);
+    }
+    Ok(addresses)
 }
 
 #[cfg(test)]

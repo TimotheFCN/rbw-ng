@@ -3453,6 +3453,11 @@ impl Client {
                     .user_agent(Self::user_agent())
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(CONNECT_TIMEOUT)
+                    .dns_resolver(std::sync::Arc::new(StorageLookup {
+                        server: server.clone(),
+                        url: url.clone(),
+                        ipv4_first: proxies.want_ipv4(),
+                    }))
                     // of each read, once the body comes
                     .timeout(REQUEST_TIMEOUT)
             }
@@ -3462,6 +3467,9 @@ impl Client {
             .map_err(|source| Error::CreateReqwestClient { source })?;
             let mut res =
                 client.get(url.clone()).send().map_err(|source| {
+                    if let Some(reason) = StorageRefused::of(&source) {
+                        return Error::AttachmentAddress { reason };
+                    }
                     Error::Reqwest {
                         source: source.without_url(),
                     }
@@ -3725,12 +3733,25 @@ impl Client {
                 if size > limit {
                     return Err(Error::UploadTooLarge { limit });
                 }
-                let at_server = url::Url::parse(&self.base_url)
-                    .is_ok_and(|server| server.origin() == url.origin());
-                self.upload_client(
-                    &proxies,
-                    at_server.then(|| self.extra_headers.clone()),
-                )?
+                let server = url::Url::parse(&self.base_url)
+                    .map_err(|source| Error::InvalidUrl { source })?;
+                if server.origin() == url.origin() {
+                    self.upload_client(
+                        &proxies,
+                        Some(self.extra_headers.clone()),
+                    )?
+                } else {
+                    self.upload_client_builder(&proxies, None)?
+                        .dns_resolver(std::sync::Arc::new(StorageLookup {
+                            server,
+                            url: url.clone(),
+                            ipv4_first: proxies.want_ipv4(),
+                        }))
+                        .build()
+                        .map_err(|source| Error::CreateReqwestClient {
+                            source,
+                        })?
+                }
                 .put(url)
                 .header("x-ms-blob-type", "BlockBlob")
             }
@@ -3754,6 +3775,9 @@ impl Client {
         let azure = upload.kind == UPLOAD_AZURE;
         let answer = async {
             let res = client.execute(request).await.map_err(|source| {
+                if let Some(reason) = StorageRefused::of(&source) {
+                    return Error::UploadAddress { reason };
+                }
                 Error::AttachmentUpload {
                     source: source.without_url(),
                 }
@@ -3809,13 +3833,23 @@ impl Client {
         Ok(url)
     }
 
-    // With the headers, and the client certificate, only for requests to
-    // the server.
     fn upload_client(
         &self,
         proxies: &Proxies,
         headers: Option<axum::http::HeaderMap>,
     ) -> Result<reqwest::Client> {
+        self.upload_client_builder(proxies, headers)?
+            .build()
+            .map_err(|source| Error::CreateReqwestClient { source })
+    }
+
+    // With the headers, and the client certificate, only for requests to
+    // the server.
+    fn upload_client_builder(
+        &self,
+        proxies: &Proxies,
+        headers: Option<axum::http::HeaderMap>,
+    ) -> Result<reqwest::ClientBuilder> {
         let mut builder = reqwest::Client::builder()
             .proxies(proxies)
             .user_agent(Self::user_agent())
@@ -3839,9 +3873,7 @@ impl Client {
                 builder = builder.identity(Self::client_identity(&buf)?);
             }
         }
-        builder
-            .build()
-            .map_err(|source| Error::CreateReqwestClient { source })
+        Ok(builder)
     }
 
     // The attachments of a cipher as the server has them now: their ids and
@@ -4408,10 +4440,9 @@ fn icon_redirect_allowed(url: &url::Url) -> bool {
 // nor from a link-local one, where clouds keep the secrets of their machines.
 //
 // A server is often reached by a name of the network that it is in, so
-// `resolve` says where its own name leads. The name in a link isn't looked
-// up, and can lead to such an address: that tells the server nothing, as the
-// request carries nothing of the account, and what answers stays here unless
-// it is the attachment.
+// `resolve` says where its own name leads. Where the name in a link leads is
+// for StorageLookup, which looks it up for the connection itself: the answer
+// could be another one by then.
 fn storage_allowed(
     server: &url::Url,
     url: &url::Url,
@@ -4435,37 +4466,152 @@ fn storage_allowed(
     {
         return Ok(());
     }
-    // the addresses of the server
-    let addresses = match server.host() {
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(ip.into()),
+        Some(url::Host::Ipv6(ip)) => Some(ip.into()),
+        _ => None,
+    };
+    if there.is_some_and(|there| {
+        server_near(server, &server_addresses(server, resolve), there, ip)
+    }) {
+        return Ok(());
+    }
+    Err(not_near(server, &format!("at {},", host(url))))
+}
+
+// The addresses that the server has, or that its name leads to.
+fn server_addresses(
+    server: &url::Url,
+    resolve: impl FnOnce(&url::Url) -> Vec<std::net::IpAddr>,
+) -> Vec<std::net::IpAddr> {
+    match server.host() {
         Some(url::Host::Ipv4(ip)) => vec![ip.into()],
         Some(url::Host::Ipv6(ip)) => vec![ip.into()],
         _ => resolve(server),
-    };
-    let ip = match url.host() {
-        Some(url::Host::Ipv4(ip)) => Some(ip.into()),
-        Some(url::Host::Ipv6(ip)) => Some(ip.to_canonical()),
-        _ => None,
-    };
-    let near = |server| match there {
-        Some(Place::Loopback) => server == Place::Loopback,
-        Some(Place::Private) => server != Place::Public,
-        _ => false,
-    };
-    if place(server).into_iter().any(near)
-        || addresses.iter().any(|address| {
-            Some(address.to_canonical()) == ip || near(place_of(*address))
-        })
-    {
-        return Ok(());
     }
-    Err(format!(
-        "at {}, an address of this computer or a local network, where the \
+}
+
+// Whether the server is where something else is that isn't public: at the
+// same address, or also on this computer or a private network.
+fn server_near(
+    server: &url::Url,
+    addresses: &[std::net::IpAddr],
+    there: Place,
+    ip: Option<std::net::IpAddr>,
+) -> bool {
+    let near = |server| match there {
+        Place::Loopback => server == Place::Loopback,
+        Place::Private => server != Place::Public,
+        Place::LinkLocal | Place::Public => false,
+    };
+    place(server).into_iter().any(near)
+        || addresses.iter().any(|address| {
+            Some(address.to_canonical()) == ip.map(|ip| ip.to_canonical())
+                || near(place_of(*address))
+        })
+}
+
+fn not_near(server: &url::Url, at: &str) -> String {
+    format!(
+        "{at} an address of this computer or a local network, where the \
          server, {}, isn't; a Vaultwarden does when its DOMAIN isn't set to \
          the address that rbw reaches it at",
-        url.host_str().unwrap_or("no host"),
-        server.host_str().unwrap_or("no host"),
-    ))
+        host(server),
+    )
 }
+
+fn host(url: &url::Url) -> &str {
+    url.host_str().unwrap_or("no host")
+}
+
+// Looks up the name in a link to the contents of an attachment, for the
+// connection to it. It leaves out the addresses that storage_allowed refuses
+// in a link: those of this computer, its network or its cloud, unless the
+// server is there too. The names of proxies, which can well be there, are
+// looked up as they are. A proxy that looks up names itself gets the name
+// instead, and no such check.
+struct StorageLookup {
+    server: url::Url,
+    url: url::Url,
+    ipv4_first: bool,
+}
+
+impl reqwest::dns::Resolve for StorageLookup {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let server = self.server.clone();
+        let url = self.url.clone();
+        let ipv4_first = self.ipv4_first;
+        Box::pin(async move {
+            let mut addresses =
+                crate::proxy::look_up(name.as_str(), ipv4_first).await?;
+            if url.host_str() == Some(name.as_str())
+                && url.host() != server.host()
+            {
+                addresses = tokio::task::spawn_blocking(move || {
+                    storage_addresses(&server, &url, addresses, resolve)
+                })
+                .await??;
+            }
+            let addresses: reqwest::dns::Addrs =
+                Box::new(addresses.into_iter());
+            Ok(addresses)
+        })
+    }
+}
+
+// Those of the addresses that the name in the link leads to that rbw may
+// connect to, or an error if there are none.
+fn storage_addresses(
+    server: &url::Url,
+    url: &url::Url,
+    mut addresses: Vec<std::net::SocketAddr>,
+    resolve: impl FnOnce(&url::Url) -> Vec<std::net::IpAddr>,
+) -> std::result::Result<Vec<std::net::SocketAddr>, StorageRefused> {
+    let public = |ip: std::net::IpAddr| place_of(ip) == Place::Public;
+    // most storage is public, whatever the server is
+    if addresses.iter().all(|address| public(address.ip())) {
+        return Ok(addresses);
+    }
+    let servers = server_addresses(server, resolve);
+    addresses.retain(|address| {
+        let ip = address.ip();
+        public(ip) || server_near(server, &servers, place_of(ip), Some(ip))
+    });
+    if addresses.is_empty() {
+        return Err(StorageRefused(not_near(
+            server,
+            &format!("at {}, whose name leads to", host(url)),
+        )));
+    }
+    Ok(addresses)
+}
+
+// Why StorageLookup gives no address.
+#[derive(Debug)]
+struct StorageRefused(String);
+
+impl StorageRefused {
+    // The reason that is behind the error of a request, if it is this.
+    fn of(error: &reqwest::Error) -> Option<String> {
+        let mut error: Option<&(dyn std::error::Error + 'static)> =
+            Some(error);
+        while let Some(cause) = error {
+            if let Some(Self(reason)) = cause.downcast_ref() {
+                return Some(reason.clone());
+            }
+            error = cause.source();
+        }
+        None
+    }
+}
+
+impl std::fmt::Display for StorageRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StorageRefused {}
 
 // The addresses that the name of the server leads to, none if it can't be
 // looked up or if a proxy looks it up instead of rbw. The DNS server isn't
@@ -6019,9 +6165,86 @@ mod tests {
         }
         assert!(allowed("https://localhost", "https://192.168.1.6/f"));
         assert!(!allowed("https://localhost", "http://localhost/f"));
-        // names aren't looked up for a link
+        // where a name leads is StorageLookup's to say
         assert!(allowed("http://vault.lan", "http://vault.lan:9000/f"));
         assert!(allowed("http://vault.lan", "http://minio.lan/f"));
+    }
+
+    #[test]
+    fn a_name_may_lead_a_file_to_where_an_address_may() {
+        let url = |url| url::Url::parse(url).unwrap();
+        for (server, servers, at, left) in [
+            // the storage of a cloud provider
+            (
+                "https://v.example",
+                "1.1.1.1",
+                "8.8.8.8 9.9.9.9",
+                "8.8.8.8 9.9.9.9",
+            ),
+            // what a server on the internet has no business with
+            ("https://v.example", "1.1.1.1", "127.0.0.1 ::1", ""),
+            ("https://v.example", "1.1.1.1", "192.168.1.1", ""),
+            ("https://v.example", "1.1.1.1", "169.254.169.254", ""),
+            (
+                "https://v.example",
+                "1.1.1.1",
+                "::ffff:10.0.0.1 fd00::1",
+                "",
+            ),
+            (
+                "https://v.example",
+                "1.1.1.1",
+                "10.0.0.1 8.8.8.8",
+                "8.8.8.8",
+            ),
+            // nothing is known of a server that a proxy looks up
+            ("https://v.example", "", "192.168.1.1", ""),
+            // a server on the network, by its address or its name
+            ("https://10.0.0.5", "", "10.0.0.6", "10.0.0.6"),
+            ("https://v.example", "10.0.0.5", "10.0.0.6", "10.0.0.6"),
+            ("https://v.example", "10.0.0.5", "127.0.0.1", ""),
+            ("https://v.example", "10.0.0.5", "169.254.169.254", ""),
+            // and on this computer
+            (
+                "http://localhost",
+                "127.0.0.1",
+                "::1 10.0.0.6",
+                "::1 10.0.0.6",
+            ),
+            // at the same address, whichever it is
+            ("https://v.example", "fe80::1", "fe80::1 fe80::2", "fe80::1"),
+        ] {
+            let ips = |ips: &str| -> Vec<std::net::IpAddr> {
+                ips.split_whitespace()
+                    .map(|ip| ip.parse().unwrap())
+                    .collect()
+            };
+            let found = storage_addresses(
+                &url(server),
+                &url("https://files.example/f?sig=secret"),
+                ips(at).into_iter().map(|ip| (ip, 0).into()).collect(),
+                |_| ips(servers),
+            );
+            match found {
+                Ok(found) => {
+                    let found: Vec<_> =
+                        found.iter().map(std::net::SocketAddr::ip).collect();
+                    assert_eq!(found, ips(left), "{server} {servers} {at}");
+                }
+                Err(StorageRefused(reason)) => {
+                    assert_eq!(left, "", "{server} {servers} {at}");
+                    assert!(
+                        reason.starts_with(
+                            "at files.example, whose name leads to an \
+                             address of this computer or a local network, \
+                             where the server, v.example, isn't"
+                        ),
+                        "{reason}"
+                    );
+                    assert!(!reason.contains("secret"), "{reason}");
+                }
+            }
+        }
     }
 
     // as a Vaultwarden that is reached by a name of the network, with its

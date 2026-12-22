@@ -6028,6 +6028,24 @@ def proxies(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def private_name():
+    """This computer's own name, if it only leads to addresses of it or of a
+    private network, as in most hosts files."""
+    import ipaddress
+    import socket
+
+    name = socket.gethostname().lower()
+    try:
+        found = {info[4][0].split("%")[0] for info in socket.getaddrinfo(name, 0)}
+    except OSError:
+        found = set()
+    if name != "localhost" and found and not any(
+            ipaddress.ip_address(ip).is_global for ip in found):
+        return name
+    print("skip names that lead to a private address: this computer's own doesn't")
+    return None
+
+
 def proxied_attachments(server, password):
     """Attachments of a server that only a proxy reaches, kept there or at
     another host, which only the proxy reaches either."""
@@ -6049,6 +6067,7 @@ def proxied_attachments(server, password):
     with open(new, "wb") as file:
         file.write(contents)
     download = ["item", "attachment", "get", note_id, file_id, "--stdout"]
+    private = private_name()
 
     def links_to(host):
         """Has the server's links lead to this host."""
@@ -6096,6 +6115,32 @@ def proxied_attachments(server, password):
             error = rbw.error(*download)
             check("a link to a private address isn't followed, not even through a proxy",
                   error["code"] == "server" and "10.1.2.3" in error["message"], str(error))
+
+            # this computer's own name leads to a private address too, but the
+            # server isn't there for all rbw knows
+            if private:
+                port = storage.url.rsplit(":", 1)[1]
+                there = f"{private}:{port}".encode()
+                links_to(there)
+                storage.asked.clear()
+                error = rbw.error(*download, env={"NO_PROXY": private})
+                check("nor is one to a name that leads to a private address",
+                      error["code"] == "server" and storage.asked == []
+                      and f"{private}, whose name leads" in error["message"], str(error))
+                before = server_attachments(call, note_id)
+
+                def to_private(path, body):
+                    given = to_storage(path, body)
+                    return given and (200, given[1].replace(b"files.invalid", there))
+
+                front.change = to_private
+                error = rbw.error("item", "attachment", "add", note_id, "--file", new,
+                                  env={"NO_PROXY": private})
+                check("nor is a file sent to one, and nothing is left attached",
+                      error["code"] == "server" and storage.asked == []
+                      and f"{private}, whose name leads" in error["message"]
+                      and server_attachments(call, note_id) == before,
+                      str(error))
 
             for host, there in ((b"vault.invalid", front), (b"files.invalid", storage)):
                 front.change = to_storage if there is storage else lambda path, body: None

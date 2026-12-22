@@ -789,9 +789,12 @@ token. The same holds at every redirect. `rbw` follows a link only to an
 `https` address, or an `http` one if the server's own address is `http`,
 and not to an address on this computer or a private network unless the
 server itself is there, by its address or by where its name leads on this
-computer. Behind a proxy that looks up names itself (any but `socks5://`
-and `socks4://`), only the address counts: `rbw` doesn't look up the name
-then. It follows none to a link-local address, such as
+computer. The same goes for where the name in the link leads: `rbw` connects
+only to those of its addresses that it would follow a link to. Behind a proxy
+that looks up names itself (any but `socks5://`, `socks4://` and `socks://`),
+`rbw` looks up neither name, and can't tell where they lead: it then follows
+a link with a name, even if the proxy finds it on a private network, and
+refuses one with such an address. It follows none to a link-local address, such as
 `169.254.169.254`, but the server's own. A Vaultwarden makes links with its
 `DOMAIN` setting: when `rbw` doesn't follow them, set it to the address
 that `base_url` has. Errors and logs never hold a link.
