@@ -458,6 +458,11 @@ A user and password go before the address, with special characters
 percent-encoded: `socks5h://user:p%40ss@proxy.example.com:1080`. rbw's
 errors and logs leave them out.
 
+An `https://` proxy that asks for a client certificate gets the one that
+`client_cert_path` sets for the server, as rbw can't keep one for each. With
+that setting, only use such a proxy if it may see the certificate, or reach
+it with one of the other schemes.
+
 `HTTPS_PROXY` and `HTTP_PROXY` go before `ALL_PROXY`, and a name in upper case
 goes before the same one in lower case. A value that rbw can't use, such as
 one with another scheme or with a space in the password, gives way to the next
