@@ -1126,6 +1126,7 @@ async fn sync_once(
         &synced.entries,
         &synced.folders,
         &synced.collections,
+        &synced.left_out_keys,
     );
     // The state stays locked until the local copy is written, with no
     // request to the server meanwhile, and the agent learns the new vault
@@ -1317,6 +1318,7 @@ fn learn_sync(
     db.folders = synced.folders;
     db.organizations = synced.organizations;
     db.collections = synced.collections;
+    db.left_out_keys = synced.left_out_keys;
     // a locked vault can't vouch for the new vault, nor can one that is
     // about to lock; the old MACs still do if it didn't change, as they
     // are checked against it
@@ -1794,6 +1796,114 @@ pub async fn decrypt_many(
         .await?;
 
     Ok(())
+}
+
+pub async fn attachment_key(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    key: &str,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+) -> anyhow::Result<()> {
+    learn_known(&state).await?;
+    let key = attachment_key_in_request(
+        &mut *state.lock().await,
+        environment,
+        key,
+        entry_key,
+        org_id,
+        &mut DecryptRequest {
+            client: Some(sock),
+            ..DecryptRequest::default()
+        },
+    )
+    .await?;
+    sock.send(&rbw::protocol::Response::AttachmentKey { key })
+        .await?;
+
+    Ok(())
+}
+
+// The key of an attachment, with the state locked: only one that the agent
+// knows as such, once the entry's reprompt is answered. It opens that one
+// file. The keys around it open more, and never leave the agent.
+async fn attachment_key_in_request(
+    state: &mut crate::state::State,
+    environment: &rbw::protocol::Environment,
+    key: &str,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+    request: &mut DecryptRequest<'_>,
+) -> anyhow::Result<rbw::protocol::Secret> {
+    let cipherstring = rbw::cipherstring::CipherString::new(key)
+        .context("failed to parse the attachment's key")?;
+    if state.needs_unlock() {
+        return Err(anyhow::anyhow!(
+            "failed to find decryption keys in in-memory state"
+        ));
+    }
+    let Some(known) = &state.known else {
+        return Err(anyhow::anyhow!(
+            "the agent doesn't know yet which entries ask for the master \
+             password again; try again"
+        ));
+    };
+    if let Some(closed) =
+        known.closing_attachment_key(&cipherstring.fingerprint())
+    {
+        check_reprompt(state, environment, &closed, request).await?;
+    }
+
+    let Some(keys) = state.key(org_id) else {
+        return Err(anyhow::anyhow!(
+            "failed to find decryption keys in in-memory state"
+        ));
+    };
+    let entry_key = entry_key
+        .map(|entry_key| {
+            rbw::cipherstring::CipherString::new(entry_key)?.decrypt_key(keys)
+        })
+        .transpose()
+        .context("failed to decrypt individual item encryption key")?;
+    let key = cipherstring
+        .decrypt_key(entry_key.as_ref().unwrap_or(keys))
+        .context("failed to decrypt the attachment's key")?;
+    if key.kind() != rbw::locked::KeyKind::AesCbcHmac {
+        return Err(rbw::error::Error::UnsupportedEncryption {
+            what: "an attachment with a key of this kind".to_string(),
+        }
+        .into());
+    }
+    // the server chose what is under the attachment's key (see reprompt.rs)
+    let is_item_key = |item: &rbw::db::ItemKey| {
+        state
+            .key(item.org_id.as_deref())
+            .and_then(|keys| {
+                rbw::cipherstring::CipherString::new(&item.key)
+                    .and_then(|item_key| item_key.decrypt_key(keys))
+                    .ok()
+            })
+            .is_some_and(|item_key| same_key(&item_key, &key))
+    };
+    if state
+        .priv_key
+        .iter()
+        .chain(state.org_keys.iter().flat_map(|keys| keys.values()))
+        .chain(&entry_key)
+        .any(|other| same_key(other, &key))
+        || state
+            .known
+            .iter()
+            .flat_map(crate::reprompt::Known::item_keys)
+            .any(is_item_key)
+    {
+        return Err(anyhow::anyhow!(
+            "the attachment's key is another key of the vault, which the \
+             agent doesn't give out"
+        ));
+    }
+    Ok(rbw::base64::encode(key.secret()).into())
 }
 
 pub async fn encrypt(
@@ -2673,7 +2783,7 @@ mod test {
 
     fn state(entries: &[rbw::db::Entry]) -> crate::state::State {
         let mut state = crate::state::State::unlocked_for_test(keys());
-        state.set_known(crate::reprompt::Known::new(entries, &[], &[]));
+        state.set_known(crate::reprompt::Known::new(entries, &[], &[], &[]));
         state
     }
 
@@ -2870,6 +2980,206 @@ mod test {
         }
     }
 
+    fn attachment(
+        name: String,
+        key: &rbw::cipherstring::CipherString,
+    ) -> rbw::db::Attachment {
+        rbw::db::Attachment {
+            id: "a".to_string(),
+            file_name: name,
+            key: Some(key.to_string()),
+            size: 65,
+        }
+    }
+
+    async fn attachment_key(
+        state: &mut crate::state::State,
+        entry: &rbw::db::Entry,
+        key: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        attachment_key_in_request(
+            state,
+            &noninteractive(),
+            key,
+            entry.key.as_deref(),
+            entry.org_id.as_deref(),
+            &mut DecryptRequest::default(),
+        )
+        .await
+        .map(|key| rbw::base64::decode(key.as_str()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_agent_gives_out_the_keys_of_attachments_only() {
+        use rbw::cipherstring::CipherString;
+
+        let generate = rbw::locked::Keys::generate;
+        let cbc = rbw::locked::KeyKind::AesCbcHmac;
+        // a V1 account key, and a V2 one
+        for account in [keys(), generate(rbw::locked::KeyKind::XAes256Gcm)] {
+            for with_key in [true, false] {
+                let item_key = generate(cbc);
+                let wrapped_item_key =
+                    CipherString::encrypt_key(&account, &item_key)
+                        .unwrap()
+                        .to_string();
+                let around = if with_key { &item_key } else { &account };
+                let own = generate(cbc);
+                let wrap =
+                    |key| CipherString::encrypt_key(around, key).unwrap();
+                let entry = |id: &str, reprompt| rbw::db::Entry {
+                    key: with_key.then(|| wrapped_item_key.clone()),
+                    attachments: Some(vec![attachment(
+                        encrypt(around, "a.pdf"),
+                        &wrap(&own),
+                    )]),
+                    ..login(around, id, "password", reprompt)
+                };
+                let note = entry("note", false);
+                // The key of an entry in the trash, and one of the closed
+                // entry's that the server sent encrypted once more, as it
+                // was before an edit.
+                let trashed_key = generate(cbc);
+                let bank_key = generate(cbc);
+                let bank = rbw::db::Entry {
+                    key: Some(
+                        CipherString::encrypt_key(&account, &bank_key)
+                            .unwrap()
+                            .to_string(),
+                    ),
+                    attachments: Some(vec![attachment(
+                        encrypt(&bank_key, "a.pdf"),
+                        &CipherString::encrypt_key(&bank_key, &own).unwrap(),
+                    )]),
+                    ..login(&bank_key, "bank", "password", true)
+                };
+                // as a server that means to get a key out of the agent can
+                // name it: under the key of the attachments
+                let mut planted = vec![&trashed_key, &bank_key, &item_key];
+                if account.kind() == cbc {
+                    planted.push(&account);
+                }
+                let trap = rbw::db::Entry {
+                    attachments: Some(
+                        planted
+                            .iter()
+                            .map(|key| {
+                                attachment(encrypt(around, "a"), &wrap(key))
+                            })
+                            .collect(),
+                    ),
+                    ..entry("trap", false)
+                };
+                let mut state =
+                    crate::state::State::unlocked_for_test(account.clone());
+                state.set_known(crate::reprompt::Known::new(
+                    &[note.clone(), bank.clone(), trap.clone()],
+                    &[],
+                    &[],
+                    &[rbw::db::ItemKey {
+                        org_id: None,
+                        key: CipherString::encrypt_key(
+                            &account,
+                            &trashed_key,
+                        )
+                        .unwrap()
+                        .to_string(),
+                    }],
+                ));
+
+                let key = |entry: &rbw::db::Entry, i: usize| {
+                    entry.attachments()[i].key.clone().unwrap()
+                };
+                assert_eq!(
+                    attachment_key(&mut state, &note, &key(&note, 0))
+                        .await
+                        .unwrap(),
+                    own.secret()
+                );
+                assert_eq!(
+                    code(
+                        attachment_key(&mut state, &bank, &key(&bank, 0))
+                            .await
+                    ),
+                    rbw::protocol::ErrorCode::RepromptRequired
+                );
+                state.unlock_entry("bank");
+                attachment_key(&mut state, &bank, &key(&bank, 0))
+                    .await
+                    .unwrap();
+                // not one that isn't in the vault, nor a value of it, nor
+                // the key of an item
+                for other in
+                    [&wrap(&own).to_string(), &note.name, &wrapped_item_key]
+                {
+                    assert_eq!(
+                        code(attachment_key(&mut state, &note, other).await),
+                        rbw::protocol::ErrorCode::StaleValue
+                    );
+                }
+                for (i, _) in planted.iter().enumerate() {
+                    let error =
+                        attachment_key(&mut state, &trap, &key(&trap, i))
+                            .await
+                            .map(|_| ());
+                    // without a key of its own, the item has none to give
+                    if i == 2 && !with_key {
+                        error.unwrap();
+                        continue;
+                    }
+                    let error = error.unwrap_err().to_string();
+                    assert!(error.contains("another key"), "{error}");
+                }
+                // and Decrypt gives out none
+                assert_eq!(
+                    code(
+                        decrypt(
+                            &mut state,
+                            &noninteractive(),
+                            &key(&note, 0)
+                        )
+                        .await
+                    ),
+                    rbw::protocol::ErrorCode::StaleValue
+                );
+            }
+        }
+    }
+
+    // a V2 account keeps the attachments of a sealed item outside of it,
+    // under the item's key
+    #[tokio::test]
+    async fn a_view_keeps_the_attachments_of_its_item() {
+        let keys = keys();
+        let bank = rbw::db::Entry {
+            attachments: Some(vec![attachment(
+                encrypt(&keys, "statement.pdf"),
+                &rbw::cipherstring::CipherString::encrypt_key(
+                    &keys,
+                    &rbw::locked::Keys::generate(
+                        rbw::locked::KeyKind::AesCbcHmac,
+                    ),
+                )
+                .unwrap(),
+            )]),
+            ..login(&keys, "bank", "bank password", true)
+        };
+        let sealed_bank = as_sealed(&bank, sealed(&keys, &bank));
+        let mut state = state(std::slice::from_ref(&sealed_bank));
+        let view = open_entry(&mut state, &sealed_bank).unwrap();
+        assert_eq!(view.attachments, bank.attachments);
+        let name = view.attachments()[0].file_name.clone();
+        let read = async |state: &mut _| {
+            decrypt(state, &noninteractive(), &name).await
+        };
+        assert_eq!(
+            code(read(&mut state).await),
+            rbw::protocol::ErrorCode::RepromptRequired
+        );
+        state.unlock_entry("bank");
+        assert_eq!(read(&mut state).await.unwrap(), "statement.pdf");
+    }
+
     // The organizations' keys come from the local copy of the vault, where
     // a program can add one it knows. Had a view carried the views' key
     // encrypted with the key its caller names, that program would read
@@ -2977,6 +3287,7 @@ mod test {
             folders: vec![],
             organizations: vec![],
             collections: vec![],
+            left_out_keys: vec![],
         };
         let mut password = rbw::locked::Vec::new();
         password.extend(fixture["password"].as_str().unwrap().bytes());
@@ -3000,7 +3311,7 @@ mod test {
     #[test]
     fn an_unlock_leaves_its_security_version_and_macs_in_the_local_copy() {
         let (_, unlocked) = v2_account();
-        let known = crate::reprompt::Known::new(&[], &[], &[]);
+        let known = crate::reprompt::Known::new(&[], &[], &[], &[]);
         let mut db = rbw::db::Db::new();
         assert!(note_unlock(&mut db, None, &unlocked));
         assert_eq!(db.security_version, Some(2));
@@ -3034,11 +3345,12 @@ mod test {
             folders: vec![],
             organizations: vec![],
             collections: vec![],
+            left_out_keys: vec![],
         }
     }
 
     fn no_known() -> crate::reprompt::Known {
-        crate::reprompt::Known::new(&[], &[], &[])
+        crate::reprompt::Known::new(&[], &[], &[], &[])
     }
 
     // The id comes with the keys, from the server that would roll them

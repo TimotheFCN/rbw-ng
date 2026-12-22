@@ -591,6 +591,22 @@ pub struct Field {
     pub linked_id: Option<crate::api::LinkedIdType>,
 }
 
+// The key of an item, encrypted with the account's or its organization's.
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+)]
+pub struct ItemKey {
+    pub org_id: Option<String>,
+    pub key: String,
+}
+
 // A file attached to an entry. Its contents stay on the server.
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, Eq, PartialEq,
@@ -708,6 +724,11 @@ pub struct Db {
     pub organizations: Vec<Organization>,
     #[serde(default)]
     pub collections: Vec<Collection>,
+    // the keys of the items that the last sync had but entries leaves out,
+    // those in the trash and of types rbw doesn't know: the agent compares
+    // the keys of attachments with them (see reprompt.rs)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out_keys: Vec<ItemKey>,
     // when the agent last synced, as RFC 3339
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync: Option<String>,

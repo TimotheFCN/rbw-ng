@@ -487,6 +487,8 @@ pub struct SyncData {
     pub folders: Vec<crate::db::Folder>,
     pub organizations: Vec<crate::db::Organization>,
     pub collections: Vec<crate::db::Collection>,
+    // of the items that entries leaves out (see Db::left_out_keys)
+    pub left_out_keys: Vec<crate::db::ItemKey>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -932,6 +934,31 @@ struct SyncResCollection {
 }
 
 impl SyncRes {
+    // The entries, and the keys of the items that aren't among them.
+    fn entries(
+        &self,
+        folders: &std::collections::HashMap<&str, &str>,
+    ) -> (Vec<crate::db::Entry>, Vec<crate::db::ItemKey>) {
+        let mut left_out_keys = vec![];
+        let entries = self
+            .ciphers
+            .iter()
+            .filter_map(|cipher| {
+                let entry = cipher.to_entry(folders);
+                if entry.is_none() {
+                    left_out_keys.extend(cipher.key.as_ref().map(|key| {
+                        crate::db::ItemKey {
+                            org_id: cipher.organization_id.clone(),
+                            key: key.clone(),
+                        }
+                    }));
+                }
+                entry
+            })
+            .collect();
+        (entries, left_out_keys)
+    }
+
     // The organizations, named by their id when the server sends no name.
     fn organizations(&self) -> Vec<crate::db::Organization> {
         self.profile
@@ -2298,7 +2325,7 @@ impl Client {
         match res.status() {
             reqwest::StatusCode::OK => {
                 let sync_res: SyncRes = res.json_with_path().await?;
-                let entries = {
+                let (entries, left_out_keys) = {
                     // the last folder with an id wins, as it always did
                     let folders: std::collections::HashMap<_, _> = sync_res
                         .folders
@@ -2307,11 +2334,7 @@ impl Client {
                             (folder.id.as_str(), folder.name.as_str())
                         })
                         .collect();
-                    sync_res
-                        .ciphers
-                        .iter()
-                        .filter_map(|cipher| cipher.to_entry(&folders))
-                        .collect()
+                    sync_res.entries(&folders)
                 };
                 let organizations = sync_res.organizations();
                 let collections = sync_res.collections();
@@ -2339,6 +2362,7 @@ impl Client {
                         .collect(),
                     organizations,
                     collections,
+                    left_out_keys,
                 })
             }
             reqwest::StatusCode::UNAUTHORIZED => {
@@ -3606,6 +3630,35 @@ mod tests {
             None
         );
         assert!(elsewhere_heads.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_sync_keeps_the_keys_of_the_items_it_leaves_out() {
+        let sync: SyncRes = serde_json::from_value(json!({
+            "profile": {
+                "id": "u", "key": "2.k", "privateKey": "2.p",
+                "organizations": [],
+            },
+            "folders": [],
+            "ciphers": [
+                {"id": "note", "name": "2.n", "reprompt": 0, "key": "2.a",
+                 "secureNote": {"type": 0}},
+                {"id": "trash", "name": "2.n", "reprompt": 1, "key": "2.b",
+                 "secureNote": {"type": 0}, "deletedDate": "2026-12-22"},
+                {"id": "passport", "name": "2.n", "reprompt": 0,
+                 "key": "2.c", "organizationId": "o"},
+                {"id": "keyless", "name": "2.n", "reprompt": 0},
+            ],
+        }))
+        .unwrap();
+        let (entries, left_out_keys) =
+            sync.entries(&std::collections::HashMap::new());
+        assert_eq!(entries.len(), 1);
+        let key = |org_id: Option<&str>, key: &str| crate::db::ItemKey {
+            org_id: org_id.map(ToString::to_string),
+            key: key.to_string(),
+        };
+        assert_eq!(left_out_keys, [key(None, "2.b"), key(Some("o"), "2.c")]);
     }
 
     #[test]

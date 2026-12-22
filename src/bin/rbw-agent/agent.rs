@@ -210,6 +210,22 @@ async fn handle_request(
             .await?;
             true
         }
+        rbw::protocol::Action::AttachmentKey {
+            key,
+            entry_key,
+            org_id,
+        } => {
+            crate::actions::attachment_key(
+                sock,
+                state.clone(),
+                &environment,
+                key,
+                entry_key.as_deref(),
+                org_id.as_deref(),
+            )
+            .await?;
+            true
+        }
         rbw::protocol::Action::OpenEntries { entries } => {
             crate::actions::open_entries(sock, state.clone(), entries)
                 .await?;

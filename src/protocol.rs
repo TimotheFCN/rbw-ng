@@ -256,6 +256,15 @@ pub enum Action {
     SealEntry {
         entry: crate::db::Entry,
     },
+    // The key that decrypts the contents of an attachment, for rbw to
+    // decrypt them itself: they can be too large for the agent's socket.
+    // `key` is the attachment's encrypted key. Answered with
+    // Response::AttachmentKey.
+    AttachmentKey {
+        key: String,
+        entry_key: Option<String>,
+        org_id: Option<String>,
+    },
     ClipboardStore {
         text: Secret,
     },
@@ -454,6 +463,10 @@ pub enum Response {
     },
     Sealed {
         sealed: Option<crate::api::SealedCipher>,
+    },
+    // base64 of the key's 64 bytes
+    AttachmentKey {
+        key: Secret,
     },
     Version {
         version: u32,

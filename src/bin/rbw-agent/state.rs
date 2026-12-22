@@ -660,6 +660,7 @@ mod test {
                 name: cipherstring.to_string(),
             }],
             &[],
+            &[],
         );
         minted.forget_known(&known);
         assert!(!minted.contains(&cipherstring.fingerprint()));
