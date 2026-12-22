@@ -15,6 +15,22 @@
 // entry that was saved again since, which can hold what the entry holds
 // now, or anything else.
 //
+// Attachments are known by their name and their key. The official clients
+// ask for the master password before they show an item with reprompt, whose
+// place in a list only says that it has some, so it keeps both closed. The
+// keys are apart from the values: the agent never decrypts one as a value,
+// and gives out nothing else as an attachment's key (see
+// Known::closing_attachment_key).
+//
+// The server says what an attachment's key is, though, and could name the key
+// of an item there, for rbw to decrypt a value of that item with instead of a
+// file. It can have kept an older encryption of the key, whose fingerprint
+// the agent never saw, so the agent compares the keys themselves, with those
+// of every item of the last sync, in the trash or not. What remains is an
+// item that the server leaves out of that sync altogether, or sends without
+// its key or with another one: the agent then doesn't know the key, and
+// can't tell it from an attachment's.
+//
 // The entries' reprompt flags are neither encrypted nor authenticated, and
 // the local copy of the vault is a file that any program of the user can
 // change. So the agent takes what it knows only from what it synced from
@@ -43,6 +59,11 @@ pub struct Known {
     // fingerprint -> the id of the entry whose reprompt keeps the value
     // closed, or None for one that opens without asking
     values: std::collections::HashMap<[u8; 32], Option<String>>,
+    // the same for the encrypted keys of attachments
+    attachment_keys: std::collections::HashMap<[u8; 32], Option<String>>,
+    // the encrypted keys of the items, those that aren't among the entries
+    // included, none of which is an attachment's
+    item_keys: std::collections::BTreeSet<rbw::db::ItemKey>,
     // the entries with reprompt
     reprompt: std::collections::BTreeSet<String>,
 }
@@ -52,9 +73,19 @@ impl Known {
         entries: &[rbw::db::Entry],
         folders: &[rbw::db::Folder],
         collections: &[rbw::db::Collection],
+        left_out_keys: &[rbw::db::ItemKey],
     ) -> Self {
-        let mut known = Self::default();
+        let mut known = Self {
+            item_keys: left_out_keys.iter().cloned().collect(),
+            ..Self::default()
+        };
         for entry in entries {
+            known.item_keys.extend(entry.key.as_ref().map(|key| {
+                rbw::db::ItemKey {
+                    org_id: entry.org_id.clone(),
+                    key: key.clone(),
+                }
+            }));
             let reprompt = entry.master_password_reprompt();
             let closing = reprompt.then(|| entry.id.clone());
             if reprompt {
@@ -84,7 +115,15 @@ impl Known {
                 .as_deref()
                 .and_then(|blob| rbw::blob::Sealed::parse(blob).ok())
             {
-                known.insert(sealed.fingerprint(), closing);
+                known.insert(sealed.fingerprint(), closing.clone());
+            }
+            for attachment in entry.attachments() {
+                known.add(&attachment.file_name, closing.clone());
+                if let Some(key) =
+                    attachment.key.as_deref().and_then(fingerprint)
+                {
+                    insert(&mut known.attachment_keys, key, closing.clone());
+                }
             }
         }
         for folder in folders {
@@ -93,24 +132,23 @@ impl Known {
         for collection in collections {
             known.add(&collection.name, None);
         }
+        // the server could name a value there too
+        let values = &known.values;
+        known
+            .attachment_keys
+            .retain(|key, _| !values.contains_key(key));
         known
     }
 
     fn add(&mut self, value: &str, closing: Option<String>) {
         // a value that doesn't parse can't be decrypted either
-        if let Ok(cipherstring) = rbw::cipherstring::CipherString::new(value)
-        {
-            self.insert(cipherstring.fingerprint(), closing);
+        if let Some(fingerprint) = fingerprint(value) {
+            self.insert(fingerprint, closing);
         }
     }
 
-    // A value that an entry's reprompt keeps closed stays closed wherever
-    // else it is.
     fn insert(&mut self, fingerprint: [u8; 32], closing: Option<String>) {
-        let known = self.values.entry(fingerprint).or_default();
-        if closing.is_some() {
-            *known = closing;
-        }
+        insert(&mut self.values, fingerprint, closing);
     }
 
     // What keeps the value or sealed item with this fingerprint closed, or
@@ -136,6 +174,24 @@ impl Known {
             Some(_) => None,
             None => Some(Closed::Unknown),
         }
+    }
+
+    // The same for the encrypted key of an attachment. Anything else is
+    // unknown here, whatever it is elsewhere in the vault.
+    pub fn closing_attachment_key(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Option<Closed> {
+        self.attachment_keys
+            .get(fingerprint)
+            .map_or(Some(Closed::Unknown), |closing| {
+                closing.clone().map(Closed::Entry)
+            })
+    }
+
+    // The encrypted keys of the items, which aren't an attachment's.
+    pub fn item_keys(&self) -> impl Iterator<Item = &rbw::db::ItemKey> {
+        self.item_keys.iter()
     }
 
     // What keeps an entry of the local copy closed: its reprompt, by what
@@ -172,6 +228,25 @@ impl Known {
     }
 }
 
+fn fingerprint(value: &str) -> Option<[u8; 32]> {
+    rbw::cipherstring::CipherString::new(value)
+        .ok()
+        .map(|cipherstring| cipherstring.fingerprint())
+}
+
+// A value that an entry's reprompt keeps closed stays closed wherever else
+// it is.
+fn insert(
+    known: &mut std::collections::HashMap<[u8; 32], Option<String>>,
+    fingerprint: [u8; 32],
+    closing: Option<String>,
+) {
+    let known = known.entry(fingerprint).or_default();
+    if closing.is_some() {
+        *known = closing;
+    }
+}
+
 // The MACs that let a later agent trust the local copy of the vault (see
 // Db::known_mac and Db::reprompt_mac).
 pub struct Macs {
@@ -202,7 +277,12 @@ fn verify(keys: &rbw::locked::Keys, known: &Known, mac: &str) -> bool {
 // it under the vault key, so that no other program changed it.
 pub fn trusted(keys: &rbw::locked::Keys, db: &rbw::db::Db) -> Option<Known> {
     let mac = db.known_mac.as_deref()?;
-    let known = Known::new(&db.entries, &db.folders, &db.collections);
+    let known = Known::new(
+        &db.entries,
+        &db.folders,
+        &db.collections,
+        &db.left_out_keys,
+    );
     verify(keys, &known, mac).then_some(known)
 }
 
@@ -240,17 +320,44 @@ fn known_digest(
     for id in &known.reprompt {
         update_id(&mut digest, id);
     }
-    let mut sorted: Vec<_> = known.values.iter().collect();
-    sorted.sort();
-    for (fingerprint, closing) in sorted {
-        digest.update(fingerprint);
-        match closing {
-            None => digest.update(&[0]),
-            Some(id) => {
-                digest.update(&[1]);
-                update_id(&mut digest, id);
+    // the keys of attachments with bytes of their own, after the values: a
+    // vault without attachments has the MAC that rbw-ng agents from before
+    // them make and check
+    for (known, [open, closed]) in
+        [(&known.values, [0, 1]), (&known.attachment_keys, [2, 3])]
+    {
+        let mut sorted: Vec<_> = known.iter().collect();
+        sorted.sort();
+        for (fingerprint, closing) in sorted {
+            digest.update(fingerprint);
+            match closing {
+                None => digest.update(&[open]),
+                Some(id) => {
+                    digest.update(&[closed]);
+                    update_id(&mut digest, id);
+                }
             }
         }
+    }
+    // The keys of the items only matter to those of attachments, so they
+    // don't change the MAC of a vault without any either. As a hash, they
+    // are one more entry, with a byte of its own.
+    if !known.attachment_keys.is_empty() {
+        use sha2::Digest as _;
+
+        let mut keys = sha2::Sha256::new();
+        for rbw::db::ItemKey { org_id, key } in &known.item_keys {
+            for text in [org_id.as_deref().unwrap_or_default(), key] {
+                keys.update(
+                    u64::try_from(text.len())
+                        .unwrap_or(u64::MAX)
+                        .to_be_bytes(),
+                );
+                keys.update(text.as_bytes());
+            }
+        }
+        digest.update(&keys.finalize());
+        digest.update(&[4]);
     }
     digest
 }
@@ -327,6 +434,7 @@ mod test {
             archived: false,
             read_only: false,
             blob: None,
+            attachments: None,
         }
     }
 
@@ -465,7 +573,7 @@ mod test {
     }
 
     fn known(entries: &[rbw::db::Entry]) -> Known {
-        Known::new(entries, &[], &[])
+        Known::new(entries, &[], &[], &[])
     }
 
     fn fingerprint(value: &str) -> [u8; 32] {
@@ -499,7 +607,7 @@ mod test {
             }],
             ..rbw::db::Db::default()
         };
-        let known = Known::new(&db.entries, &db.folders, &db.collections);
+        let known = known_of(&db);
         db.known_mac = Some(macs(keys, &known).known);
         db
     }
@@ -508,7 +616,7 @@ mod test {
     fn the_vault_opens_but_what_reprompt_keeps_closed() {
         let keys = keys(37);
         let db = db(&keys);
-        let known = Known::new(&db.entries, &db.folders, &db.collections);
+        let known = known_of(&db);
         for entry in &db.entries {
             let protected = entry.protected_values();
             entry
@@ -754,11 +862,191 @@ mod test {
         );
     }
 
+    fn attachment(keys: &rbw::locked::Keys, id: &str) -> rbw::db::Attachment {
+        rbw::db::Attachment {
+            id: id.to_string(),
+            file_name: encrypt(keys, id),
+            key: Some(wrapped_key(keys)),
+            size: 65,
+        }
+    }
+
+    fn wrapped_key(keys: &rbw::locked::Keys) -> String {
+        rbw::cipherstring::CipherString::encrypt_key(
+            keys,
+            &rbw::locked::Keys::generate(rbw::locked::KeyKind::AesCbcHmac),
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    fn closing_key(known: &Known, key: &str) -> Option<Closed> {
+        known.closing_attachment_key(&fingerprint(key))
+    }
+
+    #[test]
+    fn attachments_are_known_by_name_and_key() {
+        let keys = keys(37);
+        let mut entries = db(&keys).entries;
+        // the last is without reprompt, and its item has a key
+        entries.swap(3, 4);
+        for entry in &mut entries {
+            entry.attachments = Some(vec![attachment(&keys, &entry.id)]);
+            entry.key = Some(wrapped_key(&keys));
+        }
+        let known = known(&entries);
+        for entry in &entries {
+            let closed = entry
+                .master_password_reprompt()
+                .then(|| Closed::Entry(entry.id.clone()));
+            assert_eq!(closed.is_none(), entry.id == "note");
+            let attachment = &entry.attachments()[0];
+            let key = attachment.key.as_deref().unwrap();
+            assert_eq!(closing(&known, &attachment.file_name), closed);
+            assert_eq!(closing_key(&known, key), closed);
+            // neither passes for the other, nor does another key or value
+            assert_eq!(closing(&known, key), Some(Closed::Unknown));
+            for other in [
+                &attachment.file_name,
+                &entry.name,
+                entry.key.as_ref().unwrap(),
+                &wrapped_key(&keys),
+            ] {
+                assert_eq!(closing_key(&known, other), Some(Closed::Unknown));
+            }
+        }
+    }
+
+    // by a server that means to get it out of the agent
+    #[test]
+    fn a_value_isnt_an_attachments_key() {
+        let keys = keys(37);
+        let mut entries = entries(&keys);
+        let planted = entries[1].name.clone();
+        entries[4].attachments = Some(vec![rbw::db::Attachment {
+            key: Some(planted.clone()),
+            ..attachment(&keys, "a")
+        }]);
+        assert_eq!(
+            closing_key(&known(&entries), &planted),
+            Some(Closed::Unknown)
+        );
+    }
+
+    #[test]
+    fn the_mac_vouches_for_the_keys_of_items_beside_attachments() {
+        let keys = keys(37);
+        let mut db = db(&keys);
+        let item_key = |org_id: Option<&str>| rbw::db::ItemKey {
+            org_id: org_id.map(ToString::to_string),
+            key: wrapped_key(&keys),
+        };
+        // without attachments nothing asks for them, and an agent from
+        // before them has the same MAC
+        db.left_out_keys = vec![item_key(None)];
+        db.entries[0].key = Some(wrapped_key(&keys));
+        assert!(trusted(&keys, &db).is_some());
+
+        db.entries[0].attachments = Some(vec![attachment(&keys, "a")]);
+        db.left_out_keys.push(item_key(Some("org")));
+        db.known_mac = Some(macs(&keys, &known_of(&db)).known);
+        let known = trusted(&keys, &db).unwrap();
+        assert_eq!(known.item_keys().count(), 3);
+        db.left_out_keys.reverse();
+        assert!(trusted(&keys, &db).is_some());
+        // left out, changed or of another organization
+        let left_out = db.left_out_keys.clone();
+        for changed in [
+            vec![],
+            left_out[..1].to_vec(),
+            vec![left_out[0].clone(), item_key(None)],
+            left_out
+                .iter()
+                .map(|item| rbw::db::ItemKey {
+                    org_id: None,
+                    key: item.key.clone(),
+                })
+                .collect(),
+        ] {
+            db.left_out_keys = changed;
+            assert!(trusted(&keys, &db).is_none());
+        }
+        db.left_out_keys = left_out;
+        db.entries[0].key = None;
+        assert!(trusted(&keys, &db).is_none());
+    }
+
+    #[test]
+    fn the_mac_vouches_for_attachments_too() {
+        let keys = keys(37);
+        // of a local copy from before attachments, and of a vault without
+        // any
+        let mut db = db(&keys);
+        let mac = db.known_mac.clone();
+        assert!(trusted(&keys, &db).is_some());
+        for entry in &mut db.entries {
+            entry.attachments = Some(vec![]);
+        }
+        assert!(trusted(&keys, &db).is_some());
+
+        db.entries[0].attachments = Some(vec![attachment(&keys, "a")]);
+        assert!(trusted(&keys, &db).is_none());
+        db.known_mac = Some(macs(&keys, &known_of(&db)).known);
+        assert_ne!(db.known_mac, mac);
+        assert_eq!(trusted(&keys, &db), Some(known_of(&db)));
+        // moved to an entry without reprompt, swapped for others, or left
+        // out, as by a version that doesn't know them
+        let attachments = db.entries[0].attachments.take();
+        assert!(trusted(&keys, &db).is_none());
+        db.entries[3].attachments = attachments;
+        assert!(trusted(&keys, &db).is_none());
+        let [a, b] = ["a", "b"].map(|id| attachment(&keys, id));
+        db.entries[0].attachments = Some(vec![a.clone()]);
+        db.entries[3].attachments = Some(vec![b.clone()]);
+        db.known_mac = Some(macs(&keys, &known_of(&db)).known);
+        assert!(trusted(&keys, &db).is_some());
+        for (first, second) in [
+            (
+                rbw::db::Attachment {
+                    key: b.key.clone(),
+                    ..a.clone()
+                },
+                rbw::db::Attachment {
+                    key: a.key.clone(),
+                    ..b.clone()
+                },
+            ),
+            (
+                rbw::db::Attachment {
+                    file_name: b.file_name.clone(),
+                    ..a.clone()
+                },
+                rbw::db::Attachment {
+                    file_name: a.file_name,
+                    ..b
+                },
+            ),
+        ] {
+            db.entries[0].attachments = Some(vec![first]);
+            db.entries[3].attachments = Some(vec![second]);
+            assert!(trusted(&keys, &db).is_none());
+        }
+    }
+
+    fn known_of(db: &rbw::db::Db) -> Known {
+        Known::new(
+            &db.entries,
+            &db.folders,
+            &db.collections,
+            &db.left_out_keys,
+        )
+    }
+
     #[test]
     fn the_mac_vouches_for_the_vault_with_the_vault_key() {
         let keys = keys(37);
         let db = db(&keys);
-        let known = Known::new(&db.entries, &db.folders, &db.collections);
+        let known = known_of(&db);
         assert_eq!(trusted(&keys, &db), Some(known));
         assert_eq!(trusted(&self::keys(41), &db), None);
 
@@ -804,13 +1092,7 @@ mod test {
         db.known_mac = Some("not base64!".to_string());
         assert_eq!(trusted(&keys, &db), None);
         // the MAC of older agents passes for none
-        db.known_mac = Some(
-            macs(
-                &keys,
-                &Known::new(&db.entries, &db.folders, &db.collections),
-            )
-            .reprompt,
-        );
+        db.known_mac = Some(macs(&keys, &known_of(&db)).reprompt);
         assert_eq!(trusted(&keys, &db), None);
     }
 
@@ -871,7 +1153,7 @@ mod test {
         // the same protected value in two entries
         let notes = db.entries[0].notes.clone();
         db.entries[1].notes = notes;
-        let known = Known::new(&db.entries, &db.folders, &db.collections);
+        let known = known_of(&db);
         assert_eq!(
             macs(&keys, &known).reprompt,
             older_mac(&keys, &db.entries)

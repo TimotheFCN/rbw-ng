@@ -225,6 +225,25 @@ pub enum Error {
     #[error("the icon is larger than 1 MiB")]
     IconTooLarge,
 
+    #[error("failed to download the attachment's file")]
+    AttachmentDownload { source: std::io::Error },
+
+    #[error("failed to read or write the attachment's file")]
+    AttachmentFile { source: std::io::Error },
+
+    // without the address, which can hold a secret
+    #[error("the server says to get the attachment's file {reason}")]
+    AttachmentAddress { reason: String },
+
+    #[error(
+        "the server sent more than the {announced} bytes it announced for \
+         the attachment's file"
+    )]
+    AttachmentTooLarge { announced: u64 },
+
+    #[error("the attachment's file is damaged: {reason}")]
+    InvalidAttachment { reason: String },
+
     #[error("pinentry cancelled")]
     PinentryCancelled,
 
@@ -407,10 +426,15 @@ impl Error {
             Self::InvalidProfile { .. }
             | Self::InvalidGeneratorOptions { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,
-            Self::IconTooLarge | Self::CollectionsUnknown => {
+            Self::IconTooLarge
+            | Self::CollectionsUnknown
+            | Self::AttachmentAddress { .. }
+            | Self::AttachmentTooLarge { .. } => {
                 ErrorCode::Server { status: None }
             }
-            Self::IconRead { .. } => ErrorCode::Network,
+            Self::IconRead { .. } | Self::AttachmentDownload { .. } => {
+                ErrorCode::Network
+            }
             // a value encrypted in a way rbw doesn't decrypt
             Self::UnsupportedEncryption { .. }
             | Self::UnimplementedCipherStringType { .. }

@@ -40,6 +40,11 @@ pub struct Entry {
     // only says its type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<String>,
+    // The entry's attachments, which a V2 account keeps outside the blob.
+    // None when they aren't known: dbs from before rbw-ng 1.23 don't have
+    // them until the next sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<Attachment>>,
 }
 
 impl Entry {
@@ -59,6 +64,13 @@ impl Entry {
     // tells without decrypting the key.
     pub fn has_totp(&self) -> bool {
         matches!(self.data, EntryData::Login { totp: Some(_), .. })
+    }
+
+    // The entry's attachments, none if they aren't known yet. Their names
+    // and keys aren't among the values below, which are those a sealed item
+    // seals.
+    pub fn attachments(&self) -> &[Attachment] {
+        self.attachments.as_deref().unwrap_or_default()
     }
 
     // The encrypted values that an entry with master password reprompt
@@ -579,6 +591,40 @@ pub struct Field {
     pub linked_id: Option<crate::api::LinkedIdType>,
 }
 
+// The key of an item, encrypted with the account's or its organization's.
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+)]
+pub struct ItemKey {
+    pub org_id: Option<String>,
+    pub key: String,
+}
+
+// A file attached to an entry. Its contents stay on the server.
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Eq, PartialEq,
+)]
+pub struct Attachment {
+    pub id: String,
+    // encrypted with the entry's key, or with the account's or the
+    // organization's when the entry has none
+    pub file_name: String,
+    // the key of the file's contents, encrypted like the name. Attachments
+    // from before Bitwarden gave them keys have none: the account's or the
+    // organization's key encrypts their contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    // of the encrypted file, in bytes
+    pub size: u64,
+}
+
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, Eq, PartialEq,
 )]
@@ -678,6 +724,11 @@ pub struct Db {
     pub organizations: Vec<Organization>,
     #[serde(default)]
     pub collections: Vec<Collection>,
+    // the keys of the items that the last sync had but entries leaves out,
+    // those in the trash and of types rbw doesn't know: the agent compares
+    // the keys of attachments with them (see reprompt.rs)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out_keys: Vec<ItemKey>,
     // when the agent last synced, as RFC 3339
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync: Option<String>,
@@ -1177,6 +1228,7 @@ mod tests {
             archived: false,
             read_only: false,
             blob: None,
+            attachments: None,
         });
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), serde_json::to_string(&db).unwrap())

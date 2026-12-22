@@ -33,7 +33,8 @@ fn type_id(data: &rbw::db::EntryData) -> u8 {
 }
 
 // Without secrets: no password, code, notes, custom fields or history,
-// and a login says whether it has a code in hasTotp.
+// and a login says whether it has a code in hasTotp. each_item_json adds the
+// attachments.
 fn item_json(
     entry: &rbw::db::Entry,
     secrets: bool,
@@ -52,6 +53,7 @@ fn item_json(
         "edit": !entry.read_only,
         "revisionDate": entry.revision_date,
         "deletedDate": null,
+        "hasAttachments": !entry.attachments().is_empty(),
     });
     if secrets {
         item["notes"] = json!(open(entry, entry.notes.as_deref()));
@@ -319,13 +321,18 @@ fn each_item_json(
                 org_id: entry.org_id.clone(),
             }
         }));
+        if secrets {
+            wanted.extend(entry.attachments().iter().map(|attachment| {
+                crate::attachments::encrypted_name(entry, attachment)
+            }));
+        }
     }
     let mut plaintexts = crate::actions::decrypt_many(wanted)?.into_iter();
     Ok(entries
         .iter()
         .map(|entry| {
             let mut failed = None;
-            let item =
+            let mut item =
                 item_json(entry, secrets, &mut |entry, cipherstring| {
                     cipherstring?;
                     match plaintexts.next()? {
@@ -341,6 +348,28 @@ fn each_item_json(
                         }
                     }
                 });
+            if secrets {
+                let mut attachments = vec![];
+                for attachment in entry.attachments() {
+                    let name = plaintexts.next().map_or(Ok(None), |name| {
+                        crate::attachments::readable_name(
+                            entry, attachment, name,
+                        )
+                    });
+                    match name {
+                        Ok(name) => {
+                            attachments.push(crate::attachments::json(
+                                attachment,
+                                name.as_deref(),
+                            ));
+                        }
+                        Err(error) => {
+                            failed.get_or_insert(error);
+                        }
+                    }
+                }
+                item["attachments"] = attachments.into();
+            }
             failed.map_or(Ok(item), Err)
         })
         .collect())
@@ -353,7 +382,7 @@ fn items_json(
     each_item_json(entries, secrets)?.into_iter().collect()
 }
 
-fn print_json(value: &Value) -> anyhow::Result<()> {
+pub fn print_json(value: &Value) -> anyhow::Result<()> {
     use std::io::Write as _;
 
     // a list can be large, and stdout itself writes each line apart
@@ -365,7 +394,7 @@ fn print_json(value: &Value) -> anyhow::Result<()> {
         .context("failed to write the JSON")
 }
 
-fn find<'a>(
+pub fn find<'a>(
     db: &'a rbw::db::Db,
     id: &str,
 ) -> anyhow::Result<&'a rbw::db::Entry> {
@@ -1452,6 +1481,7 @@ mod test {
                 archived: false,
                 read_only: false,
                 blob: None,
+                attachments: None,
             })
             .collect()
     }

@@ -82,7 +82,7 @@ value. Some codes carry more:
 | `security_key_canceled` | the person declined on the security key |
 | `reprompt_required` | the entry asks for the master password again; open it with `rbw item unlock` (see [Entries that ask for the master password again](#entries-that-ask-for-the-master-password-again)) |
 | `stale_value` | the value isn't one of the vault as the agent last synced it, most often because it was read from the local copy of the vault just before a sync changed the entry: read the local copy again. No master password opens it (see [Values the agent can't place](#values-the-agent-cant-place)) |
-| `not_found` | no entry or folder with this id, or the entry has no such field |
+| `not_found` | no entry or folder with this id, or the entry has no such field or attachment |
 | `conflict` | the entry changed on the server since the last sync |
 | `missing_revision` | `rbw` has no revision date for the entry, so it can't tell whether the entry changed; run `rbw sync` and try again |
 | `local_state` | the server accepted the change, but the local follow-up failed (refresh, read-back, or output); run `rbw sync` and do not retry the write |
@@ -452,7 +452,8 @@ errors and logs leave them out.
 
 The agent logs in, syncs and listens to the server's notifications, with the
 variables it had when it started, while `rbw` makes the changes to entries
-and folders, and fetches icons (`rbw icon`), with its own. After a change of
+and folders, and fetches icons (`rbw icon`) and attachments, with its own,
+also those that are at another host than the server. After a change of
 proxy, run `rbw stop-agent`, which locks the vault, so that the next command
 starts an agent with the new variables. An agent that runs as a service
 (`rbw ssh-agent install`) takes them from the service manager instead: set
@@ -542,10 +543,14 @@ never by name.
 | `rbw item delete ID` | moves the entry to the trash, where the official clients can restore it |
 | `rbw item favorite ID true\|false` | marks or unmarks the entry as a favorite and prints it as saved |
 | `rbw item move ID [FOLDER_ID]` | moves the entry into a folder, or out of any folder without one, and prints it as saved |
+| `rbw item attachment list ID` | the entry's attachments (see [Attachments](#attachments)) |
+| `rbw item attachment get ID ATTACHMENT_ID --output PATH` | nothing; downloads an attachment to a file |
 | `rbw item collections ID COLLECTION_ID...` | puts an entry of an organization in these collections instead of its own, and prints it as saved |
 
-Without secrets, an entry has no `notes`, `fields` or `passwordHistory`. A
-login has its username and addresses, and `login.hasTotp`, which isn't part
+Without secrets, an entry has no `notes`, `fields`, `passwordHistory` or
+`attachments`. `hasAttachments`, on every entry and not part of Bitwarden's
+format, says whether it has attachments, for a program that marks those
+entries in a list. A login has its username and addresses, and `login.hasTotp`, which isn't part
 of Bitwarden's format, says whether it has a code. A card has only its
 `brand`, an identity its `title` and names, and an SSH key its `publicKey`
 and `keyFingerprint`. Listing without secrets is also faster, since only
@@ -646,13 +651,99 @@ server that doesn't say which collections the entry is in fails with
 These aren't supported yet:
 
 * moving an entry into or out of an organization;
-* saving passkeys (`login.fido2Credentials`).
+* saving passkeys (`login.fido2Credentials`);
+* adding and deleting attachments.
+
+### Attachments
+
+`rbw item get` and `rbw item list --secrets` give an entry's `attachments`,
+and `rbw item attachment list ID` prints them alone, an empty array when
+there are none:
+
+```json
+[{"id":"9d3b...","fileName":"recovery codes.pdf","size":"48213","sizeName":"47.08 KB"}]
+```
+
+This is Bitwarden's item format, without the `url`, which would open the
+encrypted file to whoever has it. `size` is a string, the size in bytes of
+the encrypted file: 50 to 65 bytes more than the file itself. The
+`fileName` is `null`, with a warning on stderr, when it doesn't decrypt. Someone
+else may have chosen it, such as another member of an organization: never
+use it as a path. Keep only its last component, refuse an empty one, `.` and
+`..`, and replace control characters before showing it.
+
+```sh
+rbw item attachment get ID ATTACHMENT_ID --output PATH
+```
+
+downloads one attachment. Nothing is at `PATH` until all of the file is
+downloaded, checked and decrypted; it then gets there in one step, readable
+and writable by its user only. If the download fails or is interrupted,
+nothing is there. A file, a directory or a symlink that is there already
+makes it fail with `invalid_input`; `--force` replaces a file, or a symlink
+to one, itself rather than what it leads to. Nothing replaces a directory, a
+device or a symlink to either, `/dev/stdout` included: use `--stdout`. The name of the attachment is never
+used: `PATH` names the file. While it runs, `rbw` keeps a temporary file,
+`.rbw-*`, in the directory of `PATH`, which only a crash of the computer or
+`SIGKILL` can leave behind.
+
+`--stdout` instead of `--output` writes the file to stdout, also only after
+all of it is checked, and fails with `invalid_input` when stdout is a
+terminal. The encrypted file is in the system's temporary directory
+meanwhile.
+
+The memory that a download takes doesn't depend on the size of the file, and
+nothing of the file goes through the agent, which only gives `rbw` the key
+of that one attachment. There is no progress on stderr. A download has no
+time limit, but fails with `network` after a minute without any data. To
+cancel it, end the `rbw` process.
+
+| Code | Why a download fails |
+| --- | --- |
+| `not_found` | no entry with this id, or no attachment of it with this one |
+| `reprompt_required` | the entry asks for the master password again (see [below](#entries-that-ask-for-the-master-password-again)) |
+| `unsupported` | the attachment has no key of its own, as old ones may; choose "Fix encryption" next to it in the web vault, which uploads it again. Or the file is encrypted in a way that `rbw` doesn't know |
+| `invalid_input` | there is something at `PATH`, its directory doesn't exist, or stdout is a terminal |
+| `server` | the server refused, with its reason; the file is more than 1 MiB larger than its `size`; or its address is one `rbw` doesn't follow (below) |
+| `network` | the server, or the storage the file is on, can't be reached or stopped answering |
+| `other` | what came was changed, cut short or isn't an encrypted attachment, such as a web page; or the file can't be written |
+
+`rbw` asks the server for a link to the file, which works for a short time
+(a minute on Vaultwarden), and for a new one once if it no longer does. The
+link may lead to another host: bitwarden.com keeps files on Azure. Only
+requests to the server itself, with the same scheme, host and port, carry
+the extra headers and the client certificate, and none carries the access
+token. The same holds at every redirect. `rbw` follows a link only to an
+`https` address, or an `http` one if the server's own address is `http`,
+and not to an address on this computer or a private network unless the
+server itself is there, by its address or by where its name leads on this
+computer. Behind a proxy that looks up names itself (any but `socks5://`
+and `socks4://`), only the address counts: `rbw` doesn't look up the name
+then. It follows none to a link-local address, such as
+`169.254.169.254`, but the server's own. A Vaultwarden makes links with its
+`DOMAIN` setting: when `rbw` doesn't follow them, set it to the address
+that `base_url` has. Errors and logs never hold a link.
+
+A local vault from before rbw-ng 1.23 doesn't know which entries have
+attachments until its next sync: `hasAttachments` is `false` and
+`attachments` empty. The attachment commands sync first then, and fail if
+that doesn't tell either.
+
+For people, `rbw attachment list NAME` and `rbw attachment get NAME
+--name FILE --output PATH` do the same, and find the entry as `rbw get` does
+(see below), with the same options. `--name` takes the attachment's name or
+its id. When several attachments have that name, the command fails (`other`)
+and lists their ids. `rbw attachment list` prints the id, the size and the
+name of each attachment, with tabs between them, or with `--raw` the JSON
+above. Line breaks, tabs and other control characters in a name show as
+`?` there, in a pipe too; the JSON has the name as it is.
 
 ### `rbw get`, `rbw list` and `rbw search`
 
 The commands meant for people find entries by name, by address or by id:
-`rbw get`, `rbw code`, `rbw history`, `rbw edit` and `rbw remove` take a
-name, a URI or an id, and `rbw list` and `rbw search` list entries.
+`rbw get`, `rbw code`, `rbw history`, `rbw attachment`, `rbw edit` and
+`rbw remove` take a name, a URI or an id, and `rbw list` and `rbw search`
+list entries.
 
 Archived entries are left out of these, as they are of `rbw item list`, of
 the SSH agent and of the official clients. A name or an address never finds
@@ -778,12 +869,15 @@ An entry with Bitwarden's master password re-prompt has `"reprompt": 1`.
 While the vault is unlocked, everything of it stays closed but its name and
 what `rbw item list` shows: a login's username and addresses, a card's brand,
 an identity's title and names, an SSH key's public key and fingerprint. Its
-notes, custom fields and password history stay closed too. With
+notes, custom fields and password history stay closed too, and so do the
+names of its attachments and the attachments themselves; `hasAttachments`
+still says that it has some. With
 `RBW_NONINTERACTIVE`, reading a closed value fails with `reprompt_required`,
 and `rbw item list --secrets` lists the entry as `rbw item list` does; in a
 terminal, pinentry asks for the master password. The same goes for
 `rbw get` (with `--field`, `--full`, `--raw` or `--clipboard` too),
-`rbw code`, `rbw history`, `rbw edit` and `rbw remove`: without the master
+`rbw code`, `rbw history`, `rbw attachment`, `rbw edit` and `rbw remove`:
+without the master
 password they fail and print nothing, rather than show the entry without
 its closed values. `rbw get --field` still reads what `rbw item list`
 shows without asking: a login's `username` and `uris`, a card's `brand`, an
@@ -843,8 +937,8 @@ can still:
 ### Values the agent can't place
 
 The agent decrypts only the values of the vault as it last synced it, its
-sealed items and the names of its folders and collections, in every
-account. Anything else fails with `stale_value`, in a terminal too, and
+sealed items, the names and keys of its attachments, and the names of its
+folders and collections, in every account. Anything else fails with `stale_value`, in a terminal too, and
 neither the master password nor `rbw item unlock` opens it:
 
 * most often, a value that a program read from the local copy of the vault
@@ -857,7 +951,8 @@ neither the master password nor `rbw item unlock` opens it:
 
 `rbw` handles the first case by itself for the commands that only read:
 `get`, `list`, `search`, `code`, `history`, `item get`, `item list`,
-`item code`, `folder list`, `collection list` and `organization list`. On
+`item code`, `attachment list` and `attachment get` (under `item`
+too), `folder list`, `collection list` and `organization list`. On
 `stale_value`, such a command has the agent sync, reads the local copy
 again and runs once more; it fails with `stale_value` only if that fails
 too. Other commands fail with `stale_value` before they change anything;
@@ -903,6 +998,8 @@ and the error codes are the same, and so is every way of unlocking.
 * The personal entries of such an account are sealed whole, rather than
   value by value. The agent opens them, and keeps the values of an entry
   that asks for the master password again closed as it does for the others.
+* Attachments stay outside the sealed entry, and are read as in the other
+  accounts.
 * `create` and `edit` seal the personal entries of such an account, as the
   official clients do. An edit keeps what `rbw` doesn't save of a sealed
   entry, values of a newer format included. Editing an entry saved before
