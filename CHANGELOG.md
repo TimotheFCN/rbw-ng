@@ -60,9 +60,11 @@
   names the attachment that can't be opened anymore, or says that rbw can't
   tell.
 * A program could have the agent encrypt values with the own key of an entry
-  that asks for the master password again, without that password. The agent
-  now wants the entry to have been opened since the vault was unlocked. The
-  first edit after the update makes it sync once.
+  that asks for the master password again, without that password, and, on an
+  account with Bitwarden's newer encryption, by editing the local copy of the
+  vault, have it seal a whole item with that key. The agent now wants the
+  entry to have been opened since the vault was unlocked. The first edit
+  after the update makes it sync once.
 * When a login or a token refresh failed in a way rbw doesn't know, the
   agent's log quoted the server's whole response, which could hold control
   characters and tokens. It now has only the server's message, made safe in

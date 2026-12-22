@@ -1329,6 +1329,16 @@ def v2_seal_over(rbw, before, entry_id, bank_id):
     answer = seal_over({**current, "blob": local_entry(db, bank_id)["blob"]})
     check("nor over another entry's sealed item, which reprompt keeps closed",
           answer.get("code") == {"code": "reprompt_required"}, str(answer))
+    # what the caller writes would be sealed with the closed entry's key
+    bank = local_entry(db, bank_id)
+    answer = seal_over({**current, "key": bank["key"]})
+    check("nor with the key of such an entry",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
+    unsealed = next(entry for entry in db["entries"] if not entry.get("blob")
+                    and not entry["org_id"] and not entry["master_password_reprompt"])
+    answer = seal_over({**unsealed, "id": entry_id, "key": bank["key"]})
+    check("nor when the entry isn't sealed yet",
+          answer.get("code") == {"code": "reprompt_required"}, str(answer))
 
 
 def untrusted_local_copies(rbw, quiet, password, before, entry_id):
