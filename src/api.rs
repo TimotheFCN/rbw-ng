@@ -1456,6 +1456,22 @@ fn get_ignore_case<'a>(
         .map(|(_, v)| v)
 }
 
+fn text<'a>(object: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    get_ignore_case(object.as_object()?, key)?.as_str()
+}
+
+// The attachments of a cipher of the server.
+fn attachments_of(
+    server: &serde_json::Value,
+) -> impl Iterator<Item = &serde_json::Value> {
+    server
+        .as_object()
+        .and_then(|server| get_ignore_case(server, "attachments"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
 // a PUT replaces the whole cipher, and the server resets whatever the
 // request leaves out. rbw's db doesn't hold everything the server does, so
 // take these from the server's copy: without them an edit would unmark a
@@ -1520,6 +1536,164 @@ fn keep_server_data(
             keep_login_data(req_data, server_data, now);
         }
     }
+}
+
+// Whether the edit gives a key of its own to a cipher that has none on the
+// server, but attachments, which the account's or the organization's key
+// encrypts: it would leave them unreadable. The agent gives a key only to a
+// cipher without attachments (see SealEntry), and this one got its first
+// since: Vaultwarden doesn't change a cipher's revision date for it, and
+// would take the edit.
+fn strands_attachments(
+    req: &serde_json::Value,
+    server: &serde_json::Value,
+) -> bool {
+    gives_key(req, server) && attachments_of(server).next().is_some()
+}
+
+fn gives_key(req: &serde_json::Value, server: &serde_json::Value) -> bool {
+    text(req, "key").is_some() && text(server, "key").is_none()
+}
+
+// What an edit replaces of a cipher, beside the sealed form of a V2
+// account's.
+const EDITED_CIPHER_KEYS: &[&str] = &[
+    "type",
+    "folderId",
+    "organizationId",
+    "favorite",
+    "reprompt",
+    "archivedDate",
+    "name",
+    "notes",
+    "login",
+    "card",
+    "identity",
+    "secureNote",
+    "sshKey",
+    "fields",
+    "passwordHistory",
+    "key",
+];
+
+// The value of a key, null if there is none.
+fn value_of(object: &serde_json::Value, key: &str) -> serde_json::Value {
+    object
+        .as_object()
+        .and_then(|object| get_ignore_case(object, key))
+        .cloned()
+        .unwrap_or_default()
+}
+
+// The attachments of a cipher, by their ids and encrypted keys.
+fn attachment_keys(
+    server: &serde_json::Value,
+) -> std::collections::BTreeMap<&str, Option<&str>> {
+    attachments_of(server)
+        .filter_map(|listed| Some((text(listed, "id")?, text(listed, "key"))))
+        .collect()
+}
+
+// Whether a cipher is as the server answered to an edit, so that undoing
+// the edit undoes nothing else: neither what the undo would overwrite, nor
+// an attachment that is encrypted with the key that the edit gave it.
+//
+// The revision date alone doesn't tell. A server can keep it to the second,
+// but answer to the edit with more digits, and two edits can have the same.
+fn is_as_edited(saved: &serde_json::Value, now: &serde_json::Value) -> bool {
+    EDITED_CIPHER_KEYS
+        .iter()
+        .all(|key| value_of(saved, key) == value_of(now, key))
+        && text(saved, "data") == text(now, "data")
+        && attachment_keys(saved) == attachment_keys(now)
+}
+
+// What an edit that gave a cipher a key, which `saved` has, ended up as,
+// after it couldn't be undone because of `source`. `now` is the cipher as the
+// server has it then, if it could be asked.
+fn after_failed_undo(
+    saved: &serde_json::Value,
+    now: Option<&serde_json::Value>,
+    source: Error,
+) -> Result<SavedCipher> {
+    let Some(now) = now else {
+        return Err(attachments_unclear(saved, source));
+    };
+    let key = text(now, "key");
+    if key.is_none() {
+        // it was undone all the same
+        return Err(Error::CipherOutOfDate);
+    }
+    if key != text(saved, "key") {
+        // the same key encrypted again, or another one
+        return Err(attachments_unclear(saved, source));
+    }
+    let listed = attachment_keys(saved);
+    let now_listed = attachment_keys(now);
+    if now_listed.keys().any(|id| !listed.contains_key(id)) {
+        // added since, by a client that knew the new key or by one that
+        // didn't
+        return Err(attachments_unclear(now, source));
+    }
+    let stranded: Vec<_> = listed
+        .into_iter()
+        .filter(|(id, key)| now_listed.get(id) == Some(key))
+        .map(|(id, _)| id)
+        .collect();
+    if stranded.is_empty() {
+        return Ok(SavedCipher::from_response(now));
+    }
+    Err(Error::AttachmentsStranded {
+        attachments: quoted(stranded),
+        source: Box::new(source),
+    })
+}
+
+fn attachments_unclear(server: &serde_json::Value, source: Error) -> Error {
+    Error::AttachmentsUnclear {
+        attachments: quoted(attachment_keys(server).into_keys()),
+        source: Box::new(source),
+    }
+}
+
+// Ids for an error, as the server can send anything there.
+fn quoted<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    ids.into_iter()
+        .map(|id| format!("{id:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// The request that puts a cipher back as it was on the server before `req`
+// changed it. `now` is the cipher as the server has it since.
+fn undo_request(
+    req: &serde_json::Value,
+    before: &serde_json::Value,
+    now: &serde_json::Value,
+) -> serde_json::Value {
+    let mut undo = serde_json::Map::new();
+    for key in EDITED_CIPHER_KEYS {
+        undo.insert((*key).to_string(), value_of(before, key));
+    }
+    undo.insert("encryptedFor".to_string(), value_of(req, "encryptedFor"));
+    undo.insert(
+        "lastKnownRevisionDate".to_string(),
+        value_of(now, "revisionDate"),
+    );
+    let mut undo = serde_json::Value::Object(undo);
+    if let Some(data) =
+        text(before, "data").filter(|data| crate::blob::is_blob(data))
+    {
+        seal_request(
+            &mut undo,
+            &SealedCipher {
+                data: data.to_string(),
+                key: None,
+                key_id: text(req, "encryptedByKeyId").map(str::to_string),
+            },
+        );
+    }
+    undo
 }
 
 fn keep_login_data(
@@ -2610,6 +2784,9 @@ impl Client {
             seal_request(&mut req, sealed);
         }
         let server = self.cipher(access_token, id)?;
+        if strands_attachments(&req, &server) {
+            return Err(Error::CipherOutOfDate);
+        }
         keep_server_data(
             &mut req,
             &server,
@@ -2631,21 +2808,99 @@ impl Client {
                 serde_json::Value::String(revision_date.to_string()),
             );
         }
+        let gives_key = gives_key(&req, &server);
+        let saved = match self.put_cipher(access_token, id, &req) {
+            // The server can have saved it all the same. An attachment that
+            // it lists can be from before or from after, by a client that
+            // knew the new key, so this undoes nothing.
+            Err(
+                error @ (Error::Reqwest { .. }
+                | Error::ResponseAfterWrite { .. }
+                | Error::RequestFailed { .. }),
+            ) if gives_key => {
+                return Err(match self.cipher(access_token, id) {
+                    Ok(now)
+                        if text(&now, "key") == text(&req, "key")
+                            && attachments_of(&now).next().is_some() =>
+                    {
+                        attachments_unclear(&now, error)
+                    }
+                    _ => error,
+                });
+            }
+            saved => saved?,
+        };
+        // an attachment that was added after the server was asked above
+        if gives_key && attachments_of(&saved).next().is_some() {
+            return self.undo_edit(access_token, id, &req, &server, &saved);
+        }
+        Ok(SavedCipher::from_response(&saved))
+    }
+
+    // Puts a cipher back as it was `before` the edit `req`, which gave it a
+    // key while another client added attachments: they are readable again
+    // then, and the edit can be made again without giving it a key. `saved`
+    // is the server's answer to the edit.
+    fn undo_edit(
+        &self,
+        access_token: &str,
+        id: &str,
+        req: &serde_json::Value,
+        before: &serde_json::Value,
+        saved: &serde_json::Value,
+    ) -> Result<SavedCipher> {
+        // Vaultwarden takes a change that knows of a revision a second or two
+        // older than the last one, and would lose what another client saved
+        // since
+        let now = match self.cipher(access_token, id) {
+            Ok(now) => now,
+            Err(source) => return Err(attachments_unclear(saved, source)),
+        };
+        if !is_as_edited(saved, &now) {
+            return after_failed_undo(
+                saved,
+                Some(&now),
+                Error::CipherOutOfDate,
+            );
+        }
+        match self.put_cipher(
+            access_token,
+            id,
+            &undo_request(req, before, &now),
+        ) {
+            Ok(_) | Err(Error::ResponseAfterWrite { .. }) => {
+                Err(Error::CipherOutOfDate)
+            }
+            // the server can have done it before the answer got lost
+            Err(source) => after_failed_undo(
+                saved,
+                self.cipher(access_token, id).ok().as_ref(),
+                source,
+            ),
+        }
+    }
+
+    // Replaces the cipher, and returns it as the server has it then.
+    fn put_cipher(
+        &self,
+        access_token: &str,
+        id: &str,
+        req: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
         let client = self.blocking_reqwest_client()?;
         let res = client
             .put(self.api_url(&cipher_path(id, &[])?))
             .header("Authorization", format!("Bearer {access_token}"))
-            .json(&req)
+            .json(req)
             .send()
             .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
             reqwest::StatusCode::OK => {
-                let json = res.json_with_path().map_err(|source| {
+                res.json_with_path().map_err(|source| {
                     Error::ResponseAfterWrite {
                         source: Box::new(source),
                     }
-                })?;
-                Ok(SavedCipher::from_response(&json))
+                })
             }
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
@@ -4844,6 +5099,188 @@ mod tests {
             .unwrap_err()
     }
 
+    fn note(client: &Client, sealed: &SealedCipher) -> Result<SavedCipher> {
+        client.edit(
+            "token",
+            "u",
+            "c",
+            None,
+            "2.new",
+            &crate::db::EntryData::SecureNote,
+            &[],
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            Some(sealed),
+        )
+    }
+
+    // What the server answers when an attachment comes between asking it for
+    // the cipher and changing it, and when something else happens then.
+    const BEFORE: (u16, &str) =
+        (200, r#"{"name":"2.old","attachments":null}"#);
+    const STRANDED: (u16, &str) =
+        (200, r#"{"id":"c","key":"2.k","attachments":[{"id":"a"}]}"#);
+    const SAVED: (u16, &str) = (200, r#"{"id":"c","key":"2.k"}"#);
+    const FAILED: (u16, &str) = (500, "");
+    const REWRAPPED: (u16, &str) =
+        (200, r#"{"id":"c","key":"2.j","attachments":[{"id":"a"}]}"#);
+    const TAKEN_ALONG: (u16, &str) = (
+        200,
+        r#"{"id":"c","key":"2.k","attachments":[{"id":"a","key":"2.b"}]}"#,
+    );
+    const MORE: (u16, &str) = (
+        200,
+        r#"{"id":"c","key":"2.k","attachments":[{"id":"a"},{"id":"b"}]}"#,
+    );
+    const CHANGED: (u16, &str) = (
+        200,
+        r#"{"id":"c","key":"2.k","notes":"2.n",
+            "attachments":[{"id":"a"}]}"#,
+    );
+
+    fn sealed_with_key() -> SealedCipher {
+        SealedCipher {
+            data: "blob".to_string(),
+            key: Some("2.k".to_string()),
+            key_id: None,
+        }
+    }
+
+    #[test]
+    fn an_edit_that_strands_an_attachment_is_undone() {
+        let with_key = sealed_with_key();
+        let without = SealedCipher {
+            key: None,
+            ..with_key.clone()
+        };
+        let edit = |answers: &[(u16, &str)], sealed| {
+            note(&mock_answers(answers, false), sealed)
+        };
+        assert_eq!(edit(&[BEFORE, SAVED], &with_key).unwrap().id, "c");
+        assert_eq!(edit(&[BEFORE, STRANDED], &without).unwrap().id, "c");
+        for undone in [(200, "{}"), (200, "<html>")] {
+            assert!(matches!(
+                edit(&[BEFORE, STRANDED, STRANDED, undone], &with_key),
+                Err(Error::CipherOutOfDate)
+            ));
+        }
+    }
+
+    #[test]
+    fn an_edit_that_isnt_undone_says_what_is_known() {
+        let edit = |answers: &[(u16, &str)]| {
+            note(&mock_answers(answers, false), &sealed_with_key())
+        };
+        let after = |more: &[(u16, &str)]| {
+            edit(&[&[BEFORE, STRANDED], more].concat())
+        };
+        for undone in [
+            &[STRANDED, FAILED, BEFORE][..],
+            // by another client
+            &[BEFORE],
+        ] {
+            assert!(
+                matches!(after(undone), Err(Error::CipherOutOfDate)),
+                "{undone:?}"
+            );
+        }
+        for stranded in [
+            &[STRANDED, FAILED, STRANDED][..],
+            &[STRANDED, FAILED, CHANGED],
+            // another client changed the cipher since the edit
+            &[CHANGED],
+        ] {
+            let error = after(stranded).unwrap_err();
+            assert!(
+                matches!(&error, Error::AttachmentsStranded { attachments, .. }
+                    if attachments == "\"a\""),
+                "{stranded:?} {error}"
+            );
+            assert_eq!(
+                code_of(error),
+                crate::protocol::ErrorCode::LocalState
+            );
+        }
+        for unclear in [
+            &[STRANDED, FAILED, FAILED][..],
+            &[STRANDED, FAILED, REWRAPPED],
+            &[FAILED],
+            &[REWRAPPED],
+        ] {
+            let error = after(unclear).unwrap_err();
+            assert!(
+                matches!(&error, Error::AttachmentsUnclear { attachments, .. }
+                    if attachments == "\"a\""),
+                "{unclear:?} {error}"
+            );
+            assert_eq!(
+                code_of(error),
+                crate::protocol::ErrorCode::LocalState
+            );
+        }
+        assert!(after(&[MORE])
+            .unwrap_err()
+            .to_string()
+            .contains(r#"("a", "b")"#));
+        // nothing is unreadable
+        for fine in [TAKEN_ALONG, SAVED] {
+            assert_eq!(after(&[fine]).unwrap().id, "c", "{fine:?}");
+        }
+
+        // the answer to the edit itself got lost
+        for (now, unclear) in [
+            (STRANDED, true),
+            (SAVED, false),
+            (BEFORE, false),
+            (FAILED, false),
+        ] {
+            let error = edit(&[BEFORE, FAILED, now]).unwrap_err();
+            assert_eq!(
+                matches!(error, Error::AttachmentsUnclear { .. }),
+                unclear,
+                "{now:?} {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn undoing_an_edit_puts_everything_back() {
+        let req = json!({
+            "name": "2.new", "notes": "2.new", "key": "2.k",
+            "encryptedFor": "u", "encryptedByKeyId": "id",
+            "lastKnownRevisionDate": "1", "data": "blob",
+        });
+        let now = json!({"revisionDate": "2", "key": "2.k"});
+        let before = json!({
+            "object": "cipher", "id": "c", "type": 1, "folderId": "f",
+            "organizationId": "o", "favorite": true, "reprompt": 1,
+            "archivedDate": "0", "name": "2.old", "notes": null,
+            "login": {"username": "2.u", "fido2Credentials": [1]},
+            "fields": [{"name": "2.f"}],
+            "passwordHistory": [{"password": "2.p", "lastUsedDate": "0"}],
+            "revisionDate": "1", "key": null, "data": {"name": "2.old"},
+        });
+        assert_eq!(
+            undo_request(&req, &before, &now),
+            json!({
+                "type": 1, "folderId": "f", "organizationId": "o",
+                "favorite": true, "reprompt": 1, "archivedDate": "0",
+                "name": "2.old", "notes": null, "login":
+                    {"username": "2.u", "fido2Credentials": [1]},
+                "card": null, "identity": null, "secureNote": null,
+                "sshKey": null, "fields": [{"name": "2.f"}],
+                "passwordHistory":
+                    [{"password": "2.p", "lastUsedDate": "0"}],
+                "key": null, "encryptedFor": "u",
+                "lastKnownRevisionDate": "2",
+            })
+        );
+    }
+
     // forgetting the login takes a RefreshTokenInvalid (see
     // crate::actions::exchange_refresh_token)
     #[test]
@@ -4879,6 +5316,31 @@ mod tests {
                 classify_refresh_error_res(400, &Body::from_part(body)),
                 Error::RequestFailed { status: 400, .. }
             ));
+        }
+    }
+
+    #[test]
+    fn an_edit_gives_no_key_to_a_cipher_with_attachments() {
+        fn cipher(
+            key: Option<&str>,
+            attachments: &serde_json::Value,
+        ) -> serde_json::Value {
+            json!({"key": key, "attachments": attachments})
+        }
+        let some = json!([{"id": "a"}]);
+        for (req, server, strands) in [
+            (Some("2.k"), cipher(None, &some), true),
+            (Some("2.k"), json!({"Attachments": some}), true),
+            (Some("2.k"), cipher(None, &json!([])), false),
+            (Some("2.k"), cipher(None, &json!(null)), false),
+            (Some("2.k"), cipher(Some("2.k"), &some), false),
+            (None, cipher(None, &some), false),
+        ] {
+            assert_eq!(
+                strands_attachments(&json!({"key": req}), &server),
+                strands,
+                "{req:?} {server}"
+            );
         }
     }
 

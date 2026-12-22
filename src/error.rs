@@ -376,6 +376,30 @@ pub enum Error {
     #[error("the entry changed on the server since it was last synced")]
     CipherOutOfDate,
 
+    // an edit gave the entry a key of its own just after another client
+    // added these attachments, and putting it back as it was failed
+    #[error(
+        "the entry was saved, but attachments that were added elsewhere at \
+         the same moment can't be opened anymore ({attachments}): attach \
+         their files again, and remove these"
+    )]
+    AttachmentsStranded {
+        attachments: String,
+        source: Box<Self>,
+    },
+
+    // the same, but how it ended isn't known
+    #[error(
+        "attachments were added elsewhere while the entry was edited \
+         ({attachments}), and rbw can't tell whether the edit was kept, nor \
+         whether they can still be opened: run `rbw sync`, look at the entry \
+         and try to download them before you remove anything"
+    )]
+    AttachmentsUnclear {
+        attachments: String,
+        source: Box<Self>,
+    },
+
     #[error("invalid profile: {reason}")]
     InvalidProfile { reason: String },
 
@@ -426,7 +450,9 @@ impl Error {
             }
             Self::RegistrationRequired => ErrorCode::RegistrationRequired,
             Self::CipherOutOfDate => ErrorCode::Conflict,
-            Self::ResponseAfterWrite { .. } => ErrorCode::LocalState,
+            Self::ResponseAfterWrite { .. }
+            | Self::AttachmentsStranded { .. }
+            | Self::AttachmentsUnclear { .. } => ErrorCode::LocalState,
             Self::InvalidProfile { .. }
             | Self::InvalidGeneratorOptions { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,

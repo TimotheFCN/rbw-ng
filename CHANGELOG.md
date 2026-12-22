@@ -37,6 +37,14 @@
 
 ### Fixed
 
+* On an account with Bitwarden's newer ("V2") encryption, a file attached
+  by another client while rbw edited an item without a key of its own could
+  end up unreadable: the edit gave the item a key. This is now much rarer:
+  the edit fails with `conflict` instead, and if the file came at the very
+  last moment, rbw first puts the item back as it was. Only if that fails
+  too, or if another client changed the item since, an error (`local_state`)
+  names the attachment that can't be opened anymore, or says that rbw can't
+  tell.
 * When a login or a token refresh failed in a way rbw doesn't know, the
   agent's log quoted the server's whole response, which could hold control
   characters and tokens. It now has only the server's message, made safe in
