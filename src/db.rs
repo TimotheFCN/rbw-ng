@@ -895,6 +895,59 @@ pub(crate) fn temp_file(file: &std::path::Path) -> std::path::PathBuf {
     file.with_file_name(name)
 }
 
+// Removes a file and the temporary files that saving it left behind: an
+// agent that is told to quit exits at once, also between writing a
+// temporary file and renaming it. Fine if there is nothing to remove.
+pub fn remove_with_temp_files(file: &std::path::Path) -> std::io::Result<()> {
+    // the temporary files first, as one may still become the file
+    let temp_files = remove_temp_files(file);
+    let removed = remove_if_there(file);
+    temp_files.and(removed)
+}
+
+fn remove_temp_files(file: &std::path::Path) -> std::io::Result<()> {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+        return Ok(());
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    let mut res = Ok(());
+    for entry in entries {
+        let entry = entry?;
+        if is_temp_file(&entry.file_name(), name) {
+            // one that can't be removed doesn't keep the others
+            let removed = remove_if_there(&entry.path());
+            res = res.and(removed);
+        }
+    }
+    res
+}
+
+// Whether temp_file made this name for a file called `name`.
+fn is_temp_file(candidate: &std::ffi::OsStr, name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let number = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+    candidate
+        .as_bytes()
+        .strip_prefix(name.as_bytes())
+        .and_then(|rest| rest.strip_prefix(b"."))
+        .and_then(|rest| rest.strip_suffix(b".tmp"))
+        .is_some_and(|numbers| {
+            let parts: Vec<_> = numbers.split(|b| *b == b'.').collect();
+            matches!(parts[..], [pid, n] if number(pid) && number(n))
+        })
+}
+
+fn remove_if_there(file: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        res => res,
+    }
+}
+
 impl Db {
     pub fn new() -> Self {
         Self::default()
@@ -1036,14 +1089,8 @@ impl Db {
 
     pub fn remove(server: &str, email: &str) -> Result<()> {
         let file = crate::dirs::db_file(server, email);
-        let res = std::fs::remove_file(&file);
-        if let Err(e) = &res {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok(());
-            }
-        }
-        res.map_err(|source| Error::RemoveDb { source, file })?;
-        Ok(())
+        remove_with_temp_files(&file)
+            .map_err(|source| Error::RemoveDb { source, file })
     }
 
     pub fn needs_login(&self) -> bool {
@@ -1058,6 +1105,45 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_file_takes_its_temporary_files_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server:me@example.com.json");
+        let kept = [
+            "server:me@example.com.json.bak",
+            "server:me@example.com.json.12.tmp",
+            "server:me@example.com.json.12.x.tmp",
+            "server:me@example.com.json.1.2.3.tmp",
+            "server:me@example.com.jsonx.1.2.tmp",
+            "server:also-me@example.com.json",
+            "server:also-me@example.com.json.12.0.tmp",
+        ];
+        for name in kept {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(temp_file(&file), "").unwrap();
+        std::fs::write(temp_file(&file), "").unwrap();
+
+        remove_with_temp_files(&file).unwrap();
+        let left: std::collections::BTreeSet<_> =
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| {
+                    entry.unwrap().file_name().into_string().unwrap()
+                })
+                .collect();
+        assert_eq!(left, kept.map(String::from).into());
+
+        // also when only a temporary file is left, and when nothing is
+        let temp = temp_file(&file);
+        std::fs::write(&temp, "").unwrap();
+        remove_with_temp_files(&file).unwrap();
+        assert!(!temp.exists());
+        remove_with_temp_files(&file).unwrap();
+        remove_with_temp_files(&dir.path().join("none/file")).unwrap();
+    }
 
     #[test]
     fn the_meta_of_a_db_skips_its_entries() {

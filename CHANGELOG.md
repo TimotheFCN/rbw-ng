@@ -21,6 +21,10 @@
   characters and tokens. It now has only the server's message, made safe in
   the same way. So are the server's messages about a wrong password or code,
   which prompts show.
+* `rbw purge` during a sync could leave a temporary copy of the vault file
+  in the cache folder, with the login's tokens and the encrypted entries,
+  which nothing removed later. It now removes such copies, also ones left
+  by an earlier purge or crash.
 
 ## [1.22.1] - 2026-12-20
 
