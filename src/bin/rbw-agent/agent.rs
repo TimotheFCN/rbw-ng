@@ -249,6 +249,7 @@ async fn handle_request(
             crate::actions::encrypt(
                 sock,
                 state.clone(),
+                &environment,
                 plaintext,
                 entry_key.as_deref(),
                 org_id.as_deref(),

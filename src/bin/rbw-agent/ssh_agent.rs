@@ -1097,6 +1097,7 @@ mod tests {
                 known: None,
                 minted: crate::state::Minted::default(),
                 unlocked_entries: std::collections::HashMap::new(),
+                opened_entries: std::collections::HashSet::new(),
                 ssh_approvals: crate::state::SshApprovals::default(),
                 unlock_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 device_approval: crate::device_approval::Slot::default(),

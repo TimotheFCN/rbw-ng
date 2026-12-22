@@ -62,8 +62,13 @@ pub struct Known {
     // the same for the encrypted keys of attachments
     attachment_keys: std::collections::HashMap<[u8; 32], Option<String>>,
     // the encrypted keys of the items, those that aren't among the entries
-    // included, none of which is an attachment's
-    item_keys: std::collections::BTreeSet<rbw::db::ItemKey>,
+    // included, none of which is an attachment's, with what keeps each
+    // closed to a caller that wants something encrypted with it: the
+    // reprompt of its entry, or that no entry has it
+    item_keys: std::collections::BTreeMap<rbw::db::ItemKey, Option<Closed>>,
+    // whether item_keys is what a sync said. A local copy from an agent
+    // that had no MAC for it can say anything there.
+    item_keys_vouched: bool,
     // the entries with reprompt
     reprompt: std::collections::BTreeSet<String>,
 }
@@ -76,18 +81,29 @@ impl Known {
         left_out_keys: &[rbw::db::ItemKey],
     ) -> Self {
         let mut known = Self {
-            item_keys: left_out_keys.iter().cloned().collect(),
+            item_keys: left_out_keys
+                .iter()
+                .map(|key| (key.clone(), Some(Closed::Unknown)))
+                .collect(),
+            item_keys_vouched: true,
             ..Self::default()
         };
         for entry in entries {
-            known.item_keys.extend(entry.key.as_ref().map(|key| {
-                rbw::db::ItemKey {
-                    org_id: entry.org_id.clone(),
-                    key: key.clone(),
-                }
-            }));
             let reprompt = entry.master_password_reprompt();
             let closing = reprompt.then(|| entry.id.clone());
+            if let Some(key) = &entry.key {
+                let closed = known
+                    .item_keys
+                    .entry(rbw::db::ItemKey {
+                        org_id: entry.org_id.clone(),
+                        key: key.clone(),
+                    })
+                    .or_default();
+                // the reprompt of any of its entries keeps it closed
+                if !matches!(closed, Some(Closed::Entry(_))) {
+                    *closed = closing.clone().map(Closed::Entry);
+                }
+            }
             if reprompt {
                 known.reprompt.insert(entry.id.clone());
             }
@@ -191,7 +207,37 @@ impl Known {
 
     // The encrypted keys of the items, which aren't an attachment's.
     pub fn item_keys(&self) -> impl Iterator<Item = &rbw::db::ItemKey> {
-        self.item_keys.iter()
+        self.item_keys.keys()
+    }
+
+    // Whether what the agent knows of the items' keys comes from a sync, or
+    // from a local copy with its MAC.
+    pub fn item_keys_vouched(&self) -> bool {
+        self.item_keys_vouched
+    }
+
+    // What keeps the key of an item closed to a caller that wants something
+    // encrypted with it. The caller names the encrypted key, and an entry of
+    // the local copy can have another entry's there, or an older encryption
+    // of it, so `is_same` compares the keys themselves.
+    pub fn closing_item_key(
+        &self,
+        item_key: &rbw::db::ItemKey,
+        is_same: impl Fn(&rbw::db::ItemKey) -> bool,
+    ) -> Option<Closed> {
+        let named = self.item_keys.get(item_key);
+        if let Some(Some(closed)) = named {
+            return Some(closed.clone());
+        }
+        self.item_keys
+            .iter()
+            .filter_map(|(other, closed)| Some((other, closed.as_ref()?)))
+            // the key of an entry can be one of an item in the trash too
+            .filter(|(_, closed)| {
+                named.is_none() || matches!(closed, Closed::Entry(_))
+            })
+            .find(|(other, _)| is_same(other))
+            .map(|(_, closed)| closed.clone())
     }
 
     // What keeps an entry of the local copy closed: its reprompt, by what
@@ -255,6 +301,8 @@ pub struct Macs {
     // of the values that reprompt keeps closed only, which is what rbw-ng
     // agents from before Known check
     pub reprompt: String,
+    // of the items' keys, if they are vouched for
+    pub item_keys: Option<String>,
 }
 
 pub fn macs(keys: &rbw::locked::Keys, known: &Known) -> Macs {
@@ -265,25 +313,34 @@ pub fn macs(keys: &rbw::locked::Keys, known: &Known) -> Macs {
         reprompt: rbw::base64::encode(
             reprompt_digest(keys, known).finalize().into_bytes(),
         ),
+        item_keys: known.item_keys_vouched.then(|| {
+            rbw::base64::encode(
+                item_keys_digest(keys, known).finalize().into_bytes(),
+            )
+        }),
     }
 }
 
-fn verify(keys: &rbw::locked::Keys, known: &Known, mac: &str) -> bool {
+fn verify(digest: hmac::Hmac<sha2::Sha256>, mac: &str) -> bool {
     rbw::base64::decode(mac)
-        .is_ok_and(|mac| known_digest(keys, known).verify_slice(&mac).is_ok())
+        .is_ok_and(|mac| digest.verify_slice(&mac).is_ok())
 }
 
 // What the local copy of the vault says, if it carries the agent's MAC of
 // it under the vault key, so that no other program changed it.
 pub fn trusted(keys: &rbw::locked::Keys, db: &rbw::db::Db) -> Option<Known> {
     let mac = db.known_mac.as_deref()?;
-    let known = Known::new(
+    let mut known = Known::new(
         &db.entries,
         &db.folders,
         &db.collections,
         &db.left_out_keys,
     );
-    verify(keys, &known, mac).then_some(known)
+    known.item_keys_vouched = db
+        .item_keys_mac
+        .as_deref()
+        .is_some_and(|mac| verify(item_keys_digest(keys, &known), mac));
+    verify(known_digest(keys, &known), mac).then_some(known)
 }
 
 // A key of its own for each MAC, so that no other MAC the vault key makes,
@@ -346,7 +403,7 @@ fn known_digest(
         use sha2::Digest as _;
 
         let mut keys = sha2::Sha256::new();
-        for rbw::db::ItemKey { org_id, key } in &known.item_keys {
+        for rbw::db::ItemKey { org_id, key } in known.item_keys.keys() {
             for text in [org_id.as_deref().unwrap_or_default(), key] {
                 keys.update(
                     u64::try_from(text.len())
@@ -358,6 +415,28 @@ fn known_digest(
         }
         digest.update(&keys.finalize());
         digest.update(&[4]);
+    }
+    digest
+}
+
+// The MAC of the items' keys, with what keeps each closed. Apart from
+// known_digest, which older agents check too.
+fn item_keys_digest(
+    keys: &rbw::locked::Keys,
+    known: &Known,
+) -> hmac::Hmac<sha2::Sha256> {
+    let mut digest = hmac(keys, b"rbw-ng item keys");
+    for (rbw::db::ItemKey { org_id, key }, closed) in &known.item_keys {
+        update_id(&mut digest, org_id.as_deref().unwrap_or_default());
+        update_id(&mut digest, key);
+        match closed {
+            None => digest.update(&[0]),
+            Some(Closed::Entry(id)) => {
+                digest.update(&[1]);
+                update_id(&mut digest, id);
+            }
+            Some(Closed::Unknown) => digest.update(&[2]),
+        }
     }
     digest
 }
@@ -607,8 +686,9 @@ mod test {
             }],
             ..rbw::db::Db::default()
         };
-        let known = known_of(&db);
-        db.known_mac = Some(macs(keys, &known).known);
+        let macs = macs(keys, &known_of(&db));
+        db.known_mac = Some(macs.known);
+        db.item_keys_mac = macs.item_keys;
         db
     }
 
@@ -1030,6 +1110,39 @@ mod test {
             db.entries[0].attachments = Some(vec![first]);
             db.entries[3].attachments = Some(vec![second]);
             assert!(trusted(&keys, &db).is_none());
+        }
+    }
+
+    // Which item each key belongs to, which only the MAC of the keys says for
+    // a vault without attachments.
+    #[test]
+    fn the_keys_of_items_are_vouched_for_apart() {
+        let keys = keys(37);
+        let mut db = db(&keys);
+        for (i, entry) in db.entries.iter_mut().enumerate() {
+            entry.key = Some(encrypt(&keys, &format!("key {i}")));
+        }
+        // an agent from before that MAC wrote the copy
+        db.known_mac = Some(macs(&keys, &known_of(&db)).known);
+        db.item_keys_mac = None;
+        let old = trusted(&keys, &db).unwrap();
+        assert!(!old.item_keys_vouched());
+        // one that doesn't know the keys vouches for none
+        assert_eq!(macs(&keys, &old).item_keys, None);
+
+        db.item_keys_mac = macs(&keys, &known_of(&db)).item_keys;
+        let known = trusted(&keys, &db).unwrap();
+        assert!(known.item_keys_vouched());
+        assert_eq!(known, known_of(&db));
+
+        // the first entry has reprompt, the fourth doesn't
+        let (closed, open) =
+            (db.entries[0].key.clone(), db.entries[3].key.clone());
+        for (first, fourth) in [(open, closed.clone()), (None, closed)] {
+            db.entries[0].key = first;
+            db.entries[3].key = fourth;
+            let known = trusted(&keys, &db).unwrap();
+            assert!(!known.item_keys_vouched());
         }
     }
 

@@ -281,6 +281,8 @@ pub struct State {
     // entries that rbw item unlock opened, by id, with when they were
     // last read
     pub unlocked_entries: std::collections::HashMap<String, LastUse>,
+    // the entries opened since the vault was unlocked, closed again or not
+    pub opened_entries: std::collections::HashSet<String>,
     // signatures the person approved, for the programs that asked
     pub ssh_approvals: SshApprovals,
     pub unlock_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -380,6 +382,7 @@ impl State {
         self.security_version = 1;
         self.views = None;
         self.unlocked_entries.clear();
+        self.opened_entries.clear();
         self.minted.clear();
         if !self.ssh_approvals.is_empty() {
             // otherwise the next signature looks like one that was never
@@ -394,8 +397,16 @@ impl State {
     }
 
     pub fn unlock_entry(&mut self, id: &str) {
-        self.unlocked_entries
-            .insert(id.to_ascii_lowercase(), LastUse::now());
+        let id = id.to_ascii_lowercase();
+        self.opened_entries.insert(id.clone());
+        self.unlocked_entries.insert(id, LastUse::now());
+    }
+
+    // Whether the entry was opened since the vault was unlocked. That is
+    // enough to encrypt what a person writes into it, which can take longer
+    // in an editor than an entry stays open.
+    pub fn opened_entry(&self, id: &str) -> bool {
+        self.opened_entries.contains(&id.to_ascii_lowercase())
     }
 
     // Whether rbw item unlock opened the entry and it is still open; reading
@@ -519,6 +530,7 @@ impl State {
             known: None,
             minted: Minted::default(),
             unlocked_entries: std::collections::HashMap::new(),
+            opened_entries: std::collections::HashSet::new(),
             ssh_approvals: SshApprovals::default(),
             unlock_lock: std::sync::Arc::default(),
             device_approval: crate::device_approval::Slot::default(),

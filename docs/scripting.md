@@ -899,7 +899,9 @@ Editing or deleting such an entry needs it open too, whatever its kind:
 otherwise `edit` and `delete` fail with `reprompt_required`.
 
 The agent, not `rbw`, keeps these values closed: it decrypts none of them
-without the master password, whatever program asks. It knows the vault from
+without the master password, whatever program asks. Nor does it encrypt
+anything with such an entry's own key before the entry was opened once
+since the vault was unlocked. It knows the vault from
 the server, and from a local copy of the vault that carries its MAC of it,
 which needs the vault key. A local copy that another program edited makes
 the agent sync before it decrypts anything.
@@ -919,6 +921,10 @@ can still:
 * turn the re-prompt off on the server with the access token in the local
   copy of the vault, then have the agent sync. The change shows on the
   server and in the other clients;
+* overwrite such an entry without opening it: the agent encrypts with the
+  account's key for any program, though not with the key of a closed entry,
+  and with the same access token the program can save the entry with values
+  of its own and without that key. It doesn't learn what the entry held;
 * bring an older copy of a value back into the vault through the server,
   with the same access token: as the name of a new folder, or as a value of
   a new entry without the re-prompt. The next sync places it, and the agent

@@ -1010,9 +1010,12 @@ fn note_unlock(
         let macs = crate::reprompt::macs(&unlocked.keys, known);
         if db.known_mac.as_deref() != Some(macs.known.as_str())
             || db.reprompt_mac.as_deref() != Some(macs.reprompt.as_str())
+            || (macs.item_keys.is_some()
+                && db.item_keys_mac != macs.item_keys)
         {
             db.known_mac = Some(macs.known);
             db.reprompt_mac = Some(macs.reprompt);
+            db.item_keys_mac = macs.item_keys;
             changed = true;
         }
     }
@@ -1326,6 +1329,7 @@ fn learn_sync(
         if let Some(macs) = state.macs_of(known) {
             db.known_mac = Some(macs.known);
             db.reprompt_mac = Some(macs.reprompt);
+            db.item_keys_mac = macs.item_keys;
         }
     }
     db.last_sync =
@@ -1550,6 +1554,73 @@ async fn learn_known(
         "failed to sync, which tells the agent which entries ask for the \
          master password again",
     )
+}
+
+// The same before the agent encrypts anything with the key of an item, which
+// takes knowing whose key it is.
+async fn learn_item_keys(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) -> anyhow::Result<()> {
+    learn_known(state).await?;
+    {
+        let state = state.lock().await;
+        if state.needs_unlock()
+            || state
+                .known
+                .as_ref()
+                .is_some_and(crate::reprompt::Known::item_keys_vouched)
+        {
+            return Ok(());
+        }
+    }
+    sync(None, state.clone()).await.context(
+        "failed to sync, which tells the agent which entries ask for the \
+         master password again",
+    )
+}
+
+// What keeps `item_key`, which a caller named as the encrypted key of an
+// item, closed to it (see Known::closing_item_key). `key` is what it
+// decrypts to.
+fn closing_item_key(
+    state: &crate::state::State,
+    item_key: &str,
+    org_id: Option<&str>,
+    key: &rbw::locked::Keys,
+) -> anyhow::Result<Option<crate::reprompt::Closed>> {
+    let Some(known) = state
+        .known
+        .as_ref()
+        .filter(|known| known.item_keys_vouched())
+    else {
+        return Err(anyhow::anyhow!(
+            "the agent doesn't know yet which entries ask for the master \
+             password again; try again"
+        ));
+    };
+    Ok(known.closing_item_key(
+        &rbw::db::ItemKey {
+            org_id: org_id.map(str::to_string),
+            key: item_key.to_string(),
+        },
+        |item| is_item_key(state, item, key),
+    ))
+}
+
+// Whether the encrypted key of an item is this key.
+fn is_item_key(
+    state: &crate::state::State,
+    item: &rbw::db::ItemKey,
+    key: &rbw::locked::Keys,
+) -> bool {
+    state
+        .key(item.org_id.as_deref())
+        .and_then(|keys| {
+            rbw::cipherstring::CipherString::new(&item.key)
+                .and_then(|item_key| item_key.decrypt_key(keys))
+                .ok()
+        })
+        .is_some_and(|item_key| same_key(&item_key, key))
 }
 
 // Checks a master password against the vault this agent has unlocked.
@@ -1876,16 +1947,6 @@ async fn attachment_key_in_request(
         .into());
     }
     // the server chose what is under the attachment's key (see reprompt.rs)
-    let is_item_key = |item: &rbw::db::ItemKey| {
-        state
-            .key(item.org_id.as_deref())
-            .and_then(|keys| {
-                rbw::cipherstring::CipherString::new(&item.key)
-                    .and_then(|item_key| item_key.decrypt_key(keys))
-                    .ok()
-            })
-            .is_some_and(|item_key| same_key(&item_key, &key))
-    };
     if state
         .priv_key
         .iter()
@@ -1896,7 +1957,7 @@ async fn attachment_key_in_request(
             .known
             .iter()
             .flat_map(crate::reprompt::Known::item_keys)
-            .any(is_item_key)
+            .any(|item| is_item_key(state, item, &key))
     {
         return Err(anyhow::anyhow!(
             "the attachment's key is another key of the vault, which the \
@@ -1906,30 +1967,81 @@ async fn attachment_key_in_request(
     Ok(rbw::base64::encode(key.secret()).into())
 }
 
-pub async fn encrypt(
-    sock: &mut crate::sock::Sock,
-    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    plaintext: &str,
-    entry_key: Option<&str>,
+// The key of an item, which the account's or the organization's encrypts.
+fn item_key(
+    state: &crate::state::State,
+    item_key: &str,
     org_id: Option<&str>,
-) -> anyhow::Result<()> {
-    let mut state = state.lock().await;
+) -> anyhow::Result<rbw::locked::Keys> {
     let Some(keys) = state.key(org_id) else {
         return Err(anyhow::anyhow!(
             "failed to find encryption keys in in-memory state"
         ));
     };
-    let entry_keys = if let Some(entry_key) = entry_key {
-        let key_cipherstring =
-            rbw::cipherstring::CipherString::new(entry_key)
-                .context("failed to parse individual item encryption key")?;
-        Some(
-            key_cipherstring.decrypt_key(keys).context(
-                "failed to decrypt individual item encryption key",
-            )?,
-        )
-    } else {
-        None
+    rbw::cipherstring::CipherString::new(item_key)
+        .context("failed to parse individual item encryption key")?
+        .decrypt_key(keys)
+        .context("failed to decrypt individual item encryption key")
+}
+
+pub async fn encrypt(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    plaintext: &str,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+) -> anyhow::Result<()> {
+    if entry_key.is_some() {
+        learn_item_keys(&state).await?;
+    }
+    let cipherstring = encrypt_in_request(
+        &mut *state.lock().await,
+        environment,
+        plaintext,
+        entry_key,
+        org_id,
+        &mut DecryptRequest {
+            client: Some(sock),
+            ..DecryptRequest::default()
+        },
+    )
+    .await?;
+
+    respond_encrypt(sock, cipherstring).await?;
+
+    Ok(())
+}
+
+// Encrypts a value for an entry, with the state locked. The key of an entry
+// with reprompt encrypts nothing before the entry was opened once: a program
+// could otherwise change the entry without the master password, with values
+// that the agent made for it.
+async fn encrypt_in_request(
+    state: &mut crate::state::State,
+    environment: &rbw::protocol::Environment,
+    plaintext: &str,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+    request: &mut DecryptRequest<'_>,
+) -> anyhow::Result<String> {
+    let entry_keys = entry_key
+        .map(|entry_key| item_key(state, entry_key, org_id))
+        .transpose()?;
+    if let (Some(encrypted), Some(key)) = (entry_key, &entry_keys) {
+        match closing_item_key(state, encrypted, org_id, key)? {
+            Some(crate::reprompt::Closed::Entry(id))
+                if state.opened_entry(&id) => {}
+            Some(closed) => {
+                check_reprompt(state, environment, &closed, request).await?;
+            }
+            None => {}
+        }
+    }
+    let Some(keys) = state.key(org_id) else {
+        return Err(anyhow::anyhow!(
+            "failed to find encryption keys in in-memory state"
+        ));
     };
     let cipherstring = rbw::cipherstring::CipherString::encrypt_symmetric(
         entry_keys.as_ref().unwrap_or(keys),
@@ -1938,11 +2050,7 @@ pub async fn encrypt(
     .context("failed to encrypt plaintext secret")?;
     // for SealEntry to seal it (see state::Minted)
     state.minted.add(cipherstring.fingerprint());
-    drop(state);
-
-    respond_encrypt(sock, cipherstring.to_string()).await?;
-
-    Ok(())
+    Ok(cipherstring.to_string())
 }
 
 #[cfg(feature = "clipboard")]
@@ -3144,6 +3252,80 @@ mod test {
                 );
             }
         }
+    }
+
+    // whatever encryption of the key a caller names, and whatever entry of
+    // the local copy it took it from
+    #[tokio::test]
+    async fn the_key_of_a_closed_entry_encrypts_nothing() {
+        use rbw::cipherstring::CipherString;
+
+        let account = keys();
+        let new_key =
+            || rbw::locked::Keys::generate(rbw::locked::KeyKind::AesCbcHmac);
+        let wrap = |key: &_| {
+            CipherString::encrypt_key(&account, key)
+                .unwrap()
+                .to_string()
+        };
+        let (note_key, bank_key, trashed_key) =
+            (new_key(), new_key(), new_key());
+        let entry = |id: &str, key: &_, reprompt| rbw::db::Entry {
+            key: Some(wrap(key)),
+            ..login(key, id, "password", reprompt)
+        };
+        let note = entry("note", &note_key, false);
+        let bank = entry("bank", &bank_key, true);
+        let trashed = wrap(&trashed_key);
+        let mut state =
+            crate::state::State::unlocked_for_test(account.clone());
+        state.set_known(crate::reprompt::Known::new(
+            &[note.clone(), bank.clone()],
+            &[],
+            &[],
+            &[rbw::db::ItemKey {
+                org_id: None,
+                key: trashed.clone(),
+            }],
+        ));
+        let encrypted = async |state: &mut _, key: Option<&str>| {
+            encrypt_in_request(
+                state,
+                &noninteractive(),
+                "new",
+                key,
+                None,
+                &mut DecryptRequest::default(),
+            )
+            .await
+        };
+        let older = wrap(&bank_key);
+        // an entry's own key, one of an entry that rbw doesn't know yet, and
+        // the account's
+        for open in [note.key.clone(), Some(wrap(&new_key())), None] {
+            encrypted(&mut state, open.as_deref()).await.unwrap();
+        }
+        for closed in [&bank.key.clone().unwrap(), &older] {
+            assert_eq!(
+                code(encrypted(&mut state, Some(closed)).await),
+                rbw::protocol::ErrorCode::RepromptRequired
+            );
+        }
+        for closed in [&trashed, &wrap(&trashed_key)] {
+            assert_eq!(
+                code(encrypted(&mut state, Some(closed)).await),
+                rbw::protocol::ErrorCode::StaleValue
+            );
+        }
+
+        // a person can take longer in an editor than an entry stays open
+        state.unlock_entry("bank");
+        state.unlocked_entries.clear();
+        for key in [&bank.key.clone().unwrap(), &older] {
+            encrypted(&mut state, Some(key)).await.unwrap();
+        }
+        state.clear();
+        assert!(!state.opened_entry("bank"));
     }
 
     // a V2 account keeps the attachments of a sealed item outside of it,
