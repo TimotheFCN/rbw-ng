@@ -599,6 +599,33 @@ impl SavedCipher {
     }
 }
 
+// The path of a cipher at the server, or of something of it. The ids come
+// from the server and the local copy of the vault, and with a `..` or `/` in
+// one the request would go to another place of the server, such as a folder
+// that would be deleted instead of the cipher.
+fn cipher_path(id: &str, rest: &[&str]) -> Result<String> {
+    let mut path = "/ciphers".to_string();
+    for segment in std::iter::once(&id).chain(rest) {
+        if !is_id(segment) {
+            return Err(Error::InvalidId {
+                id: (*segment).to_string(),
+            });
+        }
+        path.push('/');
+        path.push_str(segment);
+    }
+    Ok(path)
+}
+
+// Whether this can be an id of the server, whose ids are UUIDs or random
+// letters and digits.
+fn is_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 // Bitwarden answers "The cipher you are updating is out of date. ..." and
 // Vaultwarden "The client copy of this cipher is out of date. ..." when
 // lastKnownRevisionDate is older than the cipher.
@@ -2490,7 +2517,7 @@ impl Client {
         access_token: &str,
         id: &str,
     ) -> Result<serde_json::Value> {
-        self.get_json(access_token, &format!("/ciphers/{id}"))
+        self.get_json(access_token, &cipher_path(id, &[])?)
     }
 
     // the cipher as the server has it, for the agent to seal a cipher that
@@ -2502,7 +2529,7 @@ impl Client {
     ) -> Result<serde_json::Value> {
         let client = self.reqwest_client().await?;
         let res = client
-            .get(self.api_url(&format!("/ciphers/{id}")))
+            .get(self.api_url(&cipher_path(id, &[])?))
             .header("Authorization", format!("Bearer {access_token}"))
             .send()
             .await
@@ -2605,7 +2632,7 @@ impl Client {
         }
         let client = self.blocking_reqwest_client()?;
         let res = client
-            .put(self.api_url(&format!("/ciphers/{id}")))
+            .put(self.api_url(&cipher_path(id, &[])?))
             .header("Authorization", format!("Bearer {access_token}"))
             .json(&req)
             .send()
@@ -2645,14 +2672,14 @@ impl Client {
         // unlike /ciphers/{id} on Bitwarden's server, /details always has
         // the collections
         let server =
-            self.get_json(access_token, &format!("/ciphers/{id}/details"))?;
+            self.get_json(access_token, &cipher_path(id, &["details"])?)?;
         if collections_changed(&server, change)? {
             return Err(Error::CipherOutOfDate);
         }
         let collection_ids = &change.collection_ids;
         let client = self.blocking_reqwest_client()?;
         let res = client
-            .put(self.api_url(&format!("/ciphers/{id}/collections")))
+            .put(self.api_url(&cipher_path(id, &["collections"])?))
             .header("Authorization", format!("Bearer {access_token}"))
             .json(&CiphersCollectionsReq { collection_ids })
             .send()
@@ -2671,7 +2698,7 @@ impl Client {
     pub fn remove(&self, access_token: &str, id: &str) -> Result<()> {
         let client = self.blocking_reqwest_client()?;
         let res = client
-            .delete(self.api_url(&format!("/ciphers/{id}")))
+            .delete(self.api_url(&cipher_path(id, &[])?))
             .header("Authorization", format!("Bearer {access_token}"))
             .send()
             .map_err(|source| Error::Reqwest { source })?;
@@ -2688,7 +2715,7 @@ impl Client {
     pub fn trash(&self, access_token: &str, id: &str) -> Result<()> {
         let client = self.blocking_reqwest_client()?;
         let res = client
-            .put(self.api_url(&format!("/ciphers/{id}/delete")))
+            .put(self.api_url(&cipher_path(id, &["delete"])?))
             .header("Authorization", format!("Bearer {access_token}"))
             .send()
             .map_err(|source| Error::Reqwest { source })?;
@@ -2716,7 +2743,7 @@ impl Client {
             CiphersPartialReq::new(&self.cipher(access_token, id)?, change);
         let client = self.blocking_reqwest_client()?;
         let res = client
-            .put(self.api_url(&format!("/ciphers/{id}/partial")))
+            .put(self.api_url(&cipher_path(id, &["partial"])?))
             .header("Authorization", format!("Bearer {access_token}"))
             .json(&req)
             .send()
@@ -4657,6 +4684,64 @@ mod tests {
                 message: None
             })
         ));
+    }
+
+    #[test]
+    fn an_id_cannot_leave_its_place_in_an_address() {
+        assert_eq!(
+            cipher_path("5a1d0b70-94b2-4a4b", &["collections"]).unwrap(),
+            "/ciphers/5a1d0b70-94b2-4a4b/collections"
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for id in [
+            "",
+            ".",
+            "..",
+            "../folders/f",
+            "a/b",
+            "a%2fb",
+            "a?b",
+            "a#b",
+            "é",
+        ] {
+            // asks no server, as there is none
+            let client = Client::new(
+                "http://127.0.0.1:1",
+                "http://127.0.0.1:1",
+                "http://127.0.0.1:1",
+                None,
+                axum::http::HeaderMap::new(),
+            );
+            let change = CollectionChange {
+                writable: vec![],
+                known: vec![],
+                collection_ids: vec![],
+            };
+            for error in [
+                client.cipher("token", id).unwrap_err(),
+                runtime
+                    .block_on(client.cipher_async("token", id))
+                    .unwrap_err(),
+                client.set_collections("token", id, &change).unwrap_err(),
+                client.remove("token", id).unwrap_err(),
+                client.trash("token", id).unwrap_err(),
+                client
+                    .partial("token", id, &PartialChange::Favorite(true))
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&error, Error::InvalidId { id: named }
+                        if named == id),
+                    "{id}: {error}"
+                );
+            }
+        }
+        // whose text can't write to the terminal
+        let error = cipher_path("\u{1b}[2J", &[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            r#"the id "\u{1b}[2J" isn't one that a Bitwarden server gives"#
+        );
     }
 
     // Answers one request after the other with these statuses and bodies, of

@@ -55,6 +55,10 @@
 * A server or proxy that took the connection for the notifications and never
   answered held up the sync that opened it, and every other command with it.
   The agent now connects in the background, and gives up after 30 seconds.
+* An entry whose id held `..` or `/` could send a change to another place of
+  the server: with a local vault that someone had doctored, or an answer
+  changed on its way, `rbw remove` could delete a folder. rbw now refuses
+  such an id before it sends anything.
 
 ## [1.22.1] - 2026-12-20
 

@@ -385,6 +385,10 @@ pub enum Error {
     #[error("invalid url")]
     InvalidUrl { source: url::ParseError },
 
+    // quoted, as it can hold anything
+    #[error("the id {id:?} isn't one that a Bitwarden server gives")]
+    InvalidId { id: String },
+
     #[error("the server's address doesn't lead to a Bitwarden server")]
     WrongServer,
 
@@ -427,6 +431,7 @@ impl Error {
             | Self::InvalidGeneratorOptions { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,
             Self::IconTooLarge
+            | Self::InvalidId { .. }
             | Self::CollectionsUnknown
             | Self::AttachmentAddress { .. }
             | Self::AttachmentTooLarge { .. } => {
