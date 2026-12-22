@@ -2,7 +2,9 @@ name: retry-macos
 
 # Re-runs failed jobs automatically when a workflow fails only because
 # GitHub never gave a macOS job a runner (cancelled with no runner and
-# zero steps). Capped at five attempts.
+# zero steps). Capped at five attempts. A pull request's run is left alone
+# once a newer one exists for its branch: they share a concurrency group, so
+# the re-run would cancel the run of the newer commit.
 
 on:
   workflow_run:
@@ -26,6 +28,11 @@ jobs:
       REPO: ${{ github.repository }}
       RUN_ID: ${{ github.event.workflow_run.id }}
       ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      EVENT: ${{ github.event.workflow_run.event }}
+      WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      # a fork's branch can have the same name
+      HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
     steps:
       - name: Re-run if only unacquired macOS jobs failed
         run: |
@@ -48,6 +55,16 @@ jobs:
               end
           ' <<<"$jobs")
           echo "Run $RUN_ID attempt $ATTEMPT: $decision"
+          if [[ $decision == retry && $EVENT == pull_request ]]; then
+            newest=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+              -f event=pull_request -f branch="$HEAD_BRANCH" -F per_page=100 |
+              jq --argjson repo "$HEAD_REPO_ID" \
+                '[.workflow_runs[] | select(.head_repository.id == $repo) | .id] | max // 0')
+            if ((newest > RUN_ID)); then
+              echo "Superseded by run $newest: not re-running."
+              decision=skip:superseded
+            fi
+          fi
           if [[ $decision == retry ]]; then
             gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
             echo "Queued re-run of failed jobs for run $RUN_ID (attempt $((ATTEMPT + 1)))."
