@@ -4109,11 +4109,14 @@ fn sso_callback(
         return SsoCallback::Stray;
     }
     if let Some(error) = params.get("error") {
-        let description = params
-            .get("error_description")
-            .map_or_else(String::new, |description| {
-                format!(": {description}")
-            });
+        // whatever the browser was sent here with
+        let error = crate::refusal::one_line(error);
+        let description = params.get("error_description").map_or_else(
+            String::new,
+            |description| {
+                format!(": {}", crate::refusal::one_line(description))
+            },
+        );
         return SsoCallback::Failed(Error::FailedToProcessSSOCallback {
             msg: format!("the SSO login failed with {error}{description}"),
         });
@@ -7434,6 +7437,11 @@ mod tests {
             (
                 "error=access_denied&error_description=Denied&state=st4te",
                 "the SSO login failed with access_denied: Denied",
+            ),
+            // the address can be anyone's words
+            (
+                "error=a%0Ab%1B%5B2J&error_description=x%0D%0Ay%07&state=st4te",
+                "the SSO login failed with a b?[2J: x y?",
             ),
             ("state=st4te", "the browser came back without a code"),
         ] {

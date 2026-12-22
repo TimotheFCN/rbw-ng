@@ -70,6 +70,9 @@
   characters and tokens. It now has only the server's message, made safe in
   the same way. So are the server's messages about a wrong password or code,
   which prompts show.
+* The error of an SSO login that the identity provider ended quoted the
+  address that the browser came back with as it was. It is now made safe in
+  the same way.
 * `rbw purge` during a sync could leave a temporary copy of the vault file
   in the cache folder, with the login's tokens and the encrypted entries,
   which nothing removed later. It now removes such copies, also ones left
