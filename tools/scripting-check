@@ -6152,7 +6152,9 @@ def proxied_attachments(server, password):
                 check("nor is one to a name that leads to a private address",
                       error["code"] == "server" and storage.asked == []
                       and f"{private}, whose name leads" in error["message"], str(error))
-                before = server_attachments(call, note_id)
+                # not the links, whose tokens differ from one second to the next
+                on_server = lambda: [a["id"] for a in server_attachments(call, note_id)]
+                before = on_server()
 
                 def to_private(path, body):
                     given = to_storage(path, body)
@@ -6164,7 +6166,7 @@ def proxied_attachments(server, password):
                 check("nor is a file sent to one, and nothing is left attached",
                       error["code"] == "server" and storage.asked == []
                       and f"{private}, whose name leads" in error["message"]
-                      and server_attachments(call, note_id) == before,
+                      and on_server() == before,
                       str(error))
 
             for host, there in ((b"vault.invalid", front), (b"files.invalid", storage)):
