@@ -458,6 +458,32 @@ def favorites(rbw, quiet):
           rbw.error("item", "get", note["id"])["code"] == "not_found")
 
 
+def refused(rbw, quiet):
+    """A write that the server refuses, which fails with the server's reason."""
+    # encrypted, longer than the 10000 characters the server takes
+    notes = "recovery codes " * 600
+    reason = ("api request returned error: 400: The field Notes exceeds the maximum"
+              " encrypted value length of 10000 characters.")
+    entry = {"type": 2, "name": "Too long", "notes": notes}
+    result = rbw.fails("item", "create", env=quiet, needle=reason, stdin=json.dumps(entry))
+    check("a refused create says why, once, after the status",
+          result.returncode == 1 and result.stderr.count("exceeds") == 1
+          and result.stderr.strip().endswith(reason) and "recovery" not in result.stderr,
+          result.stderr)
+    error = rbw.error("item", "create", stdin=json.dumps(entry))
+    check("and so does its JSON error, with the code and status it had",
+          error["code"] == "server" and error["status"] == 400
+          and error["message"].endswith(reason) and len(error) == 3, str(error))
+    note = rbw.json("item", "create", env=quiet, stdin=json.dumps({**entry, "notes": "x"}))
+    full = rbw.json("item", "get", note["id"], env=quiet)
+    error = rbw.error("item", "edit", note["id"], stdin=json.dumps({**full, "notes": notes}))
+    check("and a refused edit", error["code"] == "server" and error["status"] == 400
+          and error["message"].endswith(reason), str(error))
+    check("which leaves the entry as it was",
+          rbw.json("item", "get", note["id"], env=quiet)["notes"] == "x")
+    rbw.run("item", "delete", note["id"], env=quiet)
+
+
 def other_device(rbw, quiet, server, email, password):
     """Changes that another device made since the last sync."""
     note = rbw.json("item", "create", env=quiet, stdin=json.dumps({
@@ -2241,6 +2267,7 @@ def scenario(server, password):
         organizations(rbw, quiet, shared_id, server, email, password)
         folders(rbw, quiet)
         favorites(rbw, quiet)
+        refused(rbw, quiet)
         other_device(rbw, quiet, server, email, password)
 
         listed = rbw.json("item", "list", env=quiet)
