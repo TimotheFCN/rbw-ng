@@ -85,6 +85,12 @@
   memory with an answer that never ended. rbw now reads at most 512 MiB of
   one, unpacked, which is room for a vault of over 100,000 entries, and
   says so when there is more.
+* With `client_cert_path` set, a redirect of the server's to another one took
+  the client certificate there, if that one asked for it. And with
+  `extra_headers` set, these went along to another port of the same host, or
+  from `https` to `http`. With either set, rbw now follows only redirects
+  within the same scheme, host and port, and from `http` to `https` at the
+  usual ports.
 * The agent's connection to the server's notifications ignored
   `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`, so behind a
   proxy, changes made elsewhere only showed up at the next periodic sync.

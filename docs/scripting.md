@@ -421,6 +421,11 @@ seconds), `sync_interval`, `pinentry`, `pinentry_timeout`,
 `ssh_confirm_ttl` or `ssh_unlock_with_device` applies to a running agent at
 once, without locking the vault; any other change stops the agent.
 
+With `client_cert_path` or `extra_headers` set, a redirect from the server is
+followed only within its scheme, host and port, or from `http` to `https` on
+the same host at the usual ports, so that the certificate and the headers go
+to no other server. Any other redirect is an error that says so.
+
 ### Proxies
 
 `rbw` and the agent send their requests through the proxy that

@@ -2871,8 +2871,8 @@ class Middleman:
         self.server = server.rstrip("/")
         # called before the body of a request is read, with its method and
         # path, and after, with the body too: that one returns the status and
-        # the body to answer with, None to ask the server, or an exception
-        # to hang up
+        # the body to answer with, and where to redirect to if anywhere, None
+        # to ask the server, or an exception to hang up
         self.arriving = lambda method, path: None
         self.before = lambda method, path, body: None
         # called with the path and the body of each answer: returns the
@@ -2917,8 +2917,10 @@ class Middleman:
                     status, answer = changed
                 self.reply(status, answer)
 
-            def reply(self, status, answer):
+            def reply(self, status, answer, location=None):
                 self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(answer)))
                 try:
@@ -6089,6 +6091,74 @@ def proxied_attachments(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def client_certificate(folder):
+    """A file with a certificate and its key, for client_cert_path."""
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "client")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                   .public_key(key.public_key()).serial_number(1).not_valid_before(now)
+                   .not_valid_after(now + datetime.timedelta(days=1))
+                   .sign(key, hashes.SHA256()))
+    path = os.path.join(folder, "client.pem")
+    with open(path, "wb") as f:
+        f.write(certificate.public_bytes(serialization.Encoding.PEM))
+        f.write(key.private_bytes(serialization.Encoding.PEM,
+                                  serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption()))
+    return path
+
+
+def redirects(server, password):
+    """The server redirects: what is only for it, the extra headers and the
+    client certificate, goes to no other one."""
+    if not server.startswith("http://"):
+        return
+    email = f"scripting-redirect-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    front, elsewhere = Middleman(server), Middleman(server)
+    rbw = Rbw(home, front.url, email)
+
+    def away(method, path, body):
+        return 307, b"", elsewhere.url + path
+
+    try:
+        for key, value, name in (
+                ("client_cert_path", client_certificate(home), "client_cert_path"),
+                ("extra_headers.X-Front-Door", "open", "extra_headers")):
+            front.before = lambda method, path, body: None
+            rbw.run("config", "set", key, value)
+            rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+            front.before = lambda method, path, body: None if "again" in path else (
+                307, b"", f"{path}{'&' if '?' in path else '?'}again=1")
+            rbw.run("sync", env=quiet)
+            check(f"with {name}, a redirect within the server is followed",
+                  any("again" in path for path, _ in front.asked))
+            front.before = away
+            for args, stdin in (
+                    (["sync"], None),
+                    (["item", "create"], json.dumps({"type": 2, "name": "x", "notes": "y"}))):
+                error = rbw.error(*args, stdin=stdin)
+                check(f"but none to another one ({' '.join(args)})",
+                      "refusing to follow a redirect" in error["message"]
+                      and name in error["message"] and elsewhere.asked == [], str(error))
+            rbw.run("config", "unset", key)
+        rbw.run("sync", check=False, env=quiet)
+        check("without either, redirects lead elsewhere", elsewhere.asked != [])
+    finally:
+        rbw.stop()
+        front.stop()
+        elsewhere.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def agent_logs(home):
     """What the agents under this HOME logged."""
     logs = ""
@@ -6203,6 +6273,7 @@ def main():
         wrong_server(args.server, args.password)
         sync_errors(args.server, args.password)
         proxies(args.server, args.password)
+        redirects(args.server, args.password)
         proxied_attachments(args.server, args.password)
         cold_start(args.server)
         if args.v2:

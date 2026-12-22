@@ -2334,26 +2334,36 @@ impl Client {
     }
 
     // reqwest sends default headers along when it follows a redirect to
-    // another host, and extra headers can hold secrets such as a Cloudflare
-    // Access token. With extra headers set, only follow redirects that stay
-    // on the same host.
+    // another host, and offers the client certificate to any server that
+    // asks for one. Extra headers can hold secrets such as a Cloudflare
+    // Access token, and a certificate says who its owner is. With either
+    // set, only follow redirects that stay on the same server.
     fn redirect_policy(&self) -> reqwest::redirect::Policy {
-        if self.extra_headers.is_empty() {
-            return reqwest::redirect::Policy::default();
-        }
-        reqwest::redirect::Policy::custom(|attempt| {
-            let same_host = attempt.previous().first().is_some_and(|first| {
-                first.host_str() == attempt.url().host_str()
-            });
+        let receives = match (
+            self.extra_headers.is_empty(),
+            self.client_cert_path.is_none(),
+        ) {
+            (true, true) => return reqwest::redirect::Policy::default(),
+            (false, true) => "the extra_headers",
+            (true, false) => "the certificate of client_cert_path",
+            (false, false) => {
+                "the extra_headers and the certificate of client_cert_path"
+            }
+        };
+        reqwest::redirect::Policy::custom(move |attempt| {
+            let same_server = attempt
+                .previous()
+                .last()
+                .is_some_and(|from| same_server(from, attempt.url()));
             if attempt.previous().len() > 10 {
                 attempt.error("too many redirects")
-            } else if same_host {
+            } else if same_server {
                 attempt.follow()
             } else {
-                attempt.error(
-                    "refusing to follow a redirect to another host, which \
-                     would receive the extra_headers",
-                )
+                attempt.error(format!(
+                    "refusing to follow a redirect to another server, which \
+                     would receive {receives}"
+                ))
             }
         })
     }
@@ -4342,6 +4352,18 @@ async fn while_moving(
     }
 }
 
+// Whether a redirect stays on the server it comes from: at the same scheme,
+// host and port, or from http to https on the same host, each at its usual
+// port.
+fn same_server(from: &url::Url, to: &url::Url) -> bool {
+    from.origin() == to.origin()
+        || (from.scheme() == "http"
+            && to.scheme() == "https"
+            && from.host() == to.host()
+            && from.port().is_none()
+            && to.port().is_none())
+}
+
 // Whether an icon may come from this address outside the server: an https
 // one whose host isn't this computer or an address of a private network.
 // A name can still resolve to such an address, but the server chose to send
@@ -4946,6 +4968,78 @@ mod tests {
             None
         );
         assert!(elsewhere_heads.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_redirect_takes_no_headers_or_certificate_to_another_server() {
+        let (elsewhere, elsewhere_heads) =
+            mock_icons(vec![("/end", 200, String::new(), b"")]);
+        let (url, _heads) = mock_icons(vec![
+            ("/here", 302, "/end".into(), b""),
+            ("/end", 200, String::new(), b""),
+            // the same host, at another port
+            ("/away", 302, format!("{elsewhere}/end"), b""),
+        ]);
+        let cert = std::path::Path::new("/cert.pem");
+        let none = axum::http::HeaderMap::new;
+        for (cert, headers, receives) in [
+            (None, none(), None),
+            (None, cloudflare_headers(), Some("the extra_headers")),
+            (
+                Some(cert),
+                none(),
+                Some("the certificate of client_cert_path"),
+            ),
+            (
+                Some(cert),
+                cloudflare_headers(),
+                Some("the extra_headers and"),
+            ),
+        ] {
+            let client = Client::new(&url, &url, &url, cert, headers);
+            let http = reqwest::blocking::Client::builder()
+                .redirect(client.redirect_policy())
+                .no_proxy()
+                .build()
+                .unwrap();
+            let get = |path| http.get(format!("{url}{path}")).send();
+            assert!(get("/here").unwrap().status().is_success());
+            let Some(receives) = receives else {
+                assert!(get("/away").unwrap().status().is_success());
+                elsewhere_heads.recv().unwrap();
+                continue;
+            };
+            let error = anyhow::Error::new(get("/away").unwrap_err());
+            assert!(
+                format!("{error:#}")
+                    .contains(&format!("would receive {receives}")),
+                "{error:#}"
+            );
+            assert!(elsewhere_heads.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn a_redirect_stays_on_the_server_or_adds_tls_to_it() {
+        for (from, to, same) in [
+            ("https://v.example/a", "https://v.example/b", true),
+            ("https://v.example", "https://v.example:443", true),
+            ("http://v.example", "https://v.example", true),
+            ("http://v.example:80", "https://v.example:443", true),
+            ("https://v.example", "http://v.example", false),
+            ("https://v.example", "https://v.example:8443", false),
+            ("http://v.example", "https://v.example:8443", false),
+            ("http://v.example:8080", "https://v.example", false),
+            ("https://v.example", "https://w.v.example", false),
+            ("http://v.example", "https://w.example", false),
+        ] {
+            let url = |url| url::Url::parse(url).unwrap();
+            assert_eq!(
+                same_server(&url(from), &url(to)),
+                same,
+                "{from} {to}"
+            );
+        }
     }
 
     #[test]
