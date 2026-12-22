@@ -30,6 +30,11 @@
   `attachments` (`id`, `fileName`, `size` and `sizeName`), and every entry
   that `rbw item` prints has `hasAttachments`. Both are empty or `false` for
   a local vault from an earlier version until its next sync.
+* `rbw item list --with-left-out` prints an object, `{"items":[…],
+  "leftOut":[…]}`, so that a program can tell when the list is incomplete:
+  `leftOut` has the id, the type and an error code of each entry that rbw
+  can't read or whose type it doesn't know, such as passports. Without the
+  option, the output is the same array as before.
 
 ### Changed
 

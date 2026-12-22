@@ -426,7 +426,11 @@ impl ItemType {
     }
 }
 
-pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
+pub fn list(
+    secrets: bool,
+    ty: Option<ItemType>,
+    with_left_out: bool,
+) -> anyhow::Result<()> {
     crate::commands::unlock()?;
     let db = crate::commands::load_db()?;
     // archived entries stay out of lists, as in the official clients, and
@@ -440,10 +444,56 @@ pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
         })
         .collect();
     let items = each_item_json(&entries, secrets)?;
-    print_json(&Value::Array(listed(&entries, items, |without| {
-        each_item_json(without, false)
-    })?))
+    let (items, unreadable) =
+        listed(&entries, items, |without| each_item_json(without, false))?;
+    if with_left_out {
+        // which says all that the warning does to a program
+        let left_out = left_out_json(&unreadable, &db.unknown_items, ty)?;
+        return print_json(&json!({"items": items, "leftOut": left_out}));
+    }
+    crate::commands::warn_left_out(
+        unreadable
+            .iter()
+            .map(|(entry, error)| (entry.id.as_str(), error)),
+    );
+    print_json(&Value::Array(items))
 }
+
+// The leftOut of rbw item list --with-left-out: the entries rbw can't read,
+// then the items of types it doesn't know, which the agent leaves out of
+// the entries at each sync. Only what isn't secret: an error's message could
+// quote a value.
+fn left_out_json(
+    unreadable: &[(&rbw::db::Entry, anyhow::Error)],
+    unknown: &[rbw::db::UnknownItem],
+    ty: Option<ItemType>,
+) -> anyhow::Result<Vec<Value>> {
+    let unreadable = unreadable.iter().map(|(entry, error)| {
+        (
+            &entry.id,
+            Some(type_id(&entry.data)),
+            rbw::error::code(error),
+        )
+    });
+    let unknown = unknown
+        .iter()
+        .filter(|item| ty.is_none_or(|ty| item.ty == Some(ty.id())))
+        .map(|item| (&item.id, item.ty, ErrorCode::Unsupported));
+    unreadable
+        .chain(unknown)
+        .map(|(id, ty, code)| {
+            // {"code": "..."}, as in a JSON error
+            let mut left_out = serde_json::to_value(code)
+                .context("failed to write the error code")?;
+            left_out["id"] = json!(id);
+            left_out["type"] = json!(ty);
+            Ok(left_out)
+        })
+        .collect()
+}
+
+// The items of rbw item list, and the entries left out of it, each with why.
+type Listed<'a> = (Vec<Value>, Vec<(&'a rbw::db::Entry, anyhow::Error)>);
 
 // The items of rbw item list, from the result for each entry. Entries that
 // ask for the master password again and aren't open are listed without
@@ -451,13 +501,13 @@ pub fn list(secrets: bool, ty: Option<ItemType>) -> anyhow::Result<()> {
 // can't decrypt is left out, as in commands::batch_decrypt_readable,
 // rather than failing the list: one whose secrets are closed is only found
 // out once it is decrypted without them.
-fn listed(
-    entries: &[&rbw::db::Entry],
+fn listed<'a>(
+    entries: &[&'a rbw::db::Entry],
     mut items: Vec<anyhow::Result<Value>>,
     without: impl FnOnce(
         &[&rbw::db::Entry],
     ) -> anyhow::Result<Vec<anyhow::Result<Value>>>,
-) -> anyhow::Result<Vec<Value>> {
+) -> anyhow::Result<Listed<'a>> {
     let closed: Vec<_> = items
         .iter()
         .enumerate()
@@ -481,16 +531,13 @@ fn listed(
         .zip(items)
         .filter_map(|(entry, item)| match item {
             Err(e) if rbw::error::code(&e) == ErrorCode::Unsupported => {
-                left_out.push((entry.id.as_str(), e));
+                left_out.push((*entry, e));
                 None
             }
             item => Some(item),
         })
-        .collect();
-    crate::commands::warn_left_out(
-        left_out.iter().map(|(id, error)| (*id, error)),
-    );
-    listed
+        .collect::<anyhow::Result<_>>()?;
+    Ok((listed, left_out))
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -1722,6 +1769,43 @@ hR+hluo6BxMgeaE3LFX2AAAACHRlc3RAcmJ3AQIDBAU=
     }
 
     #[test]
+    fn what_item_list_leaves_out_has_an_id_a_type_and_a_code() {
+        let entries = entries();
+        // the message could quote a value, and isn't given
+        let error = coded(ErrorCode::Unsupported, "can't read 0.secret");
+        let unreadable = [(&entries[0], error)];
+        let unknown = |id: &str, ty| rbw::db::UnknownItem {
+            id: id.to_string(),
+            ty,
+        };
+        let unknown = [
+            unknown("passport", Some(8)),
+            unknown("empty login", Some(LOGIN)),
+            unknown("no type", None),
+        ];
+        let left_out = |id: &str, ty: Option<u8>| json!({"id": id, "type": ty, "code": "unsupported"});
+        assert_eq!(
+            left_out_json(&unreadable, &unknown, None).unwrap(),
+            [
+                left_out(&entries[0].id, Some(LOGIN)),
+                left_out("passport", Some(8)),
+                left_out("empty login", Some(LOGIN)),
+                left_out("no type", None),
+            ]
+        );
+        // another type than the one asked for isn't left out, but not
+        // asked for
+        assert_eq!(
+            left_out_json(&[], &unknown, Some(ItemType::Login)).unwrap(),
+            [left_out("empty login", Some(LOGIN))]
+        );
+        assert_eq!(
+            left_out_json(&[], &[], None).unwrap(),
+            Vec::<Value>::new()
+        );
+    }
+
+    #[test]
     fn item_list_leaves_out_a_closed_entry_it_cant_read() {
         let entries = entries();
         let entries: Vec<_> = entries.iter().take(3).collect();
@@ -1735,12 +1819,15 @@ hR+hluo6BxMgeaE3LFX2AAAACHRlc3RAcmJ3AQIDBAU=
             fails(ErrorCode::RepromptRequired),
             fails(ErrorCode::RepromptRequired),
         ];
-        let kept = listed(&entries, items, |without| {
+        let (kept, left_out) = listed(&entries, items, |without| {
             assert_eq!(without, &entries[1..]);
             Ok(vec![fails(ErrorCode::Unsupported), Ok(json!(2))])
         })
         .unwrap();
         assert_eq!(kept, [json!(0), json!(2)]);
+        let left_out: Vec<_> =
+            left_out.iter().map(|(entry, _)| *entry).collect();
+        assert_eq!(left_out, [entries[1]]);
 
         // any other failure still fails the list
         let items = vec![Ok(json!(0)), fails(ErrorCode::RepromptRequired)];

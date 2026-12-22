@@ -339,6 +339,21 @@ def old_cipher_format(rbw, quiet, server, email, password):
           result.stderr.count("left out 2 entries") == 1
           and old_id in result.stderr and closed in result.stderr
           and result.stderr.count("rotate your account encryption key") == 1, result.stderr)
+    too_old = lambda entry_id, ty: {"id": entry_id, "type": ty, "code": "unsupported"}
+    for options in ((), ("--secrets",), ("--type", "login"), ("--type", "note", "--secrets"),
+                    ("--type", "card")):
+        ty = options[1] if "--type" in options else None
+        expected = [left for left, name in ((too_old(old_id, 2), "note"),
+                                            (too_old(closed, 1), "login"))
+                    if ty in (None, name)]
+        result = rbw.run("item", "list", "--with-left-out", *options, env=quiet)
+        listed = json.loads(result.stdout)
+        check(" ".join(("item list --with-left-out", *options, "says what is left out")),
+              set(listed) == {"items", "leftOut"}
+              and listed["items"] == rbw.json("item", "list", *options, env=quiet)
+              and sorted(listed["leftOut"], key=str) == sorted(expected, key=str),
+              str(listed["leftOut"]))
+        check("without a warning", result.stderr == "", result.stderr)
     listed = [item["id"] for item in rbw.json("item", "list", "--secrets", env=quiet)]
     check("item list --secrets leaves out a closed entry with a value too old",
           closed not in listed and enterprise in listed, str(listed))
@@ -360,6 +375,12 @@ def old_cipher_format(rbw, quiet, server, email, password):
     rbw.run("sync", env=quiet)
     check("and removes nothing",
           rbw.json("item", "get", enterprise, env=quiet)["name"] == "Gitea Enterprise")
+    call(f"/api/ciphers/{old_id}/archive", method="PUT")
+    call(f"/api/ciphers/{closed}/delete", method="PUT")
+    rbw.run("sync", env=quiet)
+    listed = rbw.json("item", "list", "--with-left-out", env=quiet)
+    check("archived entries and those in the trash aren't left out, and leftOut is still there",
+          listed["leftOut"] == [] and len(listed["items"]) > 0, str(listed["leftOut"]))
     for cipher in (old_id, closed, enterprise):
         call(f"/api/ciphers/{cipher}", method="DELETE")
 
@@ -4428,6 +4449,13 @@ def scenario_v2(server, password):
               {"Sealed login", "Keyless note", "Bank", "Deploy key", "Old login",
                "Account key login", "Family router"} <= set(listed), str(sorted(listed)))
         check("an item of a type rbw-ng doesn't show is left out", "Passport" not in listed)
+        with_left_out = rbw.json("item", "list", "--with-left-out", env=quiet)
+        check("and --with-left-out says so", with_left_out["leftOut"] == [
+                  {"id": ids["Passport"], "type": 8, "code": "unsupported"}]
+              and with_left_out["items"] == rbw.json("item", "list", env=quiet),
+              str(with_left_out["leftOut"]))
+        check("but not among the logins", rbw.json(
+            "item", "list", "--type", "login", "--with-left-out", env=quiet)["leftOut"] == [])
         got = rbw.json("item", "get", ids["Sealed login"], env=quiet)
         check("get opens a sealed item",
               got["login"]["password"] == "sealed-password" and got["notes"] == "sealed notes"
