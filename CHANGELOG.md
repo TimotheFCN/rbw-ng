@@ -79,6 +79,9 @@
   the server: with a local vault that someone had doctored, or an answer
   changed on its way, `rbw remove` could delete a folder. rbw now refuses
   such an id before it sends anything.
+* A new device verification code that bitwarden.com refused was called an
+  incorrect two-step login code. The error now says that it is incorrect or
+  older than 5 minutes, when these codes expire, and how to get a new one.
 
 ## [1.22.1] - 2026-12-20
 

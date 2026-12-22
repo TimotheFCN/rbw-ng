@@ -4208,7 +4208,10 @@ fn classify_login_error(error_res: &ConnectErrorRes) -> Option<Error> {
                     Error::NewDeviceVerificationRequired
                 }
                 Some("invalid new device otp") => Error::IncorrectPassword {
-                    message: "The verification code is incorrect".to_string(),
+                    // the server doesn't say which of the two it is
+                    message: "The verification code is incorrect, or older \
+                              than 5 minutes"
+                        .to_string(),
                 },
                 _ => Error::DeviceRejected {
                     message: one_line(

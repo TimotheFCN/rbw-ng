@@ -132,10 +132,10 @@ When the server asks for more, the login fails with one of these errors:
 | --- | --- |
 | `two_step_required` | ask for a code from one of the `methods`, then run `rbw login --password-stdin --method ID --code-env` with the code in `RBW_CODE` |
 | `two_step_code_sent` | the answer to `--method 1 --code ""`: Bitwarden emailed the code |
-| `new_device_code_required` | run `--code-env` without `--method`, with the code Bitwarden emailed in `RBW_CODE` |
+| `new_device_code_required` | run `--code-env` without `--method`, with the code Bitwarden emailed in `RBW_CODE`. It works for 5 minutes, and only for this profile |
 | `registration_required` | run `rbw register --api-key-env` (see below), then log in again |
 | `incorrect_password` | ask again |
-| `incorrect_code` | ask for a new code |
+| `incorrect_code` | ask for the code again. After `new_device_code_required`, it can also have expired: a login without a code has a new one emailed, which replaces the old one |
 
 The method ids are Bitwarden's: `0` authenticator app, `1` email, `3` YubiKey
 OTP, `7` security key (see below). A login that succeeds also unlocks.
