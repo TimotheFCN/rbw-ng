@@ -4588,10 +4588,19 @@ mod tests {
             .status()
     }
 
+    // Another test that starts a program at the same time holds a copy of
+    // the listener until the program runs, so the port can take a moment.
     async fn port_is_free(port: u16) -> bool {
-        tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .is_ok()
+        for _ in 0..100 {
+            if tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
     }
 
     const LONG: std::time::Duration = std::time::Duration::from_secs(60);
