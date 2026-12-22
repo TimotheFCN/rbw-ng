@@ -43,6 +43,8 @@ separate install of rbw-ng.
 * Self-hosted servers and Vaultwarden, SSO login, email, authenticator app,
   YubiKey OTP and security key (FIDO2/U2F) two-factor, client certificates and
   extra HTTP headers for servers behind Cloudflare Access or another proxy.
+* HTTP and SOCKS5 proxies, from `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`
+  ([docs/scripting.md](docs/scripting.md#proxies)).
 * Profiles, to use several accounts side by side.
 * An interface for other programs: logging in and unlocking without a
   terminal, sessions, and entries as JSON in Bitwarden's item format

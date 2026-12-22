@@ -1537,6 +1537,7 @@ mod tests {
             libc::sockaddr_un,
         >())
         .unwrap();
+        let _guard = crate::SPAWN_LOCK.lock().await;
         // SAFETY: the child only calls socket, connect and _exit, which are
         // async-signal-safe.
         let child = unsafe { libc::fork() };

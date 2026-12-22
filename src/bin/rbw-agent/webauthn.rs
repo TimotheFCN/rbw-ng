@@ -1181,6 +1181,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_agent_stops_waiting_when_the_client_hangs_up() {
+        let _guard = crate::SPAWN_LOCK.lock().await;
         let (result, _) = ask_fake(untouched(), Pin::Given(None), true).await;
         let error = result.unwrap_err();
         assert!(error.to_string().contains("stopped waiting"), "{error:#}");

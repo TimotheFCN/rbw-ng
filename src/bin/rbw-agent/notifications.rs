@@ -1,4 +1,12 @@
+use anyhow::Context as _;
 use futures_util::{SinkExt as _, StreamExt as _};
+use hyper_util::client::{legacy, proxy::matcher};
+use tokio_tungstenite::tungstenite;
+
+// How long opening the websocket may take, from the connection to the first
+// message sent.
+const SUBSCRIBE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Message {
@@ -6,73 +14,48 @@ pub enum Message {
     Logout,
 }
 
+type Channels = std::sync::Arc<
+    tokio::sync::RwLock<Vec<tokio::sync::mpsc::UnboundedSender<Message>>>,
+>;
+
+type Websocket = tokio_tungstenite::WebSocketStream<reqwest::Upgraded>;
+
 pub struct Handler {
-    write: Option<
-        futures::stream::SplitSink<
-            tokio_tungstenite::WebSocketStream<
-                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-            >,
-            tokio_tungstenite::tungstenite::Message,
-        >,
-    >,
-    read_handle: Option<tokio::task::JoinHandle<()>>,
-    sending_channels: std::sync::Arc<
-        tokio::sync::RwLock<Vec<tokio::sync::mpsc::UnboundedSender<Message>>>,
-    >,
+    // connects to the hub, then listens until the connection ends
+    listener: Option<tokio::task::JoinHandle<()>>,
+    sending_channels: Channels,
 }
 
 impl Handler {
     pub fn new() -> Self {
         Self {
-            write: None,
-            read_handle: None,
-            sending_channels: std::sync::Arc::new(tokio::sync::RwLock::new(
-                Vec::new(),
-            )),
+            listener: None,
+            sending_channels: Channels::default(),
         }
     }
 
-    pub async fn connect(
-        &mut self,
-        url: String,
-        extra_headers: axum::http::HeaderMap,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if self.is_connected() {
-            self.disconnect().await?;
+    // Listens to the server's notifications, unless it already does. The
+    // connection is made in the background: a server or proxy that doesn't
+    // answer must hold up neither the sync that asks for it nor the agent's
+    // state.
+    pub fn subscribe(&mut self, access_token: String) {
+        if self
+            .listener
+            .as_ref()
+            .is_some_and(|listener| !listener.is_finished())
+        {
+            return;
         }
-
-        let (write, read_handle) = subscribe_to_notifications(
-            url,
-            extra_headers,
-            self.sending_channels.clone(),
-        )
-        .await?;
-
-        self.write = Some(write);
-        self.read_handle = Some(read_handle);
-        Ok(())
-    }
-
-    pub fn is_connected(&self) -> bool {
-        self.write.is_some()
-            && self.read_handle.is_some()
-            && !self.read_handle.as_ref().unwrap().is_finished()
-    }
-
-    pub async fn disconnect(
-        &mut self,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.sending_channels.write().await.clear();
-        if let Some(mut write) = self.write.take() {
-            write
-                .send(tokio_tungstenite::tungstenite::Message::Close(None))
-                .await?;
-            write.close().await?;
-            self.read_handle.take().unwrap().await?;
-        }
-        self.write = None;
-        self.read_handle = None;
-        Ok(())
+        let sending_channels = self.sending_channels.clone();
+        self.listener = Some(tokio::spawn(async move {
+            match open_hub(&access_token).await {
+                Ok(websocket) => listen(websocket, &sending_channels).await,
+                Err(e) => eprintln!(
+                    "failed to subscribe to notifications: {}",
+                    redact(&format!("{e:#}"), &access_token)
+                ),
+            }
+        }));
     }
 
     pub async fn get_channel(
@@ -84,80 +67,237 @@ impl Handler {
     }
 }
 
-async fn subscribe_to_notifications(
-    url: String,
-    extra_headers: axum::http::HeaderMap,
-    sending_channels: std::sync::Arc<
-        tokio::sync::RwLock<Vec<tokio::sync::mpsc::UnboundedSender<Message>>>,
-    >,
-) -> Result<
-    (
-        futures_util::stream::SplitSink<
-            tokio_tungstenite::WebSocketStream<
-                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-            >,
-            tokio_tungstenite::tungstenite::Message,
-        >,
-        tokio::task::JoinHandle<()>,
-    ),
-    Box<dyn std::error::Error>,
-> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-
-    let url = url::Url::parse(url.as_str())?;
-    // a proxy in front of the server may check these on the websocket
-    // handshake too
-    let mut request = url.into_client_request()?;
-    request.headers_mut().extend(extra_headers);
-    let (ws_stream, _response) =
-        tokio_tungstenite::connect_async(request).await?;
-    let (mut write, read) = ws_stream.split();
-
-    write
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            "{\"protocol\":\"messagepack\",\"version\":1}\x1e".into(),
-        ))
-        .await?;
-
-    let read_future = async move {
-        let sending_channels = &sending_channels;
-        read.for_each(|message| async move {
-            match message {
-                Ok(message) => {
-                    if let Some(message) = parse_message(message) {
-                        let sending_channels = sending_channels.read().await;
-                        let sending_channels = sending_channels.as_slice();
-                        for channel in sending_channels {
-                            // the receiver is gone only when the agent
-                            // stops listening, which is no reason to panic
-                            let _ = channel.send(message);
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("websocket error: {e:?}");
-                }
-            }
-        })
-        .await;
-    };
-
-    Ok((write, tokio::spawn(read_future)))
+async fn open_hub(access_token: &str) -> anyhow::Result<Websocket> {
+    let (client, config) = rbw::actions::api_client_async().await?;
+    let url = hub_url(&config.notifications_url(), access_token)?;
+    let connector = Connector::new(&client).await?;
+    tokio::time::timeout(SUBSCRIBE_TIMEOUT, connector.subscribe(url))
+        .await
+        .context("timed out")?
 }
 
-// The address of the notifications hub for the server's notifications URL,
-// over a websocket: wss for https, ws for http.
-pub fn websocket_url(notifications_url: &str, access_token: &str) -> String {
-    let base = notifications_url
-        .strip_prefix("https://")
-        .map(|rest| format!("wss://{rest}"))
-        .or_else(|| {
-            notifications_url
-                .strip_prefix("http://")
-                .map(|rest| format!("ws://{rest}"))
+// Opens websockets the way rbw makes its other requests: through the same
+// proxy, with the same headers and certificates.
+pub struct Connector {
+    http: reqwest::Client,
+    headers: axum::http::HeaderMap,
+    // read from the environment as reqwest does, by the same code
+    proxies: matcher::Matcher,
+}
+
+impl Connector {
+    pub async fn new(client: &rbw::api::Client) -> anyhow::Result<Self> {
+        Ok(Self {
+            http: client.notifications_client().await?,
+            headers: client.notifications_headers(),
+            proxies: matcher::Matcher::from_system(),
         })
-        .unwrap_or_else(|| notifications_url.to_string());
-    format!("{base}/hub?access_token={access_token}")
+    }
+
+    #[cfg(test)]
+    pub fn without_proxy(http: reqwest::Client) -> Self {
+        Self {
+            http,
+            headers: axum::http::HeaderMap::new(),
+            proxies: matcher::Matcher::builder().build(),
+        }
+    }
+
+    pub async fn subscribe(
+        &self,
+        url: url::Url,
+    ) -> anyhow::Result<Websocket> {
+        let mut websocket = self.connect(url).await?;
+        websocket
+            .send(tungstenite::Message::Text(
+                "{\"protocol\":\"messagepack\",\"version\":1}\x1e".into(),
+            ))
+            .await?;
+        Ok(websocket)
+    }
+
+    // The timeouts of the HTTP client end with the handshake.
+    async fn connect(&self, url: url::Url) -> anyhow::Result<Websocket> {
+        use reqwest::header;
+
+        let key = tungstenite::handshake::client::generate_key();
+        let request = self
+            .http
+            .get(url)
+            .headers(self.headers.clone())
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, &key)
+            .build()
+            // the address holds the access token
+            .map_err(reqwest::Error::without_url)?;
+        let response = if let Some(proxy) = self.tunnel_for(request.url()) {
+            send_through_tunnel(&proxy, request).await?
+        } else {
+            self.http
+                .execute(request)
+                .await
+                .map_err(reqwest::Error::without_url)?
+        };
+        check_handshake(&response, &key)?;
+        let stream = response
+            .upgrade()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        Ok(Websocket::from_raw_socket(
+            stream,
+            tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await)
+    }
+
+    // The HTTP proxy for an http server, if there is one. reqwest would
+    // send it the request itself, as is usual for http, rather than ask for
+    // a tunnel, as a websocket should (RFC 6455, section 4.1): the proxy
+    // would see the access token in the address, which proxies log, and
+    // many don't pass the upgrade on. It does tunnel to https servers and
+    // through SOCKS proxies.
+    fn tunnel_for(&self, url: &url::Url) -> Option<matcher::Intercept> {
+        if url.scheme() != "http" {
+            return None;
+        }
+        self.proxies
+            .intercept(&url.as_str().parse().ok()?)
+            .filter(|proxy| {
+                matches!(proxy.uri().scheme_str(), Some("http" | "https"))
+            })
+    }
+}
+
+async fn send_through_tunnel(
+    proxy: &matcher::Intercept,
+    request: reqwest::Request,
+) -> anyhow::Result<reqwest::Response> {
+    // with its port, as the tunnel's would be 443 otherwise
+    let authority = format!(
+        "{}:{}",
+        request.url().host_str().context("no host")?,
+        request.url().port_or_known_default().context("no port")?
+    );
+    let mut request = axum::http::Request::<reqwest::Body>::try_from(request)
+        .map_err(reqwest::Error::without_url)?;
+    let mut address = request.uri().clone().into_parts();
+    address.authority = Some(authority.parse()?);
+    *request.uri_mut() = axum::http::Uri::from_parts(address)?;
+
+    let mut tcp = legacy::connect::HttpConnector::new();
+    // the proxy's address may be https
+    tcp.enforce_http(false);
+    tcp.set_nodelay(true);
+    // as reqwest does, to notice a connection that died
+    let keepalive = std::time::Duration::from_secs(15);
+    tcp.set_keepalive(Some(keepalive));
+    tcp.set_keepalive_interval(Some(keepalive));
+    tcp.set_keepalive_retries(Some(3));
+    #[cfg(target_os = "linux")]
+    tcp.set_tcp_user_timeout(Some(keepalive * 2));
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_native_roots()?
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(tcp);
+    let mut tunnel =
+        legacy::connect::proxy::Tunnel::new(proxy.uri().clone(), connector);
+    if let Some(auth) = proxy.basic_auth() {
+        tunnel = tunnel.with_auth(auth.clone());
+    }
+    let response =
+        legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .http1_title_case_headers(true)
+            .build(tunnel)
+            .request(request)
+            .await?;
+    Ok(response.map(reqwest::Body::wrap).into())
+}
+
+// What a client must check of the answer (RFC 6455, section 4.1).
+fn check_handshake(
+    response: &reqwest::Response,
+    key: &str,
+) -> anyhow::Result<()> {
+    use reqwest::header;
+
+    let has = |name: header::HeaderName, value: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|header| {
+                header
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case(value))
+            })
+    };
+    anyhow::ensure!(
+        response.status() == reqwest::StatusCode::SWITCHING_PROTOCOLS,
+        "no websocket at the server's notifications address: the answer was \
+         {}",
+        response.status()
+    );
+    anyhow::ensure!(
+        response.version() == reqwest::Version::HTTP_11
+            && has(header::UPGRADE, "websocket")
+            && has(header::CONNECTION, "upgrade"),
+        "the server's answer doesn't open a websocket"
+    );
+    // base64, so its case counts
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    anyhow::ensure!(
+        response
+            .headers()
+            .get(header::SEC_WEBSOCKET_ACCEPT)
+            .is_some_and(|header| header.as_bytes() == accept.as_bytes()),
+        "the server's answer is to another websocket"
+    );
+    anyhow::ensure!(
+        !response
+            .headers()
+            .contains_key(header::SEC_WEBSOCKET_PROTOCOL),
+        "the server chose a websocket protocol that wasn't asked for"
+    );
+    Ok(())
+}
+
+// Passes the notifications on until the connection ends. Reading also
+// answers the server's pings.
+pub async fn listen(mut websocket: Websocket, sending_channels: &Channels) {
+    while let Some(message) = websocket.next().await {
+        match message {
+            Ok(message) => {
+                if let Some(message) = parse_message(message) {
+                    for channel in sending_channels.read().await.iter() {
+                        // the receiver is gone only when the agent stops
+                        // listening, which is no reason to panic
+                        let _ = channel.send(message);
+                    }
+                }
+            }
+            Err(e) => eprintln!("websocket error: {e:?}"),
+        }
+    }
+}
+
+// The address of the notifications hub for the server's notifications URL.
+// A websocket's handshake is an HTTP request, so a URL that names the
+// websocket scheme gets the HTTP one it stands for.
+pub fn hub_url(
+    notifications_url: &str,
+    access_token: &str,
+) -> anyhow::Result<url::Url> {
+    let url = format!("{notifications_url}/hub?access_token={access_token}");
+    let url = match url.split_once("://") {
+        Some(("wss", rest)) => format!("https://{rest}"),
+        Some(("ws", rest)) => format!("http://{rest}"),
+        _ => url,
+    };
+    url::Url::parse(&url).context("invalid notifications address")
 }
 
 // An error to log, without the access token that the hub's address carries:
@@ -213,70 +353,110 @@ fn parse_message(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn hub_urls_use_websockets_for_both_schemes() {
-        assert_eq!(
-            super::websocket_url("https://notifications.bitwarden.com", "t"),
-            "wss://notifications.bitwarden.com/hub?access_token=t"
-        );
-        assert_eq!(
-            super::websocket_url("http://localhost:8080/notifications", "t"),
-            "ws://localhost:8080/notifications/hub?access_token=t"
-        );
-        // not a prefix anywhere else
-        assert_eq!(
-            super::websocket_url("https://example.com/https://x", "t"),
-            "wss://example.com/https://x/hub?access_token=t"
-        );
+    fn hub_urls_use_http_for_both_schemes() {
+        for (notifications_url, hub) in [
+            (
+                "https://notifications.bitwarden.com",
+                "https://notifications.bitwarden.com/hub?access_token=t",
+            ),
+            (
+                "http://localhost:8080/notifications",
+                "http://localhost:8080/notifications/hub?access_token=t",
+            ),
+            (
+                "wss://example.com/https://x",
+                "https://example.com/https://x/hub?access_token=t",
+            ),
+            (
+                "ws://example.com:81",
+                "http://example.com:81/hub?access_token=t",
+            ),
+        ] {
+            assert_eq!(
+                super::hub_url(notifications_url, "t").unwrap().as_str(),
+                hub
+            );
+        }
+    }
+
+    // Sends the answer to one handshake, and returns what came of it.
+    async fn answered(
+        answer: impl Fn(&str) -> String + Send + 'static,
+    ) -> anyhow::Result<super::Websocket> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap();
+            let key = head
+                .lines()
+                .find_map(|line| {
+                    line.split_once(": ").and_then(|(name, key)| {
+                        name.eq_ignore_ascii_case("sec-websocket-key")
+                            .then_some(key)
+                    })
+                })
+                .unwrap();
+            let accept =
+                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                    key.as_bytes(),
+                );
+            stream.write_all(answer(&accept).as_bytes()).await.unwrap();
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        super::Connector::without_proxy(http)
+            .connect(super::hub_url(&url, "secret.jwt").unwrap())
+            .await
+    }
+
+    #[tokio::test]
+    async fn only_a_websockets_handshake_is_taken_for_one() {
+        const OK: &str = "HTTP/1.1 101 Switching Protocols\r\n\
+            Upgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n\
+            Sec-WebSocket-Accept: ACCEPT\r\n\r\n";
+        let answer = |from: &'static str, to: &'static str| {
+            assert!(OK.contains(from));
+            answered(move |accept| {
+                OK.replace(from, to).replace("ACCEPT", accept)
+            })
+        };
+        answer("", "").await.unwrap();
+        for (from, to, error) in [
+            ("101 Switching Protocols", "403 Forbidden", "403 Forbidden"),
+            ("Upgrade: WebSocket", "Upgrade: h2c", "doesn't open"),
+            ("Connection: keep-alive, Upgrade\r\n", "", "doesn't open"),
+            ("ACCEPT", "bm90IHRoZSBrZXk=", "another websocket"),
+            (
+                "\r\n\r\n",
+                "\r\nSec-WebSocket-Protocol: x\r\n\r\n",
+                "protocol",
+            ),
+        ] {
+            let e = format!("{:#}", answer(from, to).await.unwrap_err());
+            assert!(e.contains(error), "{to}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_hangs_up_is_an_error_without_the_token() {
+        let e = answered(|_| String::new()).await.unwrap_err();
+        assert!(!format!("{e:#} {e:?}").contains("secret.jwt"), "{e:?}");
     }
 
     #[test]
     fn logged_errors_leave_out_the_access_token() {
-        let url = super::websocket_url("https://example.com", "secret.jwt");
-        let logged =
-            super::redact(&format!("failed to reach {url}"), "secret.jwt");
-        assert!(!logged.contains("secret.jwt"), "{logged}");
-        assert!(logged.contains("access_token=[redacted]"), "{logged}");
-        assert_eq!(super::redact("no token", ""), "no token");
-    }
-
-    #[tokio::test]
-    async fn websocket_handshake_sends_extra_headers() {
-        use tokio::io::AsyncReadExt as _;
-
-        let listener =
-            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        // reads the handshake and hangs up without answering
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            let mut chunk = [0; 1024];
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = stream.read(&mut chunk).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                head.extend_from_slice(&chunk[..n]);
-            }
-            String::from_utf8_lossy(&head).to_lowercase()
-        });
-
-        let mut extra_headers = axum::http::HeaderMap::new();
-        extra_headers.insert(
-            "X-Proxy-Token",
-            axum::http::HeaderValue::from_static("abc"),
+        let logged = super::redact(
+            "failed to reach /hub?access_token=secret.jwt",
+            "secret.jwt",
         );
-        let result = super::subscribe_to_notifications(
-            format!("ws://{addr}/notifications/hub"),
-            extra_headers,
-            std::sync::Arc::new(tokio::sync::RwLock::new(Vec::new())),
-        )
-        .await;
-        assert!(result.is_err());
-
-        let head = server.await.unwrap();
-        assert!(head.starts_with("get /notifications/hub "));
-        assert!(head.contains("\r\nx-proxy-token: abc\r\n"));
-        assert!(head.contains("\r\nupgrade: websocket\r\n"));
+        assert_eq!(logged, "failed to reach /hub?access_token=[redacted]");
+        assert_eq!(super::redact("no token", ""), "no token");
     }
 }

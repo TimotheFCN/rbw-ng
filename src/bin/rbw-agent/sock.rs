@@ -232,6 +232,8 @@ mod tests {
     async fn a_client_that_left_is_seen_at_the_first_look() {
         use std::future::Future as _;
 
+        let _guard = crate::SPAWN_LOCK.lock().await;
+
         let (client, agent) = tokio::net::UnixStream::pair().unwrap();
         let sock = super::Sock::new(agent);
         drop(client);

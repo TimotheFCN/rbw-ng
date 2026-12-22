@@ -3808,14 +3808,221 @@ def sync_errors(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def agent_failed_syncs(home):
-    """How many syncs the agents under this HOME logged as failed."""
-    failed = 0
+class Proxy:
+    """An HTTP and SOCKS5 proxy that wants a user and password, and the only
+    way to the server for whoever knows it as vault.invalid. While `silent`,
+    it leaves the websocket of the notifications without an answer."""
+
+    USER = "proxy-user"
+    PASSWORD = "proxy-pass"
+
+    def __init__(self, server):
+        import socketserver
+        import threading
+        import urllib.parse
+
+        proxy = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                proxy._serve(self.request)
+
+        url = urllib.parse.urlsplit(server)
+        self.target = (url.hostname, url.port or 80)
+        self.base_url = f"http://vault.invalid{url.path.rstrip('/')}"
+        self.silent = False
+        # the protocols it was used with
+        self.used = set()
+        # whether an address it was asked for held an access token
+        self.token_seen = False
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.server.block_on_close = False
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def url(self, scheme, password=PASSWORD):
+        port = self.server.server_address[1]
+        return f"{scheme}://{self.USER}:{password}@127.0.0.1:{port}"
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _serve(self, client):
+        import socket
+        import threading
+
+        first = client.recv(1)
+        if first == b"\x05":
+            request = self._socks5(client)
+        else:
+            request = self._http(client, first)
+        if request is None:
+            return
+        with socket.create_connection(self.target) as server:
+            server.sendall(request)
+            threading.Thread(target=Outage._pump, args=(server, client), daemon=True).start()
+            Outage._pump(client, server)
+
+    def _http(self, client, head):
+        """What to send to the server first, or None to hang up."""
+        while not head.endswith(b"\r\n\r\n"):
+            byte = client.recv(1)
+            if not byte:
+                return None
+            head += byte
+        login = b64(f"{self.USER}:{self.PASSWORD}".encode())
+        if f"proxy-authorization: basic {login}\r\n".lower().encode() not in head.lower():
+            client.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                           b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+            return None
+        request, headers = head.split(b"\r\n", 1)
+        self.token_seen |= b"access_token" in request
+        if request.startswith(b"CONNECT "):
+            # to an http server, only the websocket asks for a tunnel
+            if request != b"CONNECT vault.invalid:80 HTTP/1.1":
+                return None
+            if self.silent:
+                client.recv(1)
+                return None
+            client.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            self.used.add("http tunnel")
+            return b""
+        self.used.add("http")
+        # each request on a connection of its own, for this to see it
+        headers = b"Connection: close\r\n" + headers
+        return request.replace(b" http://vault.invalid/", b" /", 1) + b"\r\n" + headers
+
+    def _socks5(self, client):
+        def read(size):
+            data = b""
+            while len(data) < size:
+                more = client.recv(size - len(data))
+                if not more:
+                    raise ConnectionError("the client hung up")
+                data += more
+            return data
+
+        try:
+            if 2 not in read(read(1)[0]):
+                client.sendall(b"\x05\xff")
+                return None
+            client.sendall(b"\x05\x02")
+            read(1)
+            login = (read(read(1)[0]).decode(), read(read(1)[0]).decode())
+            accepted = login == (self.USER, self.PASSWORD)
+            client.sendall(b"\x01" + (b"\x00" if accepted else b"\x01"))
+            # connect, to an address given as a name
+            if not accepted or read(4) != b"\x05\x01\x00\x03":
+                return None
+            if read(read(1)[0]) + read(2) != b"vault.invalid\x00\x50":
+                return None
+        except ConnectionError:
+            return None
+        client.sendall(b"\x05\x00\x00\x01" + bytes(6))
+        self.used.add("socks5h")
+        return b""
+
+
+def proxies(server, password):
+    """A server that only a proxy reaches: every request goes through it, the
+    notifications too, and the vault stays up to date without them."""
+    if not server.startswith("http://"):
+        print("skip proxies: they need a server over plain http")
+        return
+    email = f"scripting-proxy-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    proxy = Proxy(server)
+    rbw = Rbw(home, proxy.base_url, email)
+    # whatever the machine this runs on has set doesn't reach rbw, whose
+    # environment is its own; the logs show the most they can
+    rbw.env["RUST_LOG"] = "trace"
+    call, _ = api(server, email, password)
+
+    def listed():
+        return note in [item["id"] for item in rbw.json("item", "list", env=quiet)]
+
+    def edit_arrives(within):
+        """Whether an edit another client makes shows here: it puts the note
+        in the trash, or takes it out again."""
+        before = listed()
+        call(f"/api/ciphers/{note}/{'delete' if before else 'restore'}", method="PUT")
+        deadline = time.time() + within
+        while time.time() < deadline:
+            if listed() != before:
+                return True
+            time.sleep(0.1)
+        return False
+
+    try:
+        error = rbw.error("login", "--password-stdin", stdin=password)
+        check("without the proxy, the server is out of reach",
+              error["code"] == "network", str(error))
+        rbw.stop()
+        rbw.env["ALL_PROXY"] = proxy.url("socks5h", "wrong")
+        error = rbw.error("login", "--password-stdin", stdin=password)
+        check("a proxy that refuses the password is a network error, which doesn't show it",
+              error["code"] == "network" and "credentials not accepted" in error["message"]
+              and proxy.USER not in error["message"] and "wrong" not in error["message"],
+              str(error))
+        rbw.stop()
+
+        rbw.env["ALL_PROXY"] = proxy.url("http")
+        proxy.silent = True
+        started = time.time()
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        note = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 2, "name": "Behind a proxy", "notes": "x"}))["id"]
+        rbw.run("sync")
+        check("login, writes and sync go through an HTTP proxy, and don't wait for "
+              "notifications that it leaves unanswered",
+              proxy.used == {"http"} and time.time() - started < 20,
+              str((proxy.used, time.time() - started)))
+        rbw.run("config", "set", "sync_interval", "1")
+        check("without notifications, the agent still syncs every sync_interval",
+              edit_arrives(10) and edit_arrives(10))
+        rbw.run("config", "set", "sync_interval", "3600")
+        proxy.silent = False
+
+        for scheme, used in (("http", "http tunnel"), ("socks5h", "socks5h")):
+            rbw.stop()
+            proxy.used.clear()
+            rbw.env["ALL_PROXY"] = proxy.url(scheme)
+            rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+            rbw.run("sync")
+            # the agent subscribes in the background, so an edit can come
+            # before it did
+            check(f"notifications come through a proxy ({scheme}://)",
+                  any(edit_arrives(1) for _ in range(15)) and used in proxy.used,
+                  str(proxy.used))
+        check("the proxy never sees the access token of the notifications",
+              not proxy.token_seen)
+        logs = agent_logs(home)
+        check("the agent's logs hold neither the proxy's password nor a token",
+              "vault.invalid" in logs and proxy.PASSWORD not in logs
+              and b64(f"{proxy.USER}:{proxy.PASSWORD}".encode()) not in logs
+              and "access_token=ey" not in logs)
+    finally:
+        rbw.stop()
+        proxy.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def agent_logs(home):
+    """What the agents under this HOME logged."""
+    logs = ""
     for folder, _, files in os.walk(home):
         if "agent.err" in files:
             with open(os.path.join(folder, "agent.err"), errors="replace") as f:
-                failed += f.read().count("failed to sync:")
-    return failed
+                logs += f.read()
+    return logs
+
+
+def agent_failed_syncs(home):
+    """How many syncs the agents under this HOME logged as failed."""
+    return agent_logs(home).count("failed to sync:")
 
 
 def wrong_server(server, password):
@@ -3913,6 +4120,7 @@ def main():
         ssh_device_unlock(args.server, args.password)
         wrong_server(args.server, args.password)
         sync_errors(args.server, args.password)
+        proxies(args.server, args.password)
         cold_start(args.server)
         if args.v2:
             scenario_v2(args.server, args.password)

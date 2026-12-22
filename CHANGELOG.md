@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+* SOCKS5 proxies: `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` can name one,
+  with a user and password if it wants them. With `socks5h://`, the proxy
+  looks up the server's name; with `socks5://`, rbw does. Every request
+  failed with `unsupported scheme socks5` before.
+
 ### Changed
 
 * When the server refuses a request, the error says why, in the server's
@@ -25,6 +32,15 @@
   in the cache folder, with the login's tokens and the encrypted entries,
   which nothing removed later. It now removes such copies, also ones left
   by an earlier purge or crash.
+* The agent's connection to the server's notifications ignored
+  `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`, so behind a
+  proxy, changes made elsewhere only showed up at the next periodic sync.
+  It now goes through the proxy, in a tunnel (`CONNECT`) for an HTTP proxy,
+  and also presents the client certificate (`client_cert_path`), so servers
+  that ask for one send notifications too.
+* A server or proxy that took the connection for the notifications and never
+  answered held up the sync that opened it, and every other command with it.
+  The agent now connects in the background, and gives up after 30 seconds.
 
 ## [1.22.1] - 2026-12-20
 

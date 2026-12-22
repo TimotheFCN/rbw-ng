@@ -1146,11 +1146,12 @@ async fn sync_once(
     drop(locked);
 
     if let Some(access_token) = db.access_token {
-        if let Err(e) =
-            subscribe_to_notifications(state.clone(), access_token).await
-        {
-            eprintln!("failed to subscribe to notifications: {e}");
-        }
+        // the token that the sync just used
+        state
+            .lock()
+            .await
+            .notifications_handler
+            .subscribe(access_token);
     }
 
     Ok(())
@@ -2341,40 +2342,6 @@ pub async fn config_pinentry() -> anyhow::Result<rbw::pinentry::Pinentry> {
     })
 }
 
-// With the access token that the sync just used, rather than reading the
-// db again.
-pub async fn subscribe_to_notifications(
-    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    access_token: String,
-) -> anyhow::Result<()> {
-    if state.lock().await.notifications_handler.is_connected() {
-        return Ok(());
-    }
-
-    let config = rbw::config::Config::load_async()
-        .await
-        .context("Config is missing")?;
-
-    let websocket_url = crate::notifications::websocket_url(
-        &config.notifications_url(),
-        &access_token,
-    );
-
-    let extra_headers = config.extra_headers()?;
-
-    let mut state = state.lock().await;
-    state
-        .notifications_handler
-        .connect(websocket_url, extra_headers)
-        .await
-        .map_err(|err| {
-            anyhow::anyhow!(crate::notifications::redact(
-                &err.to_string(),
-                &access_token
-            ))
-        })
-}
-
 // The SSH keys of the local copy, with views of the sealed ones in their
 // place, as rbw reads them (see open_entries). Other entries stay sealed.
 async fn load_ssh_key_entries(
@@ -3155,6 +3122,8 @@ mod test {
     async fn a_login_shows_its_client_the_sso_page_and_stops_when_it_hangs_up(
     ) {
         use tokio::io::AsyncBufReadExt as _;
+
+        let _guard = crate::SPAWN_LOCK.lock().await;
 
         let (client, agent) = tokio::net::UnixStream::pair().unwrap();
         let mut sock = crate::sock::Sock::new(agent);
