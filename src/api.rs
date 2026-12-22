@@ -1744,6 +1744,11 @@ const ICON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 // Vaultwarden with an external icon service answers with a redirect, which
 // can lead to one more.
 const ICON_REDIRECTS: usize = 5;
+
+const ATTACHMENT_REDIRECTS: usize = 5;
+// How much larger than announced the file of an attachment may be. Servers
+// accept uploads that are up to 1 MiB off the size the uploader announced.
+const ATTACHMENT_LEEWAY: u64 = 1024 * 1024;
 // How long to wait for a connection to the server, and for a request to
 // it: for the blocking requests, the whole of it, and for the others, each
 // read of the answer.
@@ -1810,6 +1815,33 @@ impl ClientCache {
             client,
         ));
     }
+}
+
+// How a download ended (see Client::attachment_file).
+#[derive(Debug)]
+pub enum AttachmentFile {
+    Written,
+    // the host that the link names refused it, as it does once a link
+    // expired: a new link can work
+    LinkRefused(Error),
+}
+
+// Where the contents of an attachment are (see Client::attachment_link). The
+// address is a secret while it lasts, so it isn't in the Debug output.
+pub struct AttachmentLink {
+    url: url::Url,
+}
+
+impl std::fmt::Debug for AttachmentLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentLink").finish_non_exhaustive()
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AttachmentRes {
+    #[serde(rename = "Url", alias = "url")]
+    url: String,
 }
 
 // DeviceType.LinuxDesktop, as per Bitwarden API device types.
@@ -2028,6 +2060,16 @@ impl Client {
         headers: axum::http::HeaderMap,
         redirect: reqwest::redirect::Policy,
     ) -> Result<reqwest::blocking::Client> {
+        self.blocking_client_builder(headers, redirect)?
+            .build()
+            .map_err(|e| Error::CreateReqwestClient { source: e })
+    }
+
+    fn blocking_client_builder(
+        &self,
+        headers: axum::http::HeaderMap,
+        redirect: reqwest::redirect::Policy,
+    ) -> Result<reqwest::blocking::ClientBuilder> {
         let mut builder = reqwest::blocking::Client::builder()
             .user_agent(Self::user_agent())
             .redirect(redirect)
@@ -2043,9 +2085,7 @@ impl Client {
             })?;
             builder = builder.identity(Self::client_identity(&buf)?);
         }
-        builder
-            .build()
-            .map_err(|e| Error::CreateReqwestClient { source: e })
+        Ok(builder)
     }
 
     pub async fn prelogin(
@@ -2782,6 +2822,176 @@ impl Client {
         Ok(None)
     }
 
+    // Where the contents of an attachment are, for a minute or a few.
+    pub fn attachment_link(
+        &self,
+        access_token: &str,
+        id: &str,
+        attachment_id: &str,
+    ) -> Result<AttachmentLink> {
+        let client = self.blocking_reqwest_client()?;
+        let res = client
+            .get(self.api_url(&format!(
+                "/ciphers/{}/attachment/{}",
+                urlencoding::encode(id),
+                urlencoding::encode(attachment_id)
+            )))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .send()
+            .map_err(|source| Error::Reqwest { source })?;
+        match res.status() {
+            reqwest::StatusCode::OK => {
+                let res: AttachmentRes = res.json_with_path()?;
+                Ok(AttachmentLink {
+                    url: url::Url::parse(&res.url).map_err(|source| {
+                        Error::AttachmentAddress {
+                            reason: format!(
+                                "at an invalid address: {source}"
+                            ),
+                        }
+                    })?,
+                })
+            }
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(Error::RequestUnauthorized)
+            }
+            _ => Err(res.refused()),
+        }
+    }
+
+    // The encrypted contents of an attachment, written to `to`.
+    //
+    // They can be on the server or elsewhere, such as at the storage of a
+    // cloud provider, and the server says where, in an address that opens
+    // the file to whoever knows it. So the address is in no error. The
+    // request carries no access token, and what reaching the server takes,
+    // the extra headers and the client certificate, only within the server's
+    // origin. A server that means harm can name any address: see
+    // storage_allowed for those rbw doesn't ask, redirects included.
+    //
+    // `announced` is the size that the last sync gave, not one that came with
+    // the link: a server corrects it once the file is uploaded, and an
+    // attachment never changes, so what the server says now can only be
+    // wrong.
+    pub fn attachment_file(
+        &self,
+        link: &AttachmentLink,
+        announced: u64,
+        to: &mut impl std::io::Write,
+    ) -> Result<AttachmentFile> {
+        use std::io::Read as _;
+
+        let server = url::Url::parse(&self.base_url)
+            .map_err(|source| Error::InvalidUrl { source })?;
+        let mut url = link.url.clone();
+        for _ in 0..=ATTACHMENT_REDIRECTS {
+            storage_allowed(&server, &url, resolve)
+                .map_err(|reason| Error::AttachmentAddress { reason })?;
+            let at_server = url.origin() == server.origin();
+            let client = if at_server {
+                self.blocking_client_builder(
+                    self.extra_headers.clone(),
+                    reqwest::redirect::Policy::none(),
+                )?
+            } else {
+                reqwest::blocking::Client::builder()
+                    .user_agent(Self::user_agent())
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    // of each read, once the body comes
+                    .timeout(REQUEST_TIMEOUT)
+            }
+            // the file as it is, which the sizes are of
+            .no_gzip()
+            .build()
+            .map_err(|source| Error::CreateReqwestClient { source })?;
+            let mut res =
+                client.get(url.clone()).send().map_err(|source| {
+                    Error::Reqwest {
+                        source: source.without_url(),
+                    }
+                })?;
+            match res.status() {
+                reqwest::StatusCode::OK => {
+                    let too_large =
+                        || Error::AttachmentTooLarge { announced };
+                    let limit = announced.saturating_add(ATTACHMENT_LEEWAY);
+                    if res.content_length().is_some_and(|len| len > limit) {
+                        return Err(too_large());
+                    }
+                    let mut left = limit;
+                    let mut chunk = vec![0; 64 * 1024];
+                    loop {
+                        let n = match res.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e)
+                                if e.kind()
+                                    == std::io::ErrorKind::Interrupted =>
+                            {
+                                continue;
+                            }
+                            Err(e) => {
+                                return Err(Error::AttachmentDownload {
+                                    source: without_url(e),
+                                });
+                            }
+                        };
+                        left = u64::try_from(n)
+                            .ok()
+                            .and_then(|n| left.checked_sub(n))
+                            .ok_or_else(too_large)?;
+                        to.write_all(&chunk[..n]).map_err(|source| {
+                            Error::AttachmentFile { source }
+                        })?;
+                    }
+                    return to
+                        .flush()
+                        .map(|()| AttachmentFile::Written)
+                        .map_err(|source| Error::AttachmentFile { source });
+                }
+                status if status.is_redirection() => {
+                    url = res
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|location| location.to_str().ok())
+                        .and_then(|location| url.join(location).ok())
+                        .ok_or_else(|| Error::AttachmentAddress {
+                            reason: "at another address, which is missing \
+                                     or invalid"
+                                .to_string(),
+                        })?;
+                }
+                status => {
+                    let error = if at_server {
+                        res.refused()
+                    } else {
+                        // what another host says of it isn't the server's
+                        // reason
+                        Error::RequestFailed {
+                            status: status.as_u16(),
+                            message: None,
+                        }
+                    };
+                    // 403 at the storage of cloud providers, 404 at
+                    // Vaultwarden. A host that the link redirected to got an
+                    // address made just now.
+                    let expired =
+                        matches!(status.as_u16(), 401 | 403 | 404 | 410)
+                            && url.host() == link.url.host();
+                    return if expired {
+                        Ok(AttachmentFile::LinkRefused(error))
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
+        }
+        Err(Error::AttachmentAddress {
+            reason: "behind too many redirects".to_string(),
+        })
+    }
+
     pub fn create_folder(
         &self,
         access_token: &str,
@@ -3230,37 +3440,224 @@ fn classify_login_error(error_res: &ConnectErrorRes) -> Option<Error> {
 // A name can still resolve to such an address, but the server chose to send
 // it there.
 fn icon_redirect_allowed(url: &url::Url) -> bool {
-    let public_v4 = |ip: std::net::Ipv4Addr| {
-        let [a, b, ..] = ip.octets();
-        !(ip.is_loopback()
-            || ip.is_private()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.is_documentation()
-            // shared address space, which carrier-grade NAT and Tailscale use
-            || (a == 100 && (64..128).contains(&b)))
-    };
-    url.scheme() == "https"
-        && match url.host() {
-            Some(url::Host::Domain(domain)) => {
-                let domain = domain.trim_end_matches('.').to_lowercase();
-                domain != "localhost" && !domain.ends_with(".localhost")
-            }
-            Some(url::Host::Ipv4(ip)) => public_v4(ip),
-            Some(url::Host::Ipv6(ip)) => ip.to_ipv4_mapped().map_or_else(
-                || {
-                    let first = ip.segments()[0];
-                    !(ip.is_loopback()
-                        || ip.is_unspecified()
-                        // unique local and link-local addresses
-                        || (first & 0xfe00) == 0xfc00
-                        || (first & 0xffc0) == 0xfe80)
-                },
-                public_v4,
-            ),
-            None => false,
+    url.scheme() == "https" && place(url) == Some(Place::Public)
+}
+
+// Whether the contents of an attachment may be fetched from this address,
+// and why not: never over a less safe connection than the server's, nor from
+// an address of this computer or its network that the server isn't in too,
+// nor from a link-local one, where clouds keep the secrets of their machines.
+//
+// A server is often reached by a name of the network that it is in, so
+// `resolve` says where its own name leads. The name in a link isn't looked
+// up, and can lead to such an address: that tells the server nothing, as the
+// request carries nothing of the account, and what answers stays here unless
+// it is the attachment.
+fn storage_allowed(
+    server: &url::Url,
+    url: &url::Url,
+    resolve: impl FnOnce(&url::Url) -> Vec<std::net::IpAddr>,
+) -> std::result::Result<(), String> {
+    match (server.scheme(), url.scheme()) {
+        (_, "https") | ("http", "http") => {}
+        (_, "http") => {
+            return Err("over http, although the server itself uses https; \
+                        a Vaultwarden does when its DOMAIN isn't set to its \
+                        address"
+                .to_string());
         }
+        _ => {
+            return Err("at an address that isn't one of the web".to_string())
+        }
+    }
+    let there = place(url);
+    if there == Some(Place::Public)
+        || (url.host().is_some() && url.host() == server.host())
+    {
+        return Ok(());
+    }
+    // the addresses of the server
+    let addresses = match server.host() {
+        Some(url::Host::Ipv4(ip)) => vec![ip.into()],
+        Some(url::Host::Ipv6(ip)) => vec![ip.into()],
+        _ => resolve(server),
+    };
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(ip.into()),
+        Some(url::Host::Ipv6(ip)) => Some(ip.to_canonical()),
+        _ => None,
+    };
+    let near = |server| match there {
+        Some(Place::Loopback) => server == Place::Loopback,
+        Some(Place::Private) => server != Place::Public,
+        _ => false,
+    };
+    if place(server).into_iter().any(near)
+        || addresses.iter().any(|address| {
+            Some(address.to_canonical()) == ip || near(place_of(*address))
+        })
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "from {}, an address of this computer or a local network, where the \
+         server, {}, isn't; a Vaultwarden does when its DOMAIN isn't set to \
+         the address that rbw reaches it at",
+        url.host_str().unwrap_or("no host"),
+        server.host_str().unwrap_or("no host"),
+    ))
+}
+
+// The addresses that the name of the server leads to, none if it can't be
+// looked up or if a proxy looks it up instead of rbw. The DNS server isn't
+// to learn the name then, and what it leads to here says nothing of the
+// proxy's network.
+fn resolve(server: &url::Url) -> Vec<std::net::IpAddr> {
+    if !looked_up_here(
+        &hyper_util::client::proxy::matcher::Matcher::from_system(),
+        server,
+    ) {
+        return vec![];
+    }
+    server
+        .socket_addrs(|| None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|address| address.ip())
+        .collect()
+}
+
+// Whether requests to this address have its name looked up on this computer:
+// without a proxy, and for one that only takes addresses. `proxies` are those
+// that reqwest finds by itself, in the same way.
+fn looked_up_here(
+    proxies: &hyper_util::client::proxy::matcher::Matcher,
+    url: &url::Url,
+) -> bool {
+    url.as_str()
+        .parse()
+        .ok()
+        .and_then(|url: axum::http::Uri| proxies.intercept(&url))
+        .is_none_or(|proxy| {
+            matches!(proxy.uri().scheme_str(), Some("socks4" | "socks5"))
+        })
+}
+
+// Where an address is, seen from this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    // this computer
+    Loopback,
+    // the link this computer is on, or the cloud it runs in
+    LinkLocal,
+    // a private network, or an address that no server on the internet has
+    Private,
+    Public,
+}
+
+// Where the host of an address is, by the address or the name itself.
+fn place(url: &url::Url) -> Option<Place> {
+    Some(match url.host()? {
+        url::Host::Domain(name) => {
+            let name = name.trim_end_matches('.').to_lowercase();
+            // the last ones are in many a hosts file
+            if name == "localhost"
+                || name.ends_with(".localhost")
+                || matches!(
+                    name.as_str(),
+                    "localhost.localdomain"
+                        | "localhost4"
+                        | "localhost4.localdomain4"
+                        | "localhost6"
+                        | "localhost6.localdomain6"
+                        | "ip6-localhost"
+                        | "ip6-loopback"
+                )
+            {
+                Place::Loopback
+            } else {
+                Place::Public
+            }
+        }
+        url::Host::Ipv4(ip) => place_of(ip.into()),
+        url::Host::Ipv6(ip) => place_of(ip.into()),
+    })
+}
+
+fn place_of(ip: std::net::IpAddr) -> Place {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            // 0.0.0.0/8 is this host on this network
+            if ip.is_loopback() || a == 0 {
+                Place::Loopback
+            } else if ip.is_link_local() {
+                Place::LinkLocal
+            } else if ip.is_private()
+                || ip.is_documentation()
+                || ip.is_multicast()
+                // shared address space, which carrier-grade NAT and
+                // Tailscale use
+                || (a == 100 && (64..128).contains(&b))
+                // for benchmarks of networks
+                || (a == 198 && (18..20).contains(&b))
+                // of the IETF, and reserved, with broadcast
+                || (a, b, c) == (192, 0, 0)
+                || a >= 240
+            {
+                Place::Private
+            } else {
+                Place::Public
+            }
+        }
+        std::net::IpAddr::V6(ip) => {
+            if let Some(ip) = embedded_v4(ip) {
+                return place_of(ip.into());
+            }
+            match ip.segments() {
+                [first, ..] if first & 0xffc0 == 0xfe80 => Place::LinkLocal,
+                // unique local, site-local and multicast addresses, those
+                // for local translation to IPv4, Teredo and documentation
+                [first, ..]
+                    if first & 0xfe00 == 0xfc00
+                        || first & 0xffc0 == 0xfec0
+                        || first & 0xff00 == 0xff00 =>
+                {
+                    Place::Private
+                }
+                [0x64, 0xff9b, 1, ..] | [0x2001, 0 | 0xdb8, ..] => {
+                    Place::Private
+                }
+                _ => Place::Public,
+            }
+        }
+    }
+}
+
+// The IPv4 address that an IPv6 one leads to: mapped, compatible (which
+// :: and ::1 look like, as addresses of 0.0.0.0/8), translated by NAT64, or
+// through 6to4.
+fn embedded_v4(ip: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let ([0, 0, 0, 0, 0, 0 | 0xffff, high, low]
+    | [0x64, 0xff9b, 0, 0, 0, 0, high, low]
+    | [0x2002, high, low, ..]) = ip.segments()
+    else {
+        return None;
+    };
+    Some(((u32::from(high) << 16) | u32::from(low)).into())
+}
+
+// The error of reading a response, without the address of the request, which
+// reqwest can put in it.
+fn without_url(error: std::io::Error) -> std::io::Error {
+    let kind = error.kind();
+    let Some(inner) = error.into_inner() else {
+        return kind.into();
+    };
+    match inner.downcast::<reqwest::Error>() {
+        Ok(e) => std::io::Error::new(kind, e.without_url()),
+        Err(e) => std::io::Error::new(kind, e),
+    }
 }
 
 #[cfg(test)]
@@ -3720,6 +4117,419 @@ mod tests {
         assert_eq!(older.attachments(), []);
     }
 
+    fn link(url: &str) -> AttachmentLink {
+        AttachmentLink {
+            url: url::Url::parse(url).unwrap(),
+        }
+    }
+
+    fn file(
+        client: &Client,
+        url: &str,
+        announced: u64,
+    ) -> std::result::Result<Vec<u8>, Error> {
+        let mut file = vec![];
+        client
+            .attachment_file(&link(url), announced, &mut file)
+            .and_then(|end| match end {
+                AttachmentFile::Written => Ok(file),
+                AttachmentFile::LinkRefused(error) => Err(error),
+            })
+    }
+
+    #[test]
+    fn the_server_says_where_an_attachment_is() {
+        let (client, head) = mock_server(
+            200,
+            r#"{"id":"a","url":"https://storage.example/f?sig=secret","size":"73"}"#,
+            cloudflare_headers(),
+        );
+        let link = client.attachment_link("access", "c/1", "../a").unwrap();
+        let head = head.recv().unwrap();
+        assert!(
+            head.starts_with("GET /ciphers/c%2F1/attachment/..%2Fa HTTP"),
+            "{head}"
+        );
+        assert!(head.to_lowercase().contains("authorization: bearer access"));
+        assert_eq!(link.url.as_str(), "https://storage.example/f?sig=secret");
+        let debug = format!("{link:?}");
+        assert!(!debug.contains("storage"), "{debug}");
+
+        let (client, _) = mock_server(
+            200,
+            r#"{"url":"/f?sig=secret"}"#,
+            axum::http::HeaderMap::new(),
+        );
+        let error = client.attachment_link("access", "c", "a").unwrap_err();
+        assert!(!format!("{error:?}").contains("secret"));
+        assert_eq!(
+            code_of(error),
+            crate::protocol::ErrorCode::Server { status: None }
+        );
+    }
+
+    #[test]
+    fn a_file_comes_from_the_server_without_the_access_token() {
+        let (url, heads) = mock_icons(vec![
+            ("/f?token=secret", 302, "/g?token=secret".into(), b""),
+            ("/g?token=secret", 200, String::new(), b"contents"),
+        ]);
+        let client =
+            Client::new(&url, &url, &url, None, cloudflare_headers());
+        assert_eq!(
+            file(&client, &format!("{url}/f?token=secret"), 8).unwrap(),
+            b"contents"
+        );
+        for _ in 0..2 {
+            let head = heads.recv().unwrap().to_lowercase();
+            assert!(head.contains("\r\ncf-access-client-secret: secret\r\n"));
+            assert!(!head.contains("authorization"), "{head}");
+            assert!(!head.contains("accept-encoding"), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_file_elsewhere_gets_nothing_of_the_server() {
+        let (elsewhere, elsewhere_heads) =
+            mock_icons(vec![("/f?sig=s", 200, String::new(), b"contents")]);
+        let there = format!("{elsewhere}/f?sig=s");
+        let (url, _) = mock_icons(vec![("/r", 307, there.clone(), b"")]);
+        let client =
+            Client::new(&url, &url, &url, None, cloudflare_headers());
+        // at once, and after a redirect from the server
+        for link in [there, format!("{url}/r")] {
+            assert_eq!(file(&client, &link, 8).unwrap(), b"contents");
+            let head = elsewhere_heads.recv().unwrap().to_lowercase();
+            for header in ["cf-access", "authorization", "referer", "cookie"]
+            {
+                assert!(!head.contains(header), "{head}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_isnt_much_larger_than_announced() {
+        let leeway = usize::try_from(ATTACHMENT_LEEWAY).unwrap();
+        // what the server says it sends, or, without a Content-Length, what
+        // it sends
+        for announces_length in [true, false] {
+            for (size, fits) in [(leeway + 10, true), (leeway + 11, false)] {
+                let url = raw_server(move |stream| {
+                    use std::io::Write as _;
+
+                    let length = if announces_length {
+                        format!("Content-Length: {size}\r\n")
+                    } else {
+                        String::new()
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 X\r\nConnection: close\r\n{length}\r\n"
+                    );
+                    // rbw hangs up on the larger one
+                    let _ = stream
+                        .write_all(head.as_bytes())
+                        .and_then(|()| stream.write_all(&vec![0; size]));
+                });
+                let client = Client::new(
+                    &url,
+                    &url,
+                    &url,
+                    None,
+                    axum::http::HeaderMap::new(),
+                );
+                let result = file(&client, &url, 10);
+                if fits {
+                    assert_eq!(result.unwrap().len(), size);
+                } else {
+                    assert!(matches!(
+                        result.unwrap_err(),
+                        Error::AttachmentTooLarge { announced: 10 }
+                    ));
+                }
+            }
+        }
+    }
+
+    // Answers one request, once its head is read.
+    fn raw_server(
+        answer: impl Fn(&mut std::net::TcpStream) + Send + 'static,
+    ) -> String {
+        use std::io::Read as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = vec![];
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..n]);
+            }
+            answer(&mut stream);
+        });
+        url
+    }
+
+    // the address opens the file to whoever reads it in an error or a log
+    #[test]
+    fn errors_dont_have_the_address_of_a_file() {
+        use crate::protocol::ErrorCode;
+
+        let (refuses, _heads) = mock_icons(vec![
+            ("/403?sig=secret", 403, String::new(), b"sig=secret"),
+            (
+                "/404?sig=secret",
+                404,
+                String::new(),
+                br#"{"message":"Gone."}"#,
+            ),
+            ("/loop?sig=secret", 302, "/loop?sig=secret".into(), b""),
+            ("/file?sig=secret", 302, "file:///f?sig=secret".into(), b""),
+            ("/local?sig=secret", 302, String::new(), b""),
+        ]);
+        let cut_short = raw_server(|stream| {
+            use std::io::Write as _;
+
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 X\r\nContent-Length: 100\r\n\r\nhalf",
+                )
+                .unwrap();
+        });
+        // nothing listens there any more
+        let gone = {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let server = |status| ErrorCode::Server { status };
+        for (at, code, message) in [
+            (format!("{refuses}/403"), ErrorCode::Forbidden, "error: 403"),
+            (format!("{refuses}/404"), ErrorCode::NotFound, "404: Gone."),
+            (
+                format!("{refuses}/loop"),
+                server(None),
+                "too many redirects",
+            ),
+            (format!("{refuses}/file"), server(None), "one of the web"),
+            (format!("{refuses}/local"), server(None), "is missing"),
+            (cut_short, ErrorCode::Network, "download"),
+            (gone, ErrorCode::Network, "api request"),
+        ] {
+            let client = Client::new(
+                &refuses,
+                &refuses,
+                &refuses,
+                None,
+                axum::http::HeaderMap::new(),
+            );
+            let error =
+                file(&client, &format!("{at}?sig=secret"), 200).unwrap_err();
+            let error = anyhow::Error::new(error);
+            for shown in [format!("{error:#}"), format!("{error:?}")] {
+                assert!(!shown.contains("secret"), "{shown}");
+            }
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+            assert_eq!(crate::error::code(&error), code, "{at}");
+        }
+    }
+
+    #[test]
+    fn where_a_file_may_come_from() {
+        let allowed = |server: &str, url: &str| {
+            storage_allowed(
+                &url::Url::parse(server).unwrap(),
+                &url::Url::parse(url).unwrap(),
+                |_| vec![],
+            )
+            .is_ok()
+        };
+        let public = "https://vault.example.com";
+        for url in [
+            "https://vault.example.com/f",
+            "https://vault.example.com:8443/f",
+            "https://account.blob.core.windows.net/f?sig=x",
+            "https://1.1.1.1/f",
+            "https://198.20.0.1/f",
+            "https://[2606:4700::1111]/f",
+            "https://[64:ff9b::1.1.1.1]/f",
+            "https://[2002:101:101::1]/f",
+        ] {
+            assert!(allowed(public, url), "{url}");
+        }
+        for url in [
+            // less safe than the server
+            "http://vault.example.com/f",
+            "http://storage.example/f",
+            // this computer and its network
+            "https://localhost/f",
+            "https://a.localhost./f",
+            "https://127.0.0.1/f",
+            "https://[::1]/f",
+            "https://[::ffff:127.0.0.1]/f",
+            "https://0.0.0.0/f",
+            "https://192.168.1.1/f",
+            "https://10.0.0.1/f",
+            "https://169.254.169.254/latest",
+            "https://100.100.100.100/f",
+            "https://[fd00::1]/f",
+            "https://[fe80::1]/f",
+            "https://[fec0::1]/f",
+            "https://[ff02::1]/f",
+            "https://224.0.0.1/f",
+            "https://198.19.0.1/f",
+            "https://255.255.255.255/f",
+            // IPv4 in IPv6
+            "https://[64:ff9b::192.168.1.1]/f",
+            "https://[64:ff9b:1::1]/f",
+            "https://[2002:c0a8:0101::1]/f",
+            "https://[::192.168.1.1]/f",
+            "https://ip6-localhost/f",
+            "https://localhost.localdomain/f",
+            // the url crate reads these as 127.0.0.1
+            "https://2130706433/f",
+            "https://0x7f.1/f",
+            "ftp://vault.example.com/f",
+            "file:///etc/passwd",
+            "data:,f",
+        ] {
+            assert!(!allowed(public, url), "{url}");
+        }
+        // a server on the network, whose storage can be there too, but not
+        // on this computer
+        for server in ["http://192.168.1.5:8080", "http://[fd00::5]"] {
+            assert!(allowed(server, "http://192.168.1.6:9000/f"));
+            assert!(allowed(server, "https://192.168.1.6/f"));
+            assert!(allowed(server, "https://storage.example/f"));
+            assert!(!allowed(server, "http://127.0.0.1:631/f"));
+            assert!(!allowed(server, "http://localhost:631/f"));
+            assert!(!allowed(server, "http://169.254.169.254/latest"));
+            assert!(!allowed(server, "http://[fe80::1]/f"));
+        }
+        // a server on this computer
+        for server in ["http://127.0.0.1:8080", "http://localhost:8080"] {
+            for url in ["http://127.0.0.1:9000/f", "http://localhost/f"] {
+                assert!(allowed(server, url), "{server} {url}");
+            }
+        }
+        assert!(allowed("https://localhost", "https://192.168.1.6/f"));
+        assert!(!allowed("https://localhost", "http://localhost/f"));
+        // names aren't looked up for a link
+        assert!(allowed("http://vault.lan", "http://vault.lan:9000/f"));
+        assert!(allowed("http://vault.lan", "http://minio.lan/f"));
+    }
+
+    // as a Vaultwarden that is reached by a name of the network, with its
+    // address as its DOMAIN
+    #[test]
+    fn a_file_may_come_from_where_the_servers_name_leads() {
+        let allowed = |server: &str, at: &[&str], url: &str| {
+            let at: Vec<_> =
+                at.iter().map(|ip| ip.parse().unwrap()).collect();
+            storage_allowed(
+                &url::Url::parse(server).unwrap(),
+                &url::Url::parse(url).unwrap(),
+                |_| at,
+            )
+        };
+        for (server, at, url) in [
+            ("http://nas", "192.168.1.5", "http://192.168.1.5/f"),
+            ("https://vault.lan", "192.168.1.5", "https://192.168.1.6/f"),
+            ("https://vault.lan", "fd00::5", "https://192.168.1.5/f"),
+            // Tailscale
+            (
+                "https://vault.example.com",
+                "100.64.1.2",
+                "https://100.64.1.2/f",
+            ),
+            // on the link, as a name of mDNS can lead to
+            ("http://nas.local", "fe80::5", "http://192.168.1.5/f"),
+            ("http://nas.local", "169.254.3.4", "http://169.254.3.4/f"),
+            ("http://vault.test", "127.0.0.1", "http://127.0.0.1:9000/f"),
+        ] {
+            allowed(server, &[at], url).unwrap();
+            allowed(server, &["1.1.1.1", at], url).unwrap();
+            let error = allowed(server, &["1.1.1.1"], url).unwrap_err();
+            assert!(error.contains("DOMAIN"), "{error}");
+            allowed(server, &[], url).unwrap_err();
+        }
+        for (at, url) in [
+            ("192.168.1.5", "http://127.0.0.1/f"),
+            ("192.168.1.5", "http://169.254.169.254/latest"),
+            ("169.254.3.4", "http://169.254.169.254/latest"),
+            ("127.0.0.1", "http://169.254.169.254/latest"),
+        ] {
+            allowed("http://nas", &[at], url).unwrap_err();
+        }
+        assert_eq!(
+            resolve(&url::Url::parse("http://127.0.0.1").unwrap()),
+            [std::net::Ipv4Addr::LOCALHOST]
+        );
+    }
+
+    #[test]
+    fn a_proxy_looks_up_the_servers_name_itself() {
+        use hyper_util::client::proxy::matcher::Matcher;
+
+        for (proxy, here) in [
+            ("", true),
+            ("socks5://127.0.0.1:1080", true),
+            ("socks4://127.0.0.1:1080", true),
+            ("socks5h://user:pass@127.0.0.1:1080", false),
+            ("socks4a://127.0.0.1:1080", false),
+            ("http://127.0.0.1:3128", false),
+            ("https://127.0.0.1:3128", false),
+            ("127.0.0.1:3128", false),
+            // ignored, as reqwest does
+            ("socks://127.0.0.1:1080", true),
+        ] {
+            let proxies = Matcher::builder().all(proxy).no("nas.lan").build();
+            for scheme in ["http", "https"] {
+                let looked_up = |host| {
+                    let url = format!("{scheme}://{host}:8080/vault");
+                    looked_up_here(&proxies, &url::Url::parse(&url).unwrap())
+                };
+                assert_eq!(looked_up("vault.example"), here, "{proxy}");
+                assert!(looked_up("nas.lan"), "{proxy}");
+            }
+        }
+    }
+
+    // at the address of the link itself, which can have expired; not where
+    // it redirects to
+    #[test]
+    fn only_a_link_that_is_refused_is_worth_another() {
+        let (elsewhere, _heads) = mock_icons(vec![
+            ("/403", 403, String::new(), b""),
+            ("/500", 500, String::new(), b""),
+            ("/r", 302, "/403".into(), b""),
+        ]);
+        // another host than the server's, by its name
+        let elsewhere = elsewhere.replace("127.0.0.1", "localhost");
+        let (url, _heads) = mock_icons(vec![
+            ("/404", 404, String::new(), b""),
+            ("/away", 302, format!("{elsewhere}/403"), b""),
+        ]);
+        let client =
+            Client::new(&url, &url, &url, None, axum::http::HeaderMap::new());
+        for (at, refused) in [
+            (format!("{url}/404"), true),
+            (format!("{elsewhere}/403"), true),
+            (format!("{elsewhere}/r"), true),
+            (format!("{elsewhere}/500"), false),
+            (format!("{url}/away"), false),
+        ] {
+            let end = client.attachment_file(&link(&at), 1, &mut vec![]);
+            assert_eq!(
+                matches!(end, Ok(AttachmentFile::LinkRefused(_))),
+                refused,
+                "{at}"
+            );
+            assert!(!matches!(end, Ok(AttachmentFile::Written)));
+        }
+    }
+
     #[test]
     fn icons_come_from_public_https_addresses_only() {
         for (url, allowed) in [
@@ -4056,6 +4866,10 @@ mod tests {
                 runtime.block_on(once().cipher_async("token", "c")).err(),
             ),
             ("cipher", once().cipher("token", "c").err()),
+            (
+                "attachment_link",
+                once().attachment_link("token", "c", "a").err(),
+            ),
             ("add", add(once()).err()),
             ("edit", Some(edit(&after()))),
             (

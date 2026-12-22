@@ -561,6 +561,44 @@ pub fn icon(host: &str) -> Result<Option<Vec<u8>>> {
     client.icon(&config.icons_url(), host)
 }
 
+// The encrypted contents of an attachment, written to `file`, which is empty.
+// `size` is their size as the last sync gave it.
+pub fn download_attachment(
+    access_token: &str,
+    refresh_token: &str,
+    id: &str,
+    attachment_id: &str,
+    size: u64,
+    file: &mut std::fs::File,
+) -> Result<()> {
+    use crate::api::AttachmentFile::{LinkRefused, Written};
+
+    let (client, _) = api_client()?;
+    let link = |access_token: &str, refresh_token: &str| {
+        with_exchange_refresh_token(
+            access_token,
+            refresh_token,
+            |access_token| {
+                client.attachment_link(access_token, id, attachment_id)
+            },
+        )
+    };
+    let (tokens, first) = link(access_token, refresh_token)?;
+    if matches!(client.attachment_file(&first, size, file)?, Written) {
+        return Ok(());
+    }
+    // it can have expired: a new one gets one try. Nothing was written.
+    let (access_token, refresh_token) =
+        tokens.as_ref().map_or((access_token, refresh_token), |t| {
+            (&t.access_token, &t.refresh_token)
+        });
+    let (_, second) = link(access_token, refresh_token)?;
+    match client.attachment_file(&second, size, file)? {
+        Written => Ok(()),
+        LinkRefused(error) => Err(error),
+    }
+}
+
 pub fn create_folder(
     access_token: &str,
     refresh_token: &str,
