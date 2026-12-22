@@ -284,10 +284,25 @@ pub async fn login(
                 }
             }
         }
+    } else {
+        finish_login(&db, state).await?;
     }
 
     respond_ack(sock).await?;
 
+    Ok(())
+}
+
+// A login saves its tokens before it syncs. If that sync failed, the db has
+// a login but no private key, which only a sync brings and unlocking needs:
+// sync now, or logging in again would never get further.
+pub async fn finish_login(
+    db: &rbw::db::Db,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) -> anyhow::Result<()> {
+    if db.protected_private_key.is_none() {
+        sync(None, state).await?;
+    }
     Ok(())
 }
 

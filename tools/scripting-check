@@ -2944,6 +2944,31 @@ class Middleman:
         self.http.server_close()
 
 
+def interrupted_login(server, password):
+    """A login whose first sync fails can be finished by logging in again."""
+    if not server.startswith("http://"):
+        return
+    email = f"scripting-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    proxy = Middleman(server)
+    rbw = Rbw(home, proxy.url, email)
+    login = lambda: rbw.error("login", "--password-stdin", stdin=password)["code"]
+    try:
+        proxy.before = lambda method, path, body: (
+            (500, b"") if path.startswith("/api/sync") else None)
+        check("a login fails when its sync does", login() == "server")
+        check("and again, for the same reason", login() == "server")
+        proxy.before = lambda method, path, body: None
+        rbw.run("login", "--password-stdin", stdin=password)
+        check("the next login syncs and unlocks",
+              rbw.json("item", "list", env={"RBW_NONINTERACTIVE": "1"}) == [])
+    finally:
+        rbw.run("stop-agent", check=False)
+        proxy.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def attachment_failures(server, password):
     """What a server, or whoever is between, can do to a download: nothing
     but the attachment ends up at the destination."""
@@ -6338,6 +6363,7 @@ def main():
             print(f"{PASSED} checks passed")
             return
         scenario(args.server, args.password)
+        interrupted_login(args.server, args.password)
         attachment_failures(args.server, args.password)
         upload_failures(args.server, args.password)
         upload_races(args.server, args.password)

@@ -115,6 +115,9 @@
 * A new device verification code that bitwarden.com refused was called an
   incorrect two-step login code. The error now says that it is incorrect or
   older than 5 minutes, when these codes expire, and how to get a new one.
+* When the sync right after a login failed, because the connection dropped for
+  example, logging in again failed with `not logged in` until `rbw sync` had
+  worked once. `rbw login` now syncs again instead.
 * A name, username or folder with a line break or a tab in it could make a
   line or a column of its own in `rbw list` and `rbw search` when a program
   read them, though not on a terminal. Another member of an organization

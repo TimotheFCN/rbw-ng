@@ -71,6 +71,7 @@ pub async fn login_with(
         .unwrap_or_else(|_| rbw::db::Db::new());
     if !db.needs_login() {
         // like rbw login, logging in again only unlocks
+        crate::actions::finish_login(&db, state.clone()).await?;
         return unlock_with(sock, state, typed_password, session).await;
     }
     let email = crate::actions::config_email().await?;
