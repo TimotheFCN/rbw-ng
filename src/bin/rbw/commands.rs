@@ -9729,9 +9729,7 @@ mod test {
         assert_eq!(exit_status(&err), 3);
         // the server's answer to a write couldn't be read
         let err = anyhow::Error::new(rbw::error::Error::ResponseAfterWrite {
-            source: Box::new(rbw::error::Error::RequestFailed {
-                status: 500,
-            }),
+            source: Box::new(rbw::error::Error::request_failed(500, "")),
         })
         .context("failed to edit")
         .context("rbw edit");

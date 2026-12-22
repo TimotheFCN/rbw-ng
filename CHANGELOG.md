@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Changed
+
+* When the server refuses a request, the error says why, in the server's
+  words, after the status: saving an entry whose notes are too long fails
+  with `api request returned error: 400: The field Notes exceeds the maximum
+  encrypted value length of 10000 characters.` instead of `api request
+  returned error: 400`. So do the `message` of `RBW_ERROR_FORMAT=json` and
+  that of `syncError` in `rbw status --json`; the reason doesn't change the
+  error's code or the exit status. The server's text is kept to one line of at most
+  500 characters, with control characters replaced and without what looks
+  like a token, key or encrypted value.
+
+### Fixed
+
+* When a login or a token refresh failed in a way rbw doesn't know, the
+  agent's log quoted the server's whole response, which could hold control
+  characters and tokens. It now has only the server's message, made safe in
+  the same way. So are the server's messages about a wrong password or code,
+  which prompts show.
+
 ## [1.22.1] - 2026-12-20
 
 ### Fixed
