@@ -491,12 +491,17 @@ fn list_with_left_out(
     ty: Option<ItemType>,
     asked_for: impl Fn(&rbw::db::Entry) -> bool,
 ) -> anyhow::Result<()> {
-    let mut unopened = vec![];
-    let db = crate::commands::load_db_or_else(|entry, error| {
-        if asked_for(&entry) {
-            unopened.push((entry, error.into_error()));
-        }
-    })?;
+    let load = || {
+        let mut unopened = vec![];
+        let db = crate::commands::load_db_or_else(|entry, error| {
+            if asked_for(&entry) {
+                unopened.push((entry, error.into_error()));
+            }
+        })?;
+        anyhow::Ok((db, unopened))
+    };
+    let (db, unopened, unknown_items) =
+        with_unknown_items(load, crate::actions::sync)?;
     let entries: Vec<_> =
         db.entries.iter().filter(|entry| asked_for(entry)).collect();
     let mut warnings = vec![];
@@ -516,10 +521,32 @@ fn list_with_left_out(
             .iter()
             .map(|(entry, error)| (entry, error))
             .chain(unreadable.iter().map(|(entry, error)| (*entry, error))),
-        &db.unknown_items,
+        &unknown_items,
         ty,
     )?;
     print_json(&json!({"items": items?, "leftOut": left_out}))
+}
+
+// The local copy of the vault as `load` reads it, with the items of types
+// that rbw doesn't know, after a sync if it doesn't tell: one from before
+// rbw-ng kept them would pass for complete.
+fn with_unknown_items<T>(
+    load: impl Fn() -> anyhow::Result<(rbw::db::Db, T)>,
+    sync: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<(rbw::db::Db, T, Vec<rbw::db::UnknownItem>)> {
+    let (mut db, other) = load()?;
+    if let Some(unknown) = db.unknown_items.take() {
+        return Ok((db, other, unknown));
+    }
+    sync().context("failed to sync, which tells what the list leaves out")?;
+    let (mut db, other) = load()?;
+    let Some(unknown) = db.unknown_items.take() else {
+        return Err(anyhow::anyhow!(
+            "the agent synced, but not what the list leaves out, as one of \
+             an earlier version does: run rbw stop-agent and try again"
+        ));
+    };
+    Ok((db, other, unknown))
 }
 
 // The leftOut of rbw item list --with-left-out: the entries rbw can't read,
@@ -1902,6 +1929,51 @@ hR+hluo6BxMgeaE3LFX2AAAACHRlc3RAcmJ3AQIDBAU=
             left_out_json(std::iter::empty(), &[], None).unwrap(),
             Vec::<Value>::new()
         );
+    }
+
+    #[test]
+    fn a_vault_that_doesnt_tell_of_unknown_items_syncs_first() {
+        let passport = || {
+            vec![rbw::db::UnknownItem {
+                id: "passport".to_string(),
+                ty: Some(8),
+            }]
+        };
+        // what each load finds, and whether the sync works
+        let run = |loads: [Option<Vec<_>>; 2], syncs: bool| {
+            let loads = std::cell::RefCell::new(loads.into_iter());
+            let synced = std::cell::Cell::new(false);
+            let load = || {
+                let mut db = rbw::db::Db::new();
+                db.unknown_items = loads.borrow_mut().next().unwrap();
+                anyhow::Ok((db, ()))
+            };
+            let sync = || {
+                synced.set(true);
+                anyhow::ensure!(syncs, "offline");
+                Ok(())
+            };
+            let result = with_unknown_items(load, sync)
+                .map(|(_, (), unknown)| unknown)
+                .map_err(|e| format!("{e:#}"));
+            (result, synced.get())
+        };
+
+        // one that says that there are none is believed
+        for known in [vec![], passport()] {
+            assert_eq!(
+                run([Some(known.clone()), None], false),
+                (Ok(known), false)
+            );
+        }
+        assert_eq!(
+            run([None, Some(passport())], true),
+            (Ok(passport()), true)
+        );
+        let (result, _) = run([None, None], false);
+        assert!(result.unwrap_err().ends_with(": offline"));
+        let (result, _) = run([None, None], true);
+        assert!(result.unwrap_err().contains("rbw stop-agent"));
     }
 
     fn fails(code: ErrorCode) -> anyhow::Result<Value> {

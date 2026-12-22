@@ -1322,7 +1322,7 @@ fn learn_sync(
     db.organizations = synced.organizations;
     db.collections = synced.collections;
     db.left_out_keys = synced.left_out_keys;
-    db.unknown_items = synced.unknown_items;
+    db.unknown_items = Some(synced.unknown_items);
     // a locked vault can't vouch for the new vault, nor can one that is
     // about to lock; the old MACs still do if it didn't change, as they
     // are checked against it

@@ -634,8 +634,13 @@ for a program that shows it:
   in its error. For a sealed one, it fails with `not_found`, and the reason is
   in a warning on stderr. It also fails with `not_found`, without a reason,
   for an entry of a type that `rbw` doesn't know or without its values.
-* A local vault from before rbw-ng 1.23 doesn't have the entries of types that
-  `rbw` doesn't know until its next sync.
+* A local vault from before rbw-ng 1.23 doesn't tell whether there are entries
+  of types that `rbw` doesn't know. `rbw` then syncs first, and the command
+  fails if that does, with `network` for one, rather than say that nothing is
+  missing.
+* `leftOut` is as good as the local copy of the vault, which is a file of the
+  same user. It says what the last sync brought that `rbw` can't show, not
+  whether another program took entries out of that file since.
 
 `--with-code` spares a program that shows a login with its code a second
 command. A login without a TOTP secret, or with one that isn't a valid secret,

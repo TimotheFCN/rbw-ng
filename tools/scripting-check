@@ -4553,6 +4553,13 @@ def scenario_v2(server, password):
               str(with_left_out["leftOut"]))
         check("but not among the logins", rbw.json(
             "item", "list", "--type", "login", "--with-left-out", env=quiet)["leftOut"] == [])
+        # as a version before 1.23 leaves the local copy
+        path, db = local_vault(rbw)
+        check("the local copy has them", [item["id"] for item in db.pop("unknown_items")]
+              == [ids["Passport"]])
+        save_local_vault(path, db)
+        check("one from an earlier version syncs, rather than say that nothing is missing",
+              rbw.json("item", "list", "--with-left-out", env=quiet) == with_left_out)
         v2_unopened(rbw, quiet, call, user_key, ids["Passport"])
         got = rbw.json("item", "get", ids["Sealed login"], env=quiet)
         check("get opens a sealed item",
