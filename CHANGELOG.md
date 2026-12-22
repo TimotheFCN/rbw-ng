@@ -41,6 +41,9 @@
 * A server or proxy that took the connection for the notifications and never
   answered held up the sync that opened it, and every other command with it.
   The agent now connects in the background, and gives up after 30 seconds.
+* A new device verification code that bitwarden.com refused was called an
+  incorrect two-step login code. The error now says that it is incorrect or
+  older than 5 minutes, when these codes expire, and how to get a new one.
 
 ## [1.22.1] - 2026-12-20
 
