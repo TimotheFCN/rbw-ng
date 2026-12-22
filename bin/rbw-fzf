@@ -11,7 +11,7 @@ if ! perl -MJSON::PP -e1 2>/dev/null; then
 fi
 
 # `rbw list --raw` escapes the vault's text, so a name that holds a tab, a
-# quote or a newline can't shift the columns as it would in the plain list.
+# quote or a newline can't shift the columns, and reaches this as it is.
 # The id after the NUL picks the entry (`--with-nth=1` keeps it out of sight),
 # and the text fzf draws is made printable first, since a terminal acts on the
 # control characters in it.

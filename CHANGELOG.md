@@ -82,6 +82,15 @@
 * A new device verification code that bitwarden.com refused was called an
   incorrect two-step login code. The error now says that it is incorrect or
   older than 5 minutes, when these codes expire, and how to get a new one.
+* A name, username or folder with a line break or a tab in it could make a
+  line or a column of its own in `rbw list` and `rbw search` when a program
+  read them, though not on a terminal. Another member of an organization
+  could name an entry so that a script took part of the name for another
+  entry. Line breaks and tabs in a field are now printed as `?` in a pipe
+  too; the other characters stay as they are there. The same goes for
+  `--list-fields`, `--list-editable-fields`, `rbw get --field uris` and
+  `--field address`, `rbw history` and `rbw profiles`. JSON output and single
+  values, such as a password or a note, are exact as before.
 
 ## [1.22.1] - 2026-12-20
 

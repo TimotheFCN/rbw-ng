@@ -6,11 +6,20 @@
 // organization, for example), so they are made printable before they are
 // printed.
 //
-// Only text that goes to a terminal is changed. Writing to a pipe or a file
-// keeps the exact bytes, as with any other command line tool, so scripts and
-// the helpers in bin/ still get what the vault holds; a program that shows
-// that output to a person can filter it the same way, and one that needs the
-// exact bytes of an entry has JSON (`rbw item`, `--raw`) and the clipboard.
+// Writing to a pipe or a file keeps the exact bytes, as with any other
+// command line tool, so scripts and the helpers in bin/ still get what the
+// vault holds; a program that shows that output to a person can filter it the
+// same way, and one that needs the exact bytes of an entry has JSON (`rbw
+// item`, `--raw`) and the clipboard.
+//
+// Output with one record per line is the exception: `rbw list` and `rbw
+// search`, the names of `--list-fields`, `rbw history`, a login's URIs and so
+// on. A script reads a line as an entry and a tab as the next column, so a
+// field with either in it could pass for an entry that isn't there. Such a
+// field goes through `list_field`, which replaces line breaks and tabs in a
+// pipe too, and leaves the other bytes there as they are. A single value
+// (`rbw get` of a password, a note or a field) stays exact, and so does `rbw
+// get --full`, whose notes and password may span lines anyway.
 //
 // A field that holds one line (a name, a username, a URI, a custom field) is
 // printed with `printable`, which also replaces line breaks and tabs, so that
@@ -60,6 +69,31 @@ pub fn printable(text: &str, to_terminal: bool) -> Cow<'_, str> {
     replace(text, to_terminal, false)
 }
 
+// For one field of output that has one record per line: as `printable` on a
+// terminal, and in a pipe line breaks and tabs become '?' too, so that the
+// field can't make a line or a column of its own.
+pub fn list_field(text: &str, to_terminal: bool) -> Cow<'_, str> {
+    if to_terminal {
+        return printable(text, true);
+    }
+    if text.contains(separates) {
+        Cow::Owned(text.replace(separates, "?"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+// What ends a line or a column for a program that reads one record per line:
+// a tab, and what common line readers take for a line break. Most stop at LF,
+// CR or CRLF; the others are where Python's str.splitlines also splits.
+fn separates(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{1c}'
+            ..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
 // For a value that may legitimately span lines, such as notes or a password
 // with a line break: '\n' and '\t' stay, since a terminal only lays them out.
 pub fn printable_value(text: &str, to_terminal: bool) -> Cow<'_, str> {
@@ -96,13 +130,18 @@ pub fn to_stderr(line: impl std::fmt::Display) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
-// After a value printed to a terminal had characters replaced: copying it
-// from the screen would give something else, so this says how to get the
-// exact value. `how` names the way, such as "use --clipboard or --raw".
-pub fn note_replaced(how: &str) {
+// After a printed value had characters replaced: copying it from the screen,
+// or reading it from the pipe, would give something else, so this says how to
+// get the exact value. `how` names the way, such as "use --clipboard or
+// --raw".
+pub fn note_replaced(how: &str, to_terminal: bool) {
+    let what = if to_terminal {
+        "characters that a terminal would act on"
+    } else {
+        "line breaks and tabs in a value"
+    };
     to_stderr(format_args!(
-        "note: characters that a terminal would act on were shown as '?'; \
-         {how} for the exact value"
+        "note: {what} were shown as '?'; {how} for the exact value"
     ));
 }
 
@@ -180,6 +219,32 @@ mod test {
             printable_value("one\ntwo\u{1b}[2K", false),
             "one\ntwo\u{1b}[2K"
         );
+    }
+
+    #[test]
+    fn a_list_field_never_ends_its_line_or_its_column() {
+        // where Python's str.splitlines splits, and the tab
+        let separators =
+            "\t\n\u{b}\u{c}\r\u{1c}\u{1d}\u{1e}\u{85}\u{2028}\u{2029}";
+        for c in separators.chars() {
+            for to_terminal in [false, true] {
+                assert_eq!(
+                    list_field(&format!("a{c}b"), to_terminal),
+                    "a?b",
+                    "{c:?}"
+                );
+            }
+        }
+        assert_eq!(list_field("a\r\nb", false), "a??b");
+    }
+
+    #[test]
+    fn a_list_field_in_a_pipe_keeps_its_other_bytes() {
+        assert_eq!(list_field(PAYLOAD, false), PAYLOAD.replace('\r', "?"));
+        assert_eq!(list_field(PAYLOAD, true), printable(PAYLOAD, true));
+        let text = " \u{1b}[2K\u{7}\u{0}\u{1f}\u{202e} ? \u{1f469}\u{200d}";
+        assert!(matches!(list_field(text, false), Cow::Borrowed(_)));
+        assert_eq!(list_field(text, false), text);
     }
 
     #[test]

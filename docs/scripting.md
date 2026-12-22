@@ -841,8 +841,8 @@ FILE --output PATH`, `rbw attachment add NAME --file PATH [--name FILE]` and
 that name, the command fails (`other`) and lists their ids. `rbw attachment
 add` prints nothing. `rbw attachment list` prints the id, the size and the name
 of each attachment, with tabs between them, or with `--raw` the JSON above.
-Line breaks, tabs and other control characters in a name show as `?` there, in
-a pipe too; the JSON has the name as it is.
+Line breaks and tabs in a name show as `?` there, as in `rbw list` (see
+below); the JSON has the name as it is.
 
 ### `rbw get`, `rbw list` and `rbw search`
 
@@ -901,6 +901,22 @@ matches, rather than going on to a live entry that matches less closely:
 with an archived `foo` and a live `foobar`, `rbw get foo`, `rbw edit foo`
 and `rbw remove foo` fail instead of acting on `foobar`. The error's code
 stays `other`, as for any name that finds no entry.
+
+`rbw list` and `rbw search` print a line for each entry, with tabs between
+the fields of `--fields`. Another member of an organization can choose what
+an entry there is called, so a line break or a tab inside a field is printed
+as `?`, in a pipe too: a name can't make a line or a column of its own that
+reads as another entry. Every character that Python's `str.splitlines` takes
+for a line break counts as one, not only LF and CR. The other characters are
+as in the vault in a pipe, and on a terminal, those it would act on are `?`
+too. The same goes for the other output with a line for each thing:
+`--list-fields` and `--list-editable-fields`, `rbw get --field uris` and
+`--field address`, `rbw history`, `rbw attachment list` and `rbw profiles`.
+When that changes an address or an old password, a note on stderr says so. The
+exact values are in the JSON of `--raw` and `rbw item`. Any other value that
+`rbw get` prints is exact in a pipe, line breaks included. So are the values
+of `rbw get --full`, where a line can then be part of the value before it:
+read `--raw` in a program.
 
 `rbw list --has-totp` and `rbw search --has-totp` keep only the logins that
 have an authenticator (TOTP) key, those to which `rbw item list` gives

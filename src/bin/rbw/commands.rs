@@ -7,7 +7,7 @@ use std::{
 use anyhow::Context as _;
 
 use crate::text::{
-    in_error, printable, printable_value, stderr_is_terminal,
+    in_error, list_field, printable, printable_value, stderr_is_terminal,
     stdout_is_terminal,
 };
 
@@ -1285,7 +1285,7 @@ impl DecryptedCipher {
         }
         for f in &self.fields {
             if let Some(name) = &f.name {
-                println!("{}", printable(name, stdout_is_terminal()));
+                println!("{}", list_field(name, stdout_is_terminal()));
             }
         }
     }
@@ -1323,9 +1323,9 @@ impl DecryptedCipher {
 
 // Where `rbw get`, `rbw code` and `rbw history` show what they found: stdout,
 // or the clipboard with --clipboard, which gets the exact value. Text printed
-// to a terminal is made printable (see text.rs), and `replaced` remembers
-// whether a value lost characters that way, for `finish`. Tests print to a
-// buffer.
+// to a terminal is made printable, and one of several values with a line each
+// keeps to its line in a pipe too (see text.rs). `replaced` remembers whether
+// a value lost characters that way, for `finish`. Tests print to a buffer.
 struct Output<'a> {
     out: &'a mut dyn std::io::Write,
     to_terminal: bool,
@@ -1361,6 +1361,13 @@ impl<'a> Output<'a> {
         } else {
             printable_value(value, self.to_terminal)
         };
+        self.replaced |= matches!(shown, Cow::Owned(_));
+        shown
+    }
+
+    // The same for one of several values that each have a line.
+    fn shown_in_list<'t>(&mut self, value: &'t str) -> Cow<'t, str> {
+        let shown = list_field(value, self.to_terminal);
         self.replaced |= matches!(shown, Cow::Owned(_));
         shown
     }
@@ -1404,7 +1411,7 @@ impl<'a> Output<'a> {
     fn lines(&mut self, values: &[&str]) -> bool {
         self.store_or(&values.join("\n"), |out| {
             for value in values {
-                let shown = out.shown(value, true);
+                let shown = out.shown_in_list(value);
                 out.print(&shown);
             }
         })
@@ -1427,18 +1434,25 @@ impl<'a> Output<'a> {
         self.print(&format!("{name}: {value}"));
     }
 
+    // One line of `rbw history`. An old password keeps to its line, or the
+    // rest of it could pass for another one.
+    fn history(&mut self, history: &DecryptedHistoryEntry) {
+        let date = list_field(&history.last_used_date, self.to_terminal);
+        let password = self.shown_in_list(&history.password);
+        self.print(&format!("{date}: {password}"));
+    }
+
     // Prints a value that may span lines, even with --clipboard.
     fn print_value(&mut self, value: &str) {
         let shown = self.shown(value, false);
         self.print(&shown);
     }
 
-    // After the output: when a value printed to the terminal had characters
-    // replaced, copying it from the screen would give something else, so
-    // this says on stderr how to get it. `how` names the way.
+    // After the output: when a printed value had characters replaced, this
+    // says on stderr how to get the exact one. `how` names the way.
     fn finish(self, how: &str) {
         if self.replaced {
-            crate::text::note_replaced(how);
+            crate::text::note_replaced(how, self.to_terminal);
         }
     }
 }
@@ -2025,13 +2039,13 @@ pub fn get(
     Ok(())
 }
 
-// One line of `rbw list`: the fields, separated by tabs. The fields come from
-// the vault, so they are made printable first (see text.rs); a tab inside one
-// would also shift the columns of the plain list.
-fn list_line(values: &[String], to_terminal: bool) -> String {
+// One line of `rbw list` and the like: the fields, separated by tabs. The
+// fields come from the vault, where someone else can have written them, so
+// none can make a line or a column of its own (see text.rs).
+pub fn list_line(values: &[impl AsRef<str>], to_terminal: bool) -> String {
     values
         .iter()
-        .map(|value| printable(value, to_terminal))
+        .map(|value| list_field(value.as_ref(), to_terminal))
         .collect::<Vec<_>>()
         .join("\t")
 }
@@ -3793,9 +3807,7 @@ pub fn history(
     let mut stdout = std::io::stdout();
     let mut out = Output::new(&mut stdout, stdout_is_terminal(), false);
     for history in decrypted.history {
-        let date = printable(&history.last_used_date, out.to_terminal);
-        let password = out.shown(&history.password, false);
-        out.print(&format!("{date}: {password}"));
+        out.history(&history);
     }
     out.finish("use `rbw get --raw`");
 
@@ -3871,11 +3883,11 @@ pub fn profiles(json: bool, status: bool) -> anyhow::Result<()> {
         println!();
     } else {
         for profile in profiles {
-            println!(
-                "{}\t{}",
+            let values = [
                 profile.profile.as_deref().unwrap_or("(default)"),
-                profile.user_email.as_deref().unwrap_or("")
-            );
+                profile.user_email.as_deref().unwrap_or(""),
+            ];
+            println!("{}", list_line(&values, stdout_is_terminal()));
         }
     }
     Ok(())
@@ -4031,7 +4043,7 @@ fn version_or_quit() -> anyhow::Result<u32> {
 // of prompting; one opened with `rbw item unlock` lists them.
 fn print_editable_field_names(entry: &rbw::db::Entry) -> anyhow::Result<()> {
     for name in editable_field_names(entry)? {
-        println!("{}", printable(&name, stdout_is_terminal()));
+        println!("{}", list_field(&name, stdout_is_terminal()));
     }
     Ok(())
 }
@@ -5931,9 +5943,75 @@ mod test {
     }
 
     #[test]
-    fn a_piped_list_line_keeps_the_exact_bytes() {
-        let line = super::list_line(&[PAYLOAD.to_string()], false);
-        assert_eq!(line, PAYLOAD);
+    fn a_piped_field_cannot_make_a_line_or_a_column() {
+        let line = super::list_line(
+            &["Bank\nMail\tmallory\r\n", "me\u{1b}[2K", "a\tb"],
+            false,
+        );
+        // the other bytes are exact in a pipe
+        assert_eq!(line, "Bank?Mail?mallory??\tme\u{1b}[2K\ta?b");
+        let line = super::list_line(&[PAYLOAD], false);
+        assert_eq!(line, PAYLOAD.replace('\r', "?"));
+    }
+
+    // What `print` writes, to a pipe or a terminal, and whether a value lost
+    // characters.
+    fn printed(
+        to_terminal: bool,
+        print: impl FnOnce(&mut Output),
+    ) -> (String, bool) {
+        let mut buffer = vec![];
+        let mut out = Output::new(&mut buffer, to_terminal, false);
+        print(&mut out);
+        let replaced = out.replaced;
+        (String::from_utf8(buffer).unwrap(), replaced)
+    }
+
+    #[test]
+    fn an_old_password_cannot_make_a_line_of_history() {
+        let entry = |password: &str| DecryptedHistoryEntry {
+            last_used_date: "2026-01-01T00:00:00Z".to_string(),
+            password: password.to_string(),
+        };
+        for to_terminal in [false, true] {
+            assert_eq!(
+                printed(to_terminal, |out| out
+                    .history(&entry("old\n2026-02-02T00:00:00Z: fake"))),
+                (
+                    "2026-01-01T00:00:00Z: old?2026-02-02T00:00:00Z: fake\n"
+                        .to_string(),
+                    true
+                )
+            );
+        }
+        assert_eq!(
+            printed(false, |out| out.history(&entry("a\u{1b}b"))),
+            ("2026-01-01T00:00:00Z: a\u{1b}b\n".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn a_uri_cannot_make_a_line_among_the_others() {
+        let uris = ["https://a.example\nhttps://b.example", "https://c"];
+        for to_terminal in [false, true] {
+            assert_eq!(
+                printed(to_terminal, |out| {
+                    out.lines(&uris);
+                }),
+                (
+                    "https://a.example?https://b.example\nhttps://c\n"
+                        .to_string(),
+                    true
+                )
+            );
+        }
+        // a single value is exact in a pipe
+        assert_eq!(
+            printed(false, |out| {
+                out.line("a\nb\tc");
+            }),
+            ("a\nb\tc\n".to_string(), false)
+        );
     }
 
     // A login shared by someone else, whose one-line fields try to pass for

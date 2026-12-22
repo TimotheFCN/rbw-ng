@@ -1415,6 +1415,7 @@ def read_commands(rbw, quiet, server, email, password):
     created = archived_entries(rbw, quiet, call, seal, create)
     created += undecryptable_values(rbw, quiet, seal, create)
     created += custom_fields(rbw, quiet, seal, create)
+    created += faked_lines(rbw, quiet, seal, create)
     created += with_totp(rbw, quiet, call, seal, create)
     for cipher in created:
         rbw.run("item", "delete", cipher, env=quiet)
@@ -1593,6 +1594,53 @@ def custom_fields(rbw, quiet, seal, create):
     check("get --list-fields lists them",
           get("Read note", "--list-fields") == "notes\npin\nsecret\nenabled\n")
     return [note, card, login]
+
+
+def faked_lines(rbw, quiet, seal, create):
+    """A field can't make a line or a column of its own in the output with
+    a line for each record, and single values stay exact in a pipe."""
+    name = "Read fake\nBank\tmallory\r\x85\u2028\x1b[2Kend"
+    shown = "Read fake?Bank?mallory???\x1b[2Kend"
+    password = "one\ntwo\tthree\r\n"
+    fake = create(name, notes=seal("a\n\tb"), fields=[
+        {"type": 0, "name": seal("pin\npassword"), "value": seal("12\n\t34")}],
+        login={"username": seal("me\tyou\nthem"), "password": seal(password),
+               "uris": [{"uri": seal("https://a.example\nhttps://b.example"), "match": None},
+                        {"uri": seal("https://c.example"), "match": None}]},
+        passwordHistory=[{"lastUsedDate": "2026-01-02T03:04:05.000Z",
+                          "password": seal("old\n2026-02-03T00:00:00Z: fake")}])
+    rbw.run("sync", env=quiet)
+    # bytes, as reading text would turn CR into LF
+    out = lambda *args: rbw.run(*args, env=quiet, text=False).stdout.decode()
+    line = f"{fake}\t{shown}\tme?you?them\n"
+    raw = json.loads(out("list", "--raw"))
+    listed = out("list", "--fields", "id,name,user")
+    check("a name can't make a line or a column of list in a pipe",
+          line in listed.splitlines(keepends=True)
+          and [row.split("\t")[0] for row in listed.splitlines()] == [e["id"] for e in raw]
+          and all(row.count("\t") == 2 for row in listed.splitlines()), listed)
+    found = out("search", "Read fake", "--fields", "id,name,user")
+    check("nor of search", found == line, repr(found))
+    check("list --raw has the name as it is",
+          name in [entry["name"] for entry in raw], str(raw))
+    fields = out("get", fake, "--list-fields")
+    check("a field's name can't make a line of --list-fields",
+          "pin?password\n" in fields and fields.count("password") == 2, repr(fields))
+    fields = out("get", fake, "--list-editable-fields")
+    check("nor of --list-editable-fields", "pin?password\n" in fields, repr(fields))
+    uris = rbw.run("get", fake, "--field", "uris", env=quiet)
+    check("an address can't make a line among the others, and a note says so",
+          uris.stdout == "https://a.example?https://b.example\nhttps://c.example\n"
+          and "--raw for the exact value" in uris.stderr, str(uris))
+    history = out("history", fake)
+    check("an old password can't make a line of history",
+          history.endswith(": old?2026-02-03T00:00:00Z: fake\n")
+          and history.count("\n") == 1, repr(history))
+    check("a password, a note and a field are exact in a pipe",
+          out("get", fake) == password + "\n"
+          and out("get", fake, "--field", "notes") == "a\n\tb\n"
+          and out("get", fake, "--field", "pin") == "12\n\t34\n")
+    return [fake]
 
 
 def with_totp(rbw, quiet, call, seal, create):
@@ -2423,7 +2471,8 @@ def attachments(rbw, quiet, server, email, password, user_key, shared_id):
               "item", "attachment", "list", own_id, env=quiet) if a["fileName"] == bad})
     lines = rbw.run("attachment", "list", "Own key files", env=quiet).stdout.split("\n")
     check("nor makes a line of its own in attachment list, not even in a pipe",
-          f"{named['id']}\t{named['size']} Bytes\t../../?]0;x??.bashrc" in lines, str(lines))
+          f"{named['id']}\t{named['size']} Bytes\t../../\x1b]0;x\x07?.bashrc" in lines,
+          str(lines))
 
     # reprompt
     for args in (["item", "attachment", "list", closed_id],
