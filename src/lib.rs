@@ -18,6 +18,7 @@ mod prelude;
 pub mod protocol;
 pub mod pwgen;
 pub mod ssh;
+pub mod text;
 pub mod totp;
 pub mod uri_match;
 pub mod wordlist;
