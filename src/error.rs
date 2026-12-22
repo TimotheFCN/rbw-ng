@@ -222,6 +222,12 @@ pub enum Error {
     #[error("failed to read the icon")]
     IconRead { source: std::io::Error },
 
+    #[error(
+        "the server's answer is larger than {} MiB, the most that rbw reads",
+        limit / (1024 * 1024)
+    )]
+    AnswerTooLarge { limit: usize },
+
     #[error("the icon is larger than 1 MiB")]
     IconTooLarge,
 
@@ -496,7 +502,8 @@ impl Error {
             | Self::InvalidGeneratorOptions { .. }
             | Self::FileTooLarge { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,
-            Self::IconTooLarge
+            Self::AnswerTooLarge { .. }
+            | Self::IconTooLarge
             | Self::InvalidId { .. }
             | Self::AttachmentIdTaken { .. }
             | Self::CollectionsUnknown

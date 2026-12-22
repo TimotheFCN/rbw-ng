@@ -1989,7 +1989,7 @@ const SLOWEST_PROXY: u64 = 16 * 1024;
 // read of the answer.
 const CONNECT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(15);
-const REQUEST_TIMEOUT: std::time::Duration =
+pub(crate) const REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(60);
 const READ_TIMEOUT: std::time::Duration = REQUEST_TIMEOUT;
 
@@ -2533,7 +2533,10 @@ impl Client {
         }
         // a web page instead of JSON: some other site
         let prelogin_res: PreloginRes =
-            res.json_with_path().await.map_err(|_| Error::WrongServer)?;
+            res.json_with_path().await.map_err(|error| match error {
+                Error::AnswerTooLarge { .. } => error,
+                _ => Error::WrongServer,
+            })?;
         Ok((
             prelogin_res.kdf,
             prelogin_res.kdf_iterations,

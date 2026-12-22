@@ -81,6 +81,10 @@
   remove, and left the rest: when the agent didn't stop, for example, the
   local vault and the session stayed. They now remove everything they can,
   and then fail with what is left.
+* A server, or whoever answered in its place, could fill the computer's
+  memory with an answer that never ended. rbw now reads at most 512 MiB of
+  one, unpacked, which is room for a vault of over 100,000 entries, and
+  says so when there is more.
 * The agent's connection to the server's notifications ignored
   `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`, so behind a
   proxy, changes made elsewhere only showed up at the next periodic sync.
