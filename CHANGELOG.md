@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+* SOCKS5 proxies: `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` can name one,
+  with a user and password if it wants them. With `socks5h://`, the proxy
+  looks up the server's name; with `socks5://`, rbw does. Every request
+  failed with `unsupported scheme socks5` before.
+
 ### Changed
 
 * When the server refuses a request, the error says why, in the server's

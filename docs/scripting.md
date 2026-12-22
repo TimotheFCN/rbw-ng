@@ -426,8 +426,29 @@ once, without locking the vault; any other change stops the agent.
 `rbw` and the agent send their requests through the proxy that
 `HTTPS_PROXY` (for an `https` server), `HTTP_PROXY` (for an `http` server)
 or `ALL_PROXY` names, in upper or lower case, except to the hosts that
-`NO_PROXY` lists. The proxy must be an HTTP proxy: a SOCKS proxy
-(`socks5://`) makes every request fail.
+`NO_PROXY` lists. A server on this computer or its network goes through the
+proxy too, unless `NO_PROXY` names it (`NO_PROXY=localhost,192.168.0.0/16`).
+
+The variable's scheme says what the proxy speaks:
+
+* `http://` or `https://`: an HTTP proxy, reached without or with TLS. rbw
+  asks it for a tunnel (`CONNECT`) to an `https` server, and sends it the
+  requests themselves for an `http` one. An address without a scheme means
+  `http://`.
+* `socks5h://`: a SOCKS5 proxy, which also looks up the server's name. Use
+  this one when only the proxy knows the name, or when your DNS server
+  shouldn't see it.
+* `socks5://`: a SOCKS5 proxy, for which rbw looks up the name itself. It
+  gives the proxy the first address it finds, so this fails when that is an
+  IPv6 address and the proxy only has IPv4.
+
+* `socks4a://` and `socks4://`: the same two for a SOCKS4 proxy, without a
+  user or password.
+
+Any other scheme, such as `socks://`, is ignored, and rbw connects directly.
+A user and password go before the address, with special characters
+percent-encoded: `socks5h://user:p%40ss@proxy.example.com:1080`. rbw's
+errors and logs leave them out.
 
 The agent logs in and syncs, with the variables it had when it started,
 while `rbw` makes the changes to entries and folders, and fetches icons
