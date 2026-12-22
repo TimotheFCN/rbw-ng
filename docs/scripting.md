@@ -450,19 +450,22 @@ A user and password go before the address, with special characters
 percent-encoded: `socks5h://user:p%40ss@proxy.example.com:1080`. rbw's
 errors and logs leave them out.
 
-The agent logs in and syncs, with the variables it had when it started,
-while `rbw` makes the changes to entries and folders, and fetches icons
-(`rbw icon`), with its own. After a
-change of proxy, run `rbw stop-agent`, which locks the vault, so that the
-next command starts an agent with the new variables. An agent that runs as
-a service (`rbw ssh-agent install`) takes them from the service manager
-instead: set them with `systemctl --user set-environment` (and in
+The agent logs in, syncs and listens to the server's notifications, with the
+variables it had when it started, while `rbw` makes the changes to entries
+and folders, and fetches icons (`rbw icon`), with its own. After a change of
+proxy, run `rbw stop-agent`, which locks the vault, so that the next command
+starts an agent with the new variables. An agent that runs as a service
+(`rbw ssh-agent install`) takes them from the service manager instead: set
+them with `systemctl --user set-environment` (and in
 `~/.config/environment.d` for the next login) or `launchctl setenv`, then
 run `rbw stop-agent`.
 
-The agent connects to the server's notifications without a proxy. Where
-the server can only be reached through one, the agent doesn't hear of
-changes made elsewhere and syncs every `sync_interval` seconds instead.
+The notifications, which tell the agent of changes made elsewhere, are a
+websocket. The agent asks an HTTP proxy for a tunnel for it, to an `http`
+server too: its address holds the login's access token, which the proxy
+could log otherwise. Some proxies only allow tunnels to port 443. Where the
+agent can't open the websocket, it logs why in `agent.err`, syncs every
+`sync_interval` seconds instead, and tries again after each sync.
 
 ## Status
 

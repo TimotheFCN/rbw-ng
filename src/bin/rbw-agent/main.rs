@@ -12,6 +12,8 @@ mod notifications;
 mod peer;
 #[cfg(target_os = "macos")]
 mod presence;
+#[cfg(test)]
+mod proxy_tests;
 mod reprompt;
 mod scripted;
 mod security_key;

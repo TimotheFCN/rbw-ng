@@ -1849,6 +1849,16 @@ impl Client {
         &self,
         redirect: reqwest::redirect::Policy,
     ) -> Result<reqwest::Client> {
+        self.async_client_builder(redirect)
+            .await?
+            .build()
+            .map_err(|e| Error::CreateReqwestClient { source: e })
+    }
+
+    async fn async_client_builder(
+        &self,
+        redirect: reqwest::redirect::Policy,
+    ) -> Result<reqwest::ClientBuilder> {
         let mut builder = reqwest::Client::builder()
             .user_agent(Self::user_agent())
             .redirect(redirect)
@@ -1873,9 +1883,35 @@ impl Client {
             })?;
             builder = builder.identity(Self::client_identity(&buf)?);
         }
-        builder
+        Ok(builder)
+    }
+
+    // The client that opens the websocket of the server's notifications,
+    // through the same proxy and with the same headers and certificates as
+    // the other requests. Only HTTP/1.1 can turn a connection into a
+    // websocket. It follows no redirect: the websocket's address holds the
+    // access token, which would go along in the Referer header.
+    pub async fn notifications_client(&self) -> Result<reqwest::Client> {
+        self.async_client_builder(reqwest::redirect::Policy::none())
+            .await?
+            .http1_only()
+            // for servers that wrongly compare the case of these
+            .http1_title_case_headers()
             .build()
             .map_err(|e| Error::CreateReqwestClient { source: e })
+    }
+
+    // The headers that client sends, for the one request it can't make (see
+    // rbw-agent's notifications.rs).
+    pub fn notifications_headers(&self) -> axum::http::HeaderMap {
+        let mut headers = self.default_headers();
+        headers.insert(
+            axum::http::header::USER_AGENT,
+            // unwrap is safe here because the name and the version of the
+            // crate are ASCII
+            axum::http::HeaderValue::from_str(&Self::user_agent()).unwrap(),
+        );
+        headers
     }
 
     pub async fn device_approval_client(
