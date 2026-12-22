@@ -28,10 +28,11 @@ mod views;
 #[cfg(feature = "fido2")]
 mod webauthn;
 
-// Writing an executable while another test forks can make running it fail
-// with "text file busy": the forked child holds the file open for writing
-// until it execs. Tests that write a program to run, or start one, take
-// turns.
+// A child holds a copy of every file and socket this process has open until
+// it execs. So while another test forks, running a program just written can
+// fail with "text file busy", and a socket or port just closed is still in
+// use. Tests that start a program hold this while they do, and so do those
+// that write one to run, or look at once for what closing something does.
 #[cfg(test)]
 static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

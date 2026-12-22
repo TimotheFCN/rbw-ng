@@ -3123,6 +3123,8 @@ mod test {
     ) {
         use tokio::io::AsyncBufReadExt as _;
 
+        let _guard = crate::SPAWN_LOCK.lock().await;
+
         let (client, agent) = tokio::net::UnixStream::pair().unwrap();
         let mut sock = crate::sock::Sock::new(agent);
         let (notices, shown) = tokio::sync::mpsc::unbounded_channel();
