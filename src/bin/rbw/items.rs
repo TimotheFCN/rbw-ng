@@ -558,7 +558,10 @@ pub fn get(
     };
     println!("{shown}");
     if matches!(shown, std::borrow::Cow::Owned(_)) {
-        crate::text::note_replaced("pipe the output or leave out --field");
+        crate::text::note_replaced(
+            "pipe the output or leave out --field",
+            to_terminal,
+        );
     }
     Ok(())
 }

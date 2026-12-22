@@ -461,20 +461,31 @@ pub fn list(
         );
     }
     for (attachment, name) in attachments {
-        println!("{}", list_line(attachment, name.as_deref()));
+        println!(
+            "{}",
+            list_line(
+                attachment,
+                name.as_deref(),
+                crate::text::stdout_is_terminal()
+            )
+        );
     }
     Ok(())
 }
 
-// The id, the size and the name. Someone else can have chosen the name, so it
-// never makes a line or a column of its own, not even for a program; the JSON
-// has it as it is.
-fn list_line(attachment: &rbw::db::Attachment, name: Option<&str>) -> String {
-    format!(
-        "{}\t{}\t{}",
-        crate::text::printable(&attachment.id, true),
-        size_name(attachment.size),
-        crate::text::printable(name.unwrap_or_default(), true)
+// The id, the size and the name, as a line of `rbw list`.
+fn list_line(
+    attachment: &rbw::db::Attachment,
+    name: Option<&str>,
+    to_terminal: bool,
+) -> String {
+    crate::commands::list_line(
+        &[
+            attachment.id.as_str(),
+            &size_name(attachment.size),
+            name.unwrap_or_default(),
+        ],
+        to_terminal,
     )
 }
 
@@ -1276,10 +1287,15 @@ mod test {
 
     #[test]
     fn a_name_cannot_tell_a_terminal_what_to_do() {
-        let line = list_line(
-            &attachment("a1", 10),
-            Some("a\u{1b}]52;c;eA==\u{7}\n\tb"),
-        );
-        assert_eq!(line, "a1\t10 Bytes\ta?]52;c;eA==???b");
+        let line = |to_terminal| {
+            list_line(
+                &attachment("a1", 10),
+                Some("a\u{1b}]52;c;eA==\u{7}\n\tb"),
+                to_terminal,
+            )
+        };
+        assert_eq!(line(true), "a1\t10 Bytes\ta?]52;c;eA==???b");
+        // nor make a line or a column in a pipe, which has the rest as it is
+        assert_eq!(line(false), "a1\t10 Bytes\ta\u{1b}]52;c;eA==\u{7}??b");
     }
 }
