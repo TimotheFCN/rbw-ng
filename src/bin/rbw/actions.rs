@@ -1,5 +1,7 @@
 use std::{io::Read as _, os::unix::ffi::OsStringExt as _};
 
+use anyhow::Context as _;
+
 pub fn register() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::Register)
 }
@@ -212,6 +214,39 @@ pub fn encrypt(
             Err(agent_error(error, code).context("failed to encrypt"))
         }
         _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
+// The key of an attachment's contents (see Action::AttachmentKey).
+pub fn attachment_key(
+    key: &str,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+) -> anyhow::Result<rbw::locked::Keys> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::AttachmentKey {
+            key: key.to_string(),
+            entry_key: entry_key.map(std::string::ToString::to_string),
+            org_id: org_id.map(std::string::ToString::to_string),
+        },
+    ))?;
+
+    let res = sock.recv()?;
+    match res {
+        rbw::protocol::Response::AttachmentKey { key } => {
+            let key = zeroize::Zeroizing::new(
+                rbw::base64::decode(key.as_str())
+                    .context("the agent answered with an invalid key")?,
+            );
+            Ok(rbw::locked::Keys::from_encoded(&key)?)
+        }
+        rbw::protocol::Response::Error { error, code } => {
+            Err(agent_error(error, code)
+                .context("failed to decrypt the attachment's key"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message")),
     }
 }
 

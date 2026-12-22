@@ -4137,6 +4137,27 @@ fn add_org_names(
     }
 }
 
+// The entry that the arguments of rbw get and the like stand for, without
+// decrypting its values.
+pub fn find(
+    db: &rbw::db::Db,
+    needle: Needle,
+    user: Option<&str>,
+    folder: Option<&str>,
+    org: Option<&str>,
+    collection: Option<&str>,
+    ignore_case: bool,
+) -> anyhow::Result<rbw::db::Entry> {
+    let desc = format!(
+        "{}{needle}",
+        user.map_or_else(String::new, |s| format!("{s}@"))
+    );
+    let scope = scope(db, org, collection, ignore_case)?;
+    find_db_entry(db, needle, user, folder, &scope, ignore_case).with_context(
+        || format!("couldn't find entry for '{}'", in_error(&desc)),
+    )
+}
+
 // Finds an entry without decrypting its values. Used where only the
 // encrypted entry is needed, such as listing field names: decrypting hidden
 // values would trigger the master password reprompt.
@@ -5804,7 +5825,12 @@ fn open_sealed_entries(db: &mut rbw::db::Db) -> anyhow::Result<()> {
     for entry in db.entries.iter_mut().filter(|entry| entry.blob.is_some()) {
         match opened.next().expect("as many as were sent") {
             Ok(view) if view.id == entry.id && view.blob == entry.blob => {
-                *entry = view;
+                // a view has no key, and needs none: the agent reads its
+                // values whatever key a request names. The names and keys
+                // of the item's attachments aren't among them, and are
+                // under the item's key.
+                let key = entry.key.take();
+                *entry = rbw::db::Entry { key, ..view };
             }
             Ok(_) => {
                 return Err(anyhow::anyhow!(

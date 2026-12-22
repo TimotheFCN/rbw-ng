@@ -4,9 +4,11 @@ use anyhow::Context as _;
 use clap::{CommandFactory as _, Parser as _};
 
 mod actions;
+mod attachments;
 mod commands;
 mod items;
 mod man;
+mod new_file;
 mod orgs;
 mod scripting;
 mod service;
@@ -31,6 +33,21 @@ struct FindArgs {
     collection: Option<String>,
     #[arg(short, long, help = "Ignore case")]
     ignorecase: bool,
+}
+
+impl FindArgs {
+    // The entry, without decrypting its values.
+    fn find(&self, db: &rbw::db::Db) -> anyhow::Result<rbw::db::Entry> {
+        commands::find(
+            db,
+            self.needle.clone(),
+            self.user.as_deref(),
+            self.folder.as_deref(),
+            self.org.as_deref(),
+            self.collection.as_deref(),
+            self.ignorecase,
+        )
+    }
 }
 
 #[derive(Debug, Clone, clap::Parser)]
@@ -561,6 +578,17 @@ enum Opt {
         find_args: FindArgs,
     },
 
+    #[command(
+        about = "List or download the files attached to an entry",
+        long_about = "List or download the files attached to an entry\n\n\
+            Attachments stay on the server: a download needs it, and rbw \
+            keeps no copy."
+    )]
+    Attachment {
+        #[command(subcommand)]
+        attachment: Attachment,
+    },
+
     #[command(about = "Lock the password database")]
     Lock,
 
@@ -628,6 +656,66 @@ enum Opt {
     GenMan {
         #[arg(help = "Directory to write the pages to, created if missing")]
         dir: std::path::PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+enum Attachment {
+    #[command(
+        about = "List the attachments of an entry: their id, size and name",
+        visible_alias = "ls"
+    )]
+    List {
+        #[command(flatten)]
+        find_args: FindArgs,
+        #[arg(long, help = "Display output as JSON")]
+        raw: bool,
+    },
+    #[command(
+        about = "Download an attachment of an entry to a file",
+        long_about = "Download an attachment of an entry to a file\n\n\
+            Nothing is written to the file before the whole attachment is \
+            downloaded and checked, and a download that fails leaves none."
+    )]
+    Get {
+        #[command(flatten)]
+        find_args: FindArgs,
+        #[arg(
+            short,
+            long,
+            help = "Name or id of the attachment, as rbw attachment list \
+                shows them"
+        )]
+        name: String,
+        #[command(flatten)]
+        output: attachments::Output,
+    },
+}
+
+impl Attachment {
+    const fn subcommand_name(&self) -> &'static str {
+        match self {
+            Self::List { .. } => "list",
+            Self::Get { .. } => "get",
+        }
+    }
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+enum ItemAttachment {
+    #[command(about = "List the attachments of an entry")]
+    List { id: String },
+    #[command(
+        about = "Download an attachment of an entry to a file",
+        long_about = "Download an attachment of an entry to a file\n\n\
+            Nothing is written to the file before the whole attachment is \
+            downloaded and checked, and a download that fails leaves none."
+    )]
+    Get {
+        id: String,
+        attachment_id: String,
+        #[command(flatten)]
+        output: attachments::Output,
     },
 }
 
@@ -702,6 +790,11 @@ enum Item {
         id: String,
         collection_ids: Vec<String>,
     },
+    #[command(about = "List or download the files attached to an entry")]
+    Attachment {
+        #[command(subcommand)]
+        attachment: ItemAttachment,
+    },
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -746,6 +839,10 @@ impl Item {
             Self::Favorite { .. } => "favorite",
             Self::Move { .. } => "move",
             Self::Collections { .. } => "collections",
+            Self::Attachment { attachment } => match attachment {
+                ItemAttachment::List { .. } => "attachment list",
+                ItemAttachment::Get { .. } => "attachment get",
+            },
         }
     }
 }
@@ -782,6 +879,9 @@ impl Opt {
             Self::Edit { .. } => "edit".to_string(),
             Self::Remove { .. } => "remove".to_string(),
             Self::History { .. } => "history".to_string(),
+            Self::Attachment { attachment } => {
+                format!("attachment {}", attachment.subcommand_name())
+            }
             Self::Lock => "lock".to_string(),
             Self::Purge { .. } => "purge".to_string(),
             Self::Profiles { .. } => "profiles".to_string(),
@@ -795,14 +895,16 @@ impl Opt {
     }
 
     // Whether the command only reads the vault, and prints nothing until it
-    // has decrypted what it shows, so that it can run again.
+    // has decrypted what it shows, so that it can run again. The agent
+    // refuses a stale value of a download before anything is downloaded.
     const fn only_reads(&self) -> bool {
         matches!(
             self,
             Self::Item {
                 item: Item::List { .. }
                     | Item::Get { .. }
-                    | Item::Code { .. },
+                    | Item::Code { .. }
+                    | Item::Attachment { .. },
             } | Self::Folder {
                 folder: Folder::List,
             } | Self::Organization { .. }
@@ -812,6 +914,7 @@ impl Opt {
                 | Self::Search { .. }
                 | Self::Code { .. }
                 | Self::History { .. }
+                | Self::Attachment { .. }
         )
     }
 }
@@ -1074,6 +1177,21 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             Item::Collections { id, collection_ids } => {
                 items::collections(&id, &collection_ids)
             }
+            Item::Attachment { attachment } => match attachment {
+                ItemAttachment::List { id } => attachments::list(
+                    |db| items::find(db, &id).cloned(),
+                    true,
+                ),
+                ItemAttachment::Get {
+                    id,
+                    attachment_id,
+                    output,
+                } => attachments::download_by_id(
+                    |db| items::find(db, &id).cloned(),
+                    &attachment_id,
+                    &output,
+                ),
+            },
         },
         Opt::Folder { folder } => match folder {
             Folder::List => items::folder_list(),
@@ -1278,6 +1396,21 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.collection.as_deref(),
             find_args.ignorecase,
         ),
+        Opt::Attachment { attachment } => match attachment {
+            Attachment::List { find_args, raw } => {
+                attachments::list(|db| find_args.find(db), raw)
+            }
+            Attachment::Get {
+                find_args,
+                name,
+                output,
+            } => attachments::download_by_name(
+                |db| find_args.find(db),
+                &name,
+                find_args.ignorecase,
+                &output,
+            ),
+        },
         Opt::Lock => commands::lock(),
         Opt::Purge { all } => commands::purge(all),
         Opt::Profiles { json, status } => commands::profiles(json, status),
@@ -1453,6 +1586,10 @@ mod test {
             &["rbw", "folder", "list"],
             &["rbw", "collection", "list"],
             &["rbw", "organization", "list"],
+            &["rbw", "attachment", "list", "x"],
+            &["rbw", "attachment", "get", "x", "-n", "a", "-o", "a"],
+            &["rbw", "item", "attachment", "list", "x"],
+            &["rbw", "item", "attachment", "get", "x", "a", "--stdout"],
         ] {
             assert!(
                 Opt::try_parse_from(args).unwrap().only_reads(),
@@ -1473,6 +1610,31 @@ mod test {
                 !Opt::try_parse_from(args).unwrap().only_reads(),
                 "{args:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_download_says_where_it_goes() {
+        for args in [
+            &["--output", "a"][..],
+            &["-o", "a", "--force"],
+            &["--stdout"],
+        ] {
+            let args =
+                [&["rbw", "item", "attachment", "get", "x", "y"], args]
+                    .concat();
+            assert!(Opt::try_parse_from(&args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &[][..],
+            &["--force"],
+            &["--stdout", "--force"],
+            &["--stdout", "--output", "a"],
+        ] {
+            let args =
+                [&["rbw", "item", "attachment", "get", "x", "y"], args]
+                    .concat();
+            assert!(Opt::try_parse_from(&args).is_err(), "{args:?}");
         }
     }
 

@@ -8,6 +8,20 @@
   with a user and password if it wants them. With `socks5h://`, the proxy
   looks up the server's name; with `socks5://`, rbw does. Every request
   failed with `unsupported scheme socks5` before.
+* Attachments can be listed and downloaded. `rbw attachment list NAME` and
+  `rbw attachment get NAME --name FILE --output PATH` find the entry as
+  `rbw get` does; `rbw item attachment list ID` and `rbw item attachment
+  get ID ATTACHMENT_ID --output PATH` take ids, for programs. Nothing
+  is written to `PATH` before the whole file is downloaded and checked, a
+  file that is there isn't replaced without `--force`, and `--stdout` writes
+  to stdout instead. Attachments of entries that ask for the master password
+  again ask for it. Old attachments without a key of their own are listed,
+  but have to be upgraded in the web vault ("Fix encryption") before they
+  can be downloaded.
+* `rbw item get` and `rbw item list --secrets` give each entry's
+  `attachments` (`id`, `fileName`, `size` and `sizeName`), and every entry
+  that `rbw item` prints has `hasAttachments`. Both are empty or `false` for
+  a local vault from an earlier version until its next sync.
 
 ### Changed
 
