@@ -2223,7 +2223,6 @@ async fn encrypt_in_request(
     Ok(cipherstring.to_string())
 }
 
-#[cfg(feature = "clipboard")]
 pub async fn clipboard_store(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
@@ -2237,21 +2236,6 @@ pub async fn clipboard_store(
     }
 
     respond_ack(sock).await?;
-
-    Ok(())
-}
-
-#[cfg(not(feature = "clipboard"))]
-pub async fn clipboard_store(
-    sock: &mut crate::sock::Sock,
-    _state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    _text: &str,
-) -> anyhow::Result<()> {
-    sock.send(&rbw::protocol::Response::Error {
-        error: "clipboard not supported".to_string(),
-        code: Some(rbw::protocol::ErrorCode::Unsupported),
-    })
-    .await?;
 
     Ok(())
 }

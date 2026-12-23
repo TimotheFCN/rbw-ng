@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+* rbw-ng is no longer built or tested for Android, as nobody is known to use
+  it there. It can come back if people ask for it.
+* The `clipboard` Cargo feature is gone, since only Android builds turned it
+  off. `--clipboard` is always there; leave `clipboard` out of `--features`
+  when you build rbw-ng yourself.
+
 ## [1.24.0] - 2026-12-23
 
 ### Added

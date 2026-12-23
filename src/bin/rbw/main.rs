@@ -264,7 +264,6 @@ enum Opt {
         full: bool,
         #[arg(long, help = "Display output as JSON")]
         raw: bool,
-        #[cfg(feature = "clipboard")]
         #[arg(short, long, help = "Copy result to clipboard")]
         clipboard: bool,
         #[arg(short, long, help = "List fields in this entry")]
@@ -326,7 +325,6 @@ enum Opt {
     Code {
         #[command(flatten)]
         find_args: FindArgs,
-        #[cfg(feature = "clipboard")]
         #[arg(long, help = "Copy result to clipboard")]
         clipboard: bool,
     },
@@ -1313,7 +1311,6 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             field,
             full,
             raw,
-            #[cfg(feature = "clipboard")]
             clipboard,
             list_fields,
             list_editable_fields,
@@ -1326,10 +1323,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             field.as_deref(),
             full,
             raw,
-            #[cfg(feature = "clipboard")]
             clipboard,
-            #[cfg(not(feature = "clipboard"))]
-            false,
             find_args.ignorecase,
             list_fields,
             list_editable_fields,
@@ -1354,7 +1348,6 @@ fn run(opt: Opt) -> anyhow::Result<()> {
         ),
         Opt::Code {
             find_args,
-            #[cfg(feature = "clipboard")]
             clipboard,
         } => commands::code(
             find_args.needle,
@@ -1362,10 +1355,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             find_args.folder.as_deref(),
             find_args.org.as_deref(),
             find_args.collection.as_deref(),
-            #[cfg(feature = "clipboard")]
             clipboard,
-            #[cfg(not(feature = "clipboard"))]
-            false,
             find_args.ignorecase,
         ),
         Opt::Add {

@@ -159,20 +159,6 @@ jobs:
       - run: cargo build --all-targets --locked --target x86_64-unknown-linux-musl
       - run: cargo test --locked --target x86_64-unknown-linux-musl
 
-  android:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust
-      - uses: cargo-bins/cargo-binstall@4b6fa09d0d1ef9740a0c332e31b9ae336f97efa0 # v1.28.0
-        with:
-          version: 1.28.0
-      - run: cargo binstall -y --locked cross@0.2.5
-      - run: cross check --all-targets --target aarch64-linux-android --no-default-features --locked
-
   # The only place the macOS code links and runs before a release.
   macos:
     runs-on: macos-15
@@ -195,7 +181,7 @@ jobs:
   # nothing about the code. Pushes to main and releases always need macOS.
   ci-ok:
     if: always()
-    needs: [linux, scripting-check, scripting-check-v2, linux-musl, android, macos]
+    needs: [linux, scripting-check, scripting-check-v2, linux-musl, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -209,7 +195,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           failed=0
-          for job in linux scripting-check scripting-check-v2 linux-musl android; do
+          for job in linux scripting-check scripting-check-v2 linux-musl; do
             result=$(jq -r --arg job "$job" '.[$job].result' <<<"$NEEDS")
             echo "$job: $result"
             if [ "$result" != success ]; then
