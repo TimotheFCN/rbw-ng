@@ -603,15 +603,16 @@ impl DecryptedCipher {
         }
         // display_field prints the first custom field whose name holds
         // `field`; one whose name didn't decrypt before it may be that one
-        let found = self.fields.iter().position(|f| {
-            f.name
-                .as_ref()
-                .is_some_and(|name| name.to_lowercase().contains(&field))
-        });
+        let found = self.find_custom_field(&field);
         let before = found.unwrap_or(self.fields.len());
+        // and the value that a linked one shows
+        let linked = found
+            .and_then(|i| self.fields[i].links_to())
+            .map_or_else(Vec::new, linked_fields);
         self.require(desc, |value| match value {
             EntryValue::CustomName(i) => *i < before,
             EntryValue::Custom(i, _) => Some(*i) == found,
+            EntryValue::Field(f) => linked.contains(f),
             _ => false,
         })
     }
@@ -778,16 +779,7 @@ impl DecryptedCipher {
                 Ok(Field::Password) => {
                     self.display_short(desc, out);
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
             DecryptedData::Card {
                 cardholder_name,
@@ -835,16 +827,7 @@ impl DecryptedCipher {
                         out.value(notes);
                     }
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
             DecryptedData::Identity {
                 address1,
@@ -930,31 +913,13 @@ impl DecryptedCipher {
                         out.value(notes);
                     }
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
             DecryptedData::SecureNote => match field.parse() {
                 Ok(Field::Notes) => {
                     self.display_short(desc, out);
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
             DecryptedData::SshKey {
                 fingerprint,
@@ -979,17 +944,129 @@ impl DecryptedCipher {
                         out.value(notes);
                     }
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
+        }
+    }
+
+    // The first custom field whose name holds `field`, which is in lower
+    // case. A linked field shows the value of the entry it links to.
+    fn display_custom_field(
+        &self,
+        desc: &str,
+        field: &str,
+        out: &mut Output,
+    ) {
+        let Some(found) = self.find_custom_field(field) else {
+            return;
+        };
+        let found = &self.fields[found];
+        let Some(linked) = found.links_to() else {
+            out.line(found.value.as_deref().unwrap_or(""));
+            return;
+        };
+        if linked == rbw::api::LinkedIdType::IdentityCompany {
+            crate::text::warn(format_args!(
+                "'{}' of '{}' is linked to the company, which rbw doesn't \
+                 read",
+                in_error(found.name.as_deref().unwrap_or(field)),
+                in_error(desc)
+            ));
+        }
+        let value = self.linked_value(linked).unwrap_or_default();
+        // the only one that may span lines
+        if linked == rbw::api::LinkedIdType::LoginPassword {
+            out.value(&value);
+        } else {
+            out.line(&value);
+        }
+    }
+
+    fn find_custom_field(&self, field: &str) -> Option<usize> {
+        self.fields.iter().position(|f| {
+            f.name
+                .as_ref()
+                .is_some_and(|name| name.to_lowercase().contains(field))
+        })
+    }
+
+    // The value of the entry that a linked field shows, None if the entry
+    // has none, as after a change of its type.
+    fn linked_value(&self, id: rbw::api::LinkedIdType) -> Option<String> {
+        use rbw::api::LinkedIdType as L;
+
+        match &self.data {
+            DecryptedData::Login {
+                username, password, ..
+            } => match id {
+                L::LoginUsername => username.clone(),
+                L::LoginPassword => password.clone(),
+                _ => None,
+            },
+            DecryptedData::Card {
+                cardholder_name,
+                number,
+                brand,
+                exp_month,
+                exp_year,
+                code,
+            } => match id {
+                L::CardCardholderName => cardholder_name.clone(),
+                L::CardExpMonth => exp_month.clone(),
+                L::CardExpYear => exp_year.clone(),
+                L::CardCode => code.clone(),
+                L::CardBrand => brand.clone(),
+                L::CardNumber => number.clone(),
+                _ => None,
+            },
+            DecryptedData::Identity {
+                title,
+                first_name,
+                middle_name,
+                last_name,
+                address1,
+                address2,
+                address3,
+                city,
+                state,
+                postal_code,
+                country,
+                phone,
+                email,
+                ssn,
+                license_number,
+                passport_number,
+                username,
+            } => match id {
+                L::IdentityTitle => title.clone(),
+                L::IdentityFirstName => first_name.clone(),
+                L::IdentityMiddleName => middle_name.clone(),
+                L::IdentityLastName => last_name.clone(),
+                L::IdentityFullName => {
+                    let names: Vec<_> =
+                        [title, first_name, middle_name, last_name]
+                            .into_iter()
+                            .flatten()
+                            .map(String::as_str)
+                            .collect();
+                    (!names.is_empty()).then(|| names.join(" "))
+                }
+                L::IdentityAddress1 => address1.clone(),
+                L::IdentityAddress2 => address2.clone(),
+                L::IdentityAddress3 => address3.clone(),
+                L::IdentityCity => city.clone(),
+                L::IdentityState => state.clone(),
+                L::IdentityPostalCode => postal_code.clone(),
+                L::IdentityCountry => country.clone(),
+                L::IdentityPhone => phone.clone(),
+                L::IdentityEmail => email.clone(),
+                L::IdentitySsn => ssn.clone(),
+                L::IdentityUsername => username.clone(),
+                L::IdentityPassportNumber => passport_number.clone(),
+                L::IdentityLicenseNumber => license_number.clone(),
+                _ => None,
+            },
+            DecryptedData::SecureNote | DecryptedData::SshKey { .. } => None,
         }
     }
 
@@ -1509,9 +1586,17 @@ struct DecryptedField {
     value: Option<String>,
     #[serde(serialize_with = "serialize_field_type", rename = "type")]
     ty: Option<rbw::api::FieldType>,
-    // the value of the entry that a linked field shows
-    #[serde(skip)]
+    // the value of the entry that a linked field shows, as Bitwarden's
+    // number for it
     linked_id: Option<rbw::api::LinkedIdType>,
+}
+
+impl DecryptedField {
+    // What a linked field shows. Other fields show their own value.
+    fn links_to(&self) -> Option<rbw::api::LinkedIdType> {
+        self.linked_id
+            .filter(|_| self.ty == Some(rbw::api::FieldType::Linked))
+    }
 }
 
 // What a linked field shows, by the name `rbw get --field` gives it where
@@ -1545,6 +1630,40 @@ fn linked_name(id: rbw::api::LinkedIdType) -> &'static str {
         L::IdentityFirstName => "first_name",
         L::IdentityLastName => "last_name",
         L::IdentityFullName => "name",
+    }
+}
+
+// The values that make up what a linked field shows.
+fn linked_fields(id: rbw::api::LinkedIdType) -> Vec<Field> {
+    use rbw::api::LinkedIdType as L;
+    match id {
+        L::LoginUsername | L::IdentityUsername => vec![Field::Username],
+        L::LoginPassword => vec![Field::Password],
+        L::CardCardholderName => vec![Field::Cardholder],
+        L::CardExpMonth => vec![Field::ExpMonth],
+        L::CardExpYear => vec![Field::ExpYear],
+        L::CardCode => vec![Field::Cvv],
+        L::CardBrand => vec![Field::Brand],
+        L::CardNumber => vec![Field::CardNumber],
+        L::IdentityTitle => vec![Field::Title],
+        L::IdentityFirstName => vec![Field::FirstName],
+        L::IdentityMiddleName => vec![Field::MiddleName],
+        L::IdentityLastName => vec![Field::LastName],
+        L::IdentityFullName => IDENTITY_NAME.to_vec(),
+        L::IdentityAddress1 => vec![Field::Address1],
+        L::IdentityAddress2 => vec![Field::Address2],
+        L::IdentityAddress3 => vec![Field::Address3],
+        L::IdentityCity => vec![Field::City],
+        L::IdentityState => vec![Field::State],
+        L::IdentityPostalCode => vec![Field::PostalCode],
+        L::IdentityCountry => vec![Field::Country],
+        L::IdentityPhone => vec![Field::Phone],
+        L::IdentityEmail => vec![Field::Email],
+        L::IdentitySsn => vec![Field::Ssn],
+        L::IdentityPassportNumber => vec![Field::Passport],
+        L::IdentityLicenseNumber => vec![Field::License],
+        // not among the values rbw reads
+        L::IdentityCompany => vec![],
     }
 }
 
@@ -6409,8 +6528,13 @@ mod test {
         // the field's keys are as before
         assert_eq!(
             json["fields"][0],
-            serde_json::json!({"name": "pin", "value": "1234", "type": "text"})
+            serde_json::json!({
+                "name": "pin", "value": "1234", "type": "text",
+                "linked_id": null,
+            })
         );
+        // and a linked one has what it links to
+        assert_eq!(json["fields"][5]["linked_id"], 101);
     }
 
     #[test]
@@ -6433,6 +6557,100 @@ mod test {
                 &mut Output::new(&mut out, false, false),
             );
             assert_eq!(String::from_utf8(out).unwrap(), printed, "{field}");
+        }
+    }
+
+    fn field_of(cipher: &DecryptedCipher, field: &str) -> String {
+        let mut out = vec![];
+        cipher.display_field(
+            "entry",
+            field,
+            &mut Output::new(&mut out, false, false),
+        );
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn get_field_of_a_linked_field_prints_what_it_links_to() {
+        use rbw::api::LinkedIdType as L;
+
+        let linked =
+            |id| custom_field("alias", None, rbw::api::FieldType::Linked, id);
+        let login = DecryptedCipher {
+            fields: every_kind_of_field(),
+            ..shared_login("pass\nword")
+        };
+        assert_eq!(field_of(&login, "login"), "pass\nword\n");
+        // only a linked field shows another value
+        let text = DecryptedCipher {
+            fields: vec![custom_field(
+                "alias",
+                Some("own"),
+                rbw::api::FieldType::Text,
+                Some(L::LoginPassword),
+            )],
+            ..login.clone()
+        };
+        assert_eq!(field_of(&text, "alias"), "own\n");
+
+        let identity = DecryptedData::Identity {
+            title: Some("Mx".to_string()),
+            first_name: Some("Alex".to_string()),
+            middle_name: None,
+            last_name: Some("Martin".to_string()),
+            address1: None,
+            address2: None,
+            address3: None,
+            city: None,
+            state: None,
+            postal_code: None,
+            country: None,
+            phone: None,
+            email: None,
+            ssn: Some("1 23 45".to_string()),
+            license_number: None,
+            passport_number: None,
+            username: None,
+        };
+        for (id, printed) in [
+            (Some(L::IdentityFullName), "Mx Alex Martin\n"),
+            (Some(L::IdentitySsn), "1 23 45\n"),
+            // nothing there, or not read, or of another type of entry
+            (Some(L::IdentityCity), "\n"),
+            (Some(L::IdentityCompany), "\n"),
+            (Some(L::LoginPassword), "\n"),
+            (None, "\n"),
+        ] {
+            let identity = DecryptedCipher {
+                data: identity.clone(),
+                fields: vec![linked(id)],
+                ..login.clone()
+            };
+            assert_eq!(field_of(&identity, "alias"), printed, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_linked_field_needs_the_value_it_links_to() {
+        let mut entry = make_full_entry("a");
+        entry.fields[0].ty = Some(rbw::api::FieldType::Linked);
+        entry.fields[0].value = None;
+        entry.fields[0].linked_id =
+            Some(rbw::api::LinkedIdType::LoginPassword);
+        let code = rbw::protocol::ErrorCode::Unsupported;
+        let failed =
+            decrypted_with(&entry, |c| c == "a password", Some(&code));
+        for (field, readable) in [
+            ("a field name", false),
+            ("password", false),
+            ("a hidden name", true),
+            ("username", true),
+        ] {
+            let result = failed.require_field("a", field);
+            assert_eq!(result.is_ok(), readable, "{field}");
+            if let Err(e) = result {
+                assert_eq!(rbw::error::code(&e), code);
+            }
         }
     }
 

@@ -1060,7 +1060,12 @@ doesn't decrypt. The id of an entry always finds it.
 `name: value` line each. A linked field, which has no value of its own,
 says which value of the entry it shows, as in `alias: (linked to password)`,
 and a boolean field without a value is `false`. In `rbw get --raw`, each
-custom field has its `type`: `text`, `hidden`, `boolean` or `linked`.
+custom field has its `type`: `text`, `hidden`, `boolean` or `linked`, and
+its `linked_id`: Bitwarden's number for the value a linked field shows, such
+as `101` for a login's password, and `null` for the others.
+
+`rbw get --field NAME` of a linked field prints the value it shows, and an
+empty line if the entry doesn't have that value.
 
 ### Entries that ask for the master password again
 

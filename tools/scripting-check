@@ -1484,7 +1484,7 @@ def read_commands(rbw, quiet, server, email, password):
 
     created = archived_entries(rbw, quiet, call, seal, create)
     created += undecryptable_values(rbw, quiet, seal, create)
-    created += custom_fields(rbw, quiet, seal, create)
+    created += custom_fields(rbw, quiet, call, seal, create)
     created += faked_lines(rbw, quiet, seal, create)
     created += with_totp(rbw, quiet, call, seal, create)
     for cipher in created:
@@ -1633,7 +1633,7 @@ def unreadable_folder(rbw, quiet, call, seal, create):
         rbw.run("sync", env=quiet)
 
 
-def custom_fields(rbw, quiet, seal, create):
+def custom_fields(rbw, quiet, call, seal, create):
     """get --full shows the custom fields of every kind of entry, linked
     and boolean ones readably."""
     fields = [{"type": 0, "name": seal("pin"), "value": seal("1234")},
@@ -1644,6 +1644,13 @@ def custom_fields(rbw, quiet, seal, create):
     card = create("Read card", type=3, card={"number": seal("4111")}, fields=fields)
     login = create("Read linked", login={"password": seal("linked-password")}, fields=[
         {"type": 3, "name": seal("alias"), "value": None, "linkedId": 101}])
+    closed = create("Closed linked", reprompt=1, login={
+        "username": seal("me"), "password": seal("closed-password")}, fields=[
+        {"type": 3, "name": seal("alias"), "value": None, "linkedId": 101},
+        {"type": 3, "name": seal("who"), "value": None, "linkedId": 100}])
+    linked_card = create("Card linked", type=3, card={"number": seal("4111")}, fields=[
+        {"type": 3, "name": seal("alias"), "value": None, "linkedId": 305},
+        {"type": 3, "name": seal("none"), "value": None, "linkedId": 303}])
     rbw.run("sync", env=quiet)
     get = lambda *args: rbw.run("get", *args, env=quiet).stdout
     shown = "pin: 1234\nsecret: s3cret\nenabled: true\n"
@@ -1659,11 +1666,27 @@ def custom_fields(rbw, quiet, seal, create):
     check("get --raw has the fields' types",
           [(f["name"], f["type"]) for f in raw["fields"]]
           == [("pin", "text"), ("secret", "hidden"), ("enabled", "boolean")], str(raw))
-    check("and the linked one's",
-          json.loads(get("Read linked", "--raw"))["fields"][0]["type"] == "linked")
+    check("and what the linked one links to",
+          json.loads(get("Read linked", "--raw"))["fields"]
+          == [{"name": "alias", "value": None, "type": "linked", "linked_id": 101}]
+          and all(f["linked_id"] is None for f in raw["fields"]))
+    check("get --field of a linked field gives the value it links to",
+          get("Read linked", "--field", "alias") == "linked-password\n"
+          and get("Card linked", "--field", "alias") == "4111\n")
+    check("and an empty line when the entry has no such value",
+          get("Card linked", "--field", "none") == "\n")
+    for field in ("alias", "who"):
+        result = rbw.run("get", "Closed linked", "--field", field,
+                         env={**quiet, "RBW_ERROR_FORMAT": "json"}, check=False)
+        check(f"but needs the master password for a closed entry ({field})",
+              result.returncode == 1 and result.stdout == ""
+              and json_error(result.stderr) == "reprompt_required",
+              result.stdout + result.stderr)
     check("get --list-fields lists them",
           get("Read note", "--list-fields") == "notes\npin\nsecret\nenabled\n")
-    return [note, card, login]
+    # rbw deletes a closed entry only once it is open
+    call(f"/api/ciphers/{closed}/delete", method="PUT")
+    return [note, card, login, linked_card]
 
 
 def faked_lines(rbw, quiet, seal, create):

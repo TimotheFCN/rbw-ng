@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+* `rbw get --raw` gives each custom field's `linked_id`, which says what a
+  linked field shows: Bitwarden's number for it, such as `101` for a login's
+  password, and `null` for fields of other types.
+
+### Changed
+
+* `rbw get --field NAME` of a linked custom field prints the value it links
+  to, such as the entry's password. It printed an empty line before.
+
 ### Fixed
 
 * An `rbw` command and the agent that changed the local copy of the vault at
