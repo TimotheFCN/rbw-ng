@@ -228,6 +228,9 @@ pub enum Error {
     )]
     AnswerTooLarge { limit: usize },
 
+    #[error("the server's answer came too slowly to wait for the rest")]
+    AnswerTooSlow,
+
     #[error("the icon is larger than 1 MiB")]
     IconTooLarge,
 
@@ -518,6 +521,7 @@ impl Error {
             | Self::AttachmentDownload { .. }
             | Self::AttachmentUpload { .. }
             | Self::UploadStalled
+            | Self::AnswerTooSlow
             | Self::UnusableProxy { .. } => ErrorCode::Network,
             // a value encrypted in a way rbw doesn't decrypt
             Self::UnsupportedEncryption { .. }
@@ -530,8 +534,13 @@ impl Error {
             | Self::UploadRefused { status } => ErrorCode::Server {
                 status: Some(*status),
             },
+            // reqwest calls it a decode error when the connection fails in
+            // the middle of an answer; json.rs parses the JSON by itself
             Self::Reqwest { source }
-                if source.is_connect() || source.is_timeout() =>
+                if source.is_connect()
+                    || source.is_timeout()
+                    || source.is_body()
+                    || source.is_decode() =>
             {
                 ErrorCode::Network
             }

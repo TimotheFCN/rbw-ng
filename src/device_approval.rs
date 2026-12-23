@@ -206,12 +206,10 @@ async fn read_response<T: serde::de::DeserializeOwned>(
         .json_with_path()
         .await
         .map_err(|error| match error {
-            crate::error::Error::AnswerTooLarge { .. } => error.into(),
-            crate::error::Error::Reqwest { source }
-                if !source.is_decode() =>
-            {
-                network_error(source)
-            }
+            crate::error::Error::AnswerTooLarge { .. }
+            | crate::error::Error::AnswerTooSlow => error.into(),
+            // the connection failed on the way
+            crate::error::Error::Reqwest { source } => network_error(source),
             _ => anyhow::anyhow!("invalid device approval response"),
         })
 }

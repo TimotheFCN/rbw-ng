@@ -89,7 +89,7 @@ value. Some codes carry more:
 | `forbidden` | the server refused, for example an entry in a read-only collection |
 | `unsupported` | `rbw` can't do this yet, for example decrypt a value encrypted with an algorithm it doesn't support |
 | `invalid_input` | the input or the arguments are wrong |
-| `network` | the server can't be reached |
+| `network` | the server can't be reached, or the connection failed before its whole answer came |
 | `wrong_server` | the server's address leads to something that isn't a Bitwarden server, such as a web site or a wrong path |
 | `server` | the server answered with an error; `status` is its HTTP status, if any |
 | `agent` | `rbw-agent` can't be started or reached |
