@@ -761,12 +761,7 @@ async fn approve(
         match client.poll(&request, id).await {
             Ok(Some(response)) => break response,
             Ok(None) => {}
-            Err(error)
-                if matches!(
-                    code(&error),
-                    ErrorCode::Network
-                        | ErrorCode::Server { status: Some(429) }
-                ) => {}
+            Err(error) if is_temporary(&code(&error)) => {}
             Err(error) => return Err(error),
         }
     };
@@ -855,9 +850,48 @@ fn expired() -> anyhow::Error {
     coded(ErrorCode::DeviceApprovalExpired, "device approval expired")
 }
 
+// Whether asking again later can still get the approval: the network or the
+// server fails for a while, as a proxy's 502 does while the server behind it
+// restarts, but the request is still there. The approval's deadline ends it
+// if they don't recover.
+fn is_temporary(code: &ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Network
+            | ErrorCode::Server {
+                status: Some(429 | 500..=599)
+            }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_errors_that_can_pass_are_retried() {
+        let server = |status| ErrorCode::Server { status };
+        for code in [
+            ErrorCode::Network,
+            server(Some(429)),
+            server(Some(500)),
+            server(Some(502)),
+            server(Some(503)),
+            server(Some(599)),
+        ] {
+            assert!(is_temporary(&code), "{code:?}");
+        }
+        for code in [
+            server(None),
+            server(Some(401)),
+            server(Some(403)),
+            ErrorCode::DeviceApprovalDenied,
+            ErrorCode::DeviceApprovalExpired,
+            ErrorCode::Other,
+        ] {
+            assert!(!is_temporary(&code), "{code:?}");
+        }
+    }
 
     fn account() -> Account {
         let mut config = rbw::config::Config::new();

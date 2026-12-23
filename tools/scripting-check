@@ -5295,6 +5295,37 @@ def device_approval(server, password):
               stderr)
         for request in pending():
             answer(request, False)
+
+        if plain_http(server, "device approval while the server has errors"):
+            errors = [500, 502, 503, 504]
+            answered = []
+
+            def fails(method, path, body):
+                if "/auth-requests/" not in path or len(answered) == len(errors):
+                    return None
+                answered.append(errors[len(answered)])
+                return answered[-1], b"Bad gateway"
+
+            proxy = Middleman(server)
+            try:
+                rbw.run("config", "set", "base_url", proxy.url)
+                rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+                rbw.run("lock")
+                proxy.before = fails
+                proc, _ = waits()
+                deadline = time.time() + 30
+                while proc.poll() is None and answered != errors and time.time() < deadline:
+                    time.sleep(0.1)
+                requests = pending()
+                if requests:
+                    answer(requests[0], True)
+                status, stderr = ended(proc)
+                check("unlock --device waits through errors of the server",
+                      status == 0 and answered == errors and unlocked(),
+                      f"{answered} {stderr}")
+            finally:
+                rbw.run("stop-agent", check=False)
+                proxy.stop()
     finally:
         for proc in procs:
             if proc.poll() is None:

@@ -29,6 +29,9 @@
   the new content is piped to it. In the
   editor, `rbw edit --field NAME` no longer changes the line breaks of a
   value that is saved as it was shown.
+* A server error (HTTP 5xx) while rbw waits for a device approval, such as
+  that of a proxy whose server restarts, no longer ends the approval. rbw
+  asks again until the approval's deadline, as it does after a network error.
 
 ## [1.23.0] - 2026-12-22
 

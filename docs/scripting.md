@@ -267,8 +267,8 @@ expired. It cannot log in from scratch. `--device` works with
 `RBW_NONINTERACTIVE=1`, prints progress to stderr, and produces no stdout or
 session key. If JSON errors are enabled, the last line on stderr after any
 progress is the JSON error. It checks for approval every 20 seconds by
-default and retries rate limits and temporary network failures until its
-15-minute deadline. To change the interval for a profile, run
+default and retries rate limits, server errors (HTTP 5xx) and temporary
+network failures until its 15-minute deadline. To change the interval for a profile, run
 `rbw config set device_approval_poll_interval SECONDS` with a positive
 integer shorter than the approval deadline. Shorter intervals can hit
 Vaultwarden's rate limit. Several `rbw unlock --device` that run at once
