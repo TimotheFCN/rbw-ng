@@ -1065,15 +1065,7 @@ pub async fn sync(
     // boxed: the request and the answer it parses are large, and every
     // caller's future would carry them
     sync_flight
-        .run(Box::pin(async {
-            let res = sync_once(state.clone()).await;
-            if let Err(e) = &res {
-                if let Err(e) = keep_sync_error(e).await {
-                    log::warn!("failed to keep why the sync failed: {e:#}");
-                }
-            }
-            res
-        }))
+        .run(Box::pin(sync_and_keep_error(state.clone())))
         .await?;
 
     if let Some(sock) = sock {
@@ -1081,6 +1073,41 @@ pub async fn sync(
     }
 
     Ok(())
+}
+
+// Syncs once for all the notifications and timers that ask while a sync
+// runs: a server that sends many would otherwise leave a task waiting for
+// each.
+pub async fn sync_in_background(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) {
+    let sync_flight = state.lock().await.sync_flight.clone();
+    if !sync_flight.queue() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        // this could fail if we aren't logged in, but we don't care about
+        // that
+        if let Err(e) = sync_flight
+            .run_queued(Box::pin(sync_and_keep_error(state)))
+            .await
+        {
+            eprintln!("failed to sync: {e:#}");
+        }
+    });
+}
+
+async fn sync_and_keep_error(
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) -> anyhow::Result<()> {
+    let res = sync_once(state).await;
+    if let Err(e) = &res {
+        if let Err(e) = keep_sync_error(e).await {
+            log::warn!("failed to keep why the sync failed: {e:#}");
+        }
+    }
+    res
 }
 
 async fn sync_once(
