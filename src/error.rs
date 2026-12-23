@@ -512,6 +512,7 @@ impl Error {
             Self::InvalidProfile { .. }
             | Self::InvalidGeneratorOptions { .. }
             | Self::LoadCaCert { .. }
+            | Self::LoadClientCert { .. }
             | Self::FileTooLarge { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,
             Self::AnswerTooLarge { .. }

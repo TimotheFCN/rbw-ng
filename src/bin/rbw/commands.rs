@@ -1804,7 +1804,14 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
             config.notifications_url = Some(value.to_string());
         }
         "client_cert_path" => {
-            config.client_cert_path = Some(absolute(value)?);
+            let file = Some(absolute(value)?);
+            // a file that doesn't work would fail every request
+            rbw::tls::Tls {
+                client_cert_path: file.clone(),
+                ..Default::default()
+            }
+            .client_config()?;
+            config.client_cert_path = file;
         }
         "ca_cert_path" => {
             config.ca_cert_path = Some(absolute(value)?);

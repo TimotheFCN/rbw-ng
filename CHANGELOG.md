@@ -26,6 +26,10 @@
   `ca_cert_path`, or add the certificate to the Keychain.
 * On a system without any certificates, such as a small container, the error
   of an `https` request says so. It said `UnknownIssuer`.
+* `rbw config set client_cert_path` checks the file: it has to hold a
+  certificate and its key, not encrypted. A wrong one was saved, and failed
+  each request later. In JSON, the error of a file that can't be used is now
+  `invalid_input`, also for a request. It was `other`.
 * rbw-ng is no longer built or tested for Android, as nobody is known to use
   it there. It can come back if people ask for it.
 * The `clipboard` Cargo feature is gone, since only Android builds turned it

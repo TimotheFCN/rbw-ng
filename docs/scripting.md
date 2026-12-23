@@ -88,7 +88,7 @@ value. Some codes carry more:
 | `local_state` | the server accepted the change, but the local follow-up failed (refresh, read-back, or output); run `rbw sync` and do not retry the write |
 | `forbidden` | the server refused, for example an entry in a read-only collection |
 | `unsupported` | `rbw` can't do this yet, for example decrypt a value encrypted with an algorithm it doesn't support, or can't do it here, such as copy without a clipboard |
-| `invalid_input` | the input or the arguments are wrong, or the file that `ca_cert_path` names can't be used |
+| `invalid_input` | the input or the arguments are wrong, or a file that `ca_cert_path` or `client_cert_path` names can't be used |
 | `network` | the server can't be reached, or the connection failed before its whole answer came |
 | `wrong_server` | the server's address leads to something that isn't a Bitwarden server, such as a web site or a wrong path |
 | `server` | the server answered with an error; `status` is its HTTP status, if any |
@@ -474,8 +474,10 @@ On macOS, a server's certificate from a private authority has to meet the first
 three of these conditions too.
 
 `client_cert_path` names a PEM file with the certificate that rbw shows to a
-server that asks for one, and its key. An `https://` proxy that asks gets it
-too (see [Proxies](#proxies)).
+server that asks for one, and its key, not encrypted. An `https://` proxy that
+asks gets it too (see [Proxies](#proxies)). As with `ca_cert_path`, a file that
+can't be used fails `rbw config set`, and later every request to the server,
+with `invalid_input`, and `rbw stop-agent` makes the agent read it again.
 
 ### Proxies
 

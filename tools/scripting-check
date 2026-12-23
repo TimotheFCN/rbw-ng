@@ -6726,15 +6726,19 @@ def private_authority(server, password):
         error = rbw.error("login", "--password-stdin", stdin=password, env=quiet)
         check("a certificate of an unknown authority is refused",
               error["code"] == "network" and "certificate" in error["message"], str(error))
-        for path in (os.path.join(home, "missing.pem"), os.path.join(home, "empty.pem")):
-            if "empty" in path:
-                open(path, "w").close()
-            error = rbw.error("config", "set", "ca_cert_path", path)
-            check(f"ca_cert_path refuses a file that is {os.path.basename(path)[:-4]}",
-                  error["code"] == "invalid_input" and path in error["message"], str(error))
-        check("ca_cert_path refuses an empty path",
-              rbw.error("config", "set", "ca_cert_path", "")["code"] == "invalid_input")
-        check("and stays as it was", rbw.json("config", "show")["ca_cert_path"] is None)
+        for key in ("ca_cert_path", "client_cert_path"):
+            for path in (os.path.join(home, "missing.pem"), os.path.join(home, "empty.pem")):
+                if "empty" in path:
+                    open(path, "w").close()
+                error = rbw.error("config", "set", key, path)
+                check(f"{key} refuses a file that is {os.path.basename(path)[:-4]}",
+                      error["code"] == "invalid_input" and path in error["message"], str(error))
+            check(f"{key} refuses an empty path",
+                  rbw.error("config", "set", key, "")["code"] == "invalid_input")
+            check("and stays as it was", rbw.json("config", "show")[key] is None)
+        error = rbw.error("config", "set", "client_cert_path", authority)
+        check("client_cert_path refuses a certificate without its key",
+              error["code"] == "invalid_input" and "private key" in error["message"], str(error))
         # relative to the folder that rbw runs in, which isn't the agent's
         relative = os.path.relpath(authority)
         rbw.run("config", "set", "ca_cert_path", relative)
