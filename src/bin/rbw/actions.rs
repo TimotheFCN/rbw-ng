@@ -132,55 +132,8 @@ fn decrypt_many_with(
                 .map(|plaintext| plaintext.map(into_string))
                 .collect())
         }
-        rbw::protocol::Response::Error { error, .. }
-            if error.contains("unknown variant `DecryptMany`") =>
-        {
-            // an agent from before batch decryption with the same protocol
-            // version (a development build, for example) can't parse the
-            // request. its error quotes the whole request, so don't show it,
-            // and decrypt one value per request like that agent expects.
-            log::debug!("agent does not support DecryptMany, falling back");
-            let (rbw::protocol::Action::DecryptMany { items }, _) =
-                req.into_parts()
-            else {
-                unreachable!()
-            };
-            items
-                .iter()
-                .map(|item| decrypt_one(item, environment))
-                .collect()
-        }
         rbw::protocol::Response::Error { error, code } => {
             Err(agent_error(error, code).context("failed to decrypt"))
-        }
-        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
-    }
-}
-
-// decrypt a single cipherstring. connection and protocol problems are
-// returned as errors, and a decryption failure reported by the agent as the
-// inner Err, matching one item of decrypt_many.
-fn decrypt_one(
-    item: &rbw::protocol::DecryptItem,
-    environment: &rbw::protocol::Environment,
-) -> anyhow::Result<Result<String, rbw::protocol::DecryptError>> {
-    let mut sock = connect()?;
-    sock.send(&rbw::protocol::Request::new(
-        environment.clone(),
-        rbw::protocol::Action::Decrypt {
-            cipherstring: item.cipherstring.clone(),
-            entry_key: item.entry_key.clone(),
-            org_id: item.org_id.clone(),
-        },
-    ))?;
-
-    let res = sock.recv()?;
-    match res {
-        rbw::protocol::Response::Decrypt { plaintext } => {
-            Ok(Ok(into_string(plaintext)))
-        }
-        rbw::protocol::Response::Error { error, code } => {
-            Ok(Err(rbw::protocol::DecryptError { error, code }))
         }
         _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
     }
