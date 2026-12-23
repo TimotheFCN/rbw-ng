@@ -2,4 +2,52 @@
 set -eu
 set -o pipefail
 
-rbw ls --fields folder,name,user | sed 's/\t/\//g' | sort | rofi -dmenu | sed 's/^[^\/]*\///' | sed 's/\// /' | xargs -r rbw get | xclip -l 1
+# Needs rofi, xclip, and Perl with its JSON::PP module, which Perl has included
+# since 5.14 but some distributions package on its own (perl-JSON-PP on Fedora
+# and RHEL).
+if ! perl -MJSON::PP -e1 2>/dev/null; then
+    echo "rbw-rofi needs Perl's JSON::PP module (perl-JSON-PP on Fedora and RHEL)" >&2
+    exit 1
+fi
+
+# As in rbw-fzf: a line for each entry, with what rofi shows, made printable,
+# and after the tab the id that picks the entry, so that a name with a slash, a
+# space or a quote can't stand for another entry. rofi only gets the text, and
+# answers with the number of the line, from 0.
+entries=$(rbw list --raw | perl -MJSON::PP -e '
+    use strict;
+    use warnings;
+
+    binmode STDOUT, ":encoding(UTF-8)";
+
+    # what text.rs in rbw replaces: what shows nothing, but what emoji and
+    # some scripts need after a character that it changes
+    my $hidden = qr/[\x{ad}\x{34f}\x{61c}\x{115f}\x{1160}\x{17b4}\x{17b5}\x{200b}-\x{200f}\x{2028}-\x{202e}\x{2060}-\x{206f}\x{3164}\x{feff}\x{ffa0}\x{fff0}-\x{fffb}\x{1bca0}-\x{1bca3}\x{1d173}-\x{1d17a}\x{e0000}-\x{e0fff}]/;
+    my $varied = qr/[\x{a9}\x{ae}\x{1000}-\x{109f}\x{aa60}-\x{aa7f}\x{203c}\x{2049}\x{2100}-\x{2bff}\x{3001}-\x{303d}\x{3297}\x{3299}\x{3400}-\x{9fff}\x{f900}-\x{faff}\x{ff01}-\x{ff1f}\x{20000}-\x{3ffff}\x{a840}-\x{a877}\x{1f000}-\x{1faff}]/;
+    my $unjoined = qr/[\x{0}-\x{58f}\x{1100}-\x{11ff}\x{2000}-\x{20ff}\x{2e80}-\x{a4cf}\x{a960}-\x{a97f}\x{ac00}-\x{d7ff}\x{f900}-\x{faff}\x{fe30}-\x{fe4f}\x{ff00}-\x{ffef}\x{20000}-\x{3ffff}]/;
+    my $acted_on = qr/
+        [\x00-\x1f\x7f-\x{9f}]
+        | (?![\x{200c}\x{200d}\x{e0100}-\x{e01ef}]) $hidden
+        | (?: ^ | (?<=$unjoined) | (?<=$hidden) ) [\x{200c}\x{200d}]
+        | (?<!$varied) (?! (?<=[0-9\#*]) . \x{20e3} )
+            [\x{fe00}-\x{fe0f}\x{e0100}-\x{e01ef}]
+        | (?<![\x{1820}-\x{18aa}]) [\x{180b}-\x{180d}\x{180f}]
+        | (?<![\x{180b}-\x{180d}\x{180f}\x{1820}-\x{18aa}]) \x{180e}
+    /xs;
+    my $items = decode_json(do { local $/; <STDIN> });
+    for my $item (@$items) {
+        my $display = join(
+            "/",
+            grep { length }
+                map { $_ // "" } @{$item}{qw(folder name user)}
+        );
+        $display =~ s/$acted_on/?/g;
+        print $display, "\t", $item->{id}, "\n";
+    }
+' | sort)
+[ -n "$entries" ] || exit 0
+
+line=$(cut -f1 <<<"$entries" | rofi -dmenu -no-custom -format i)
+[[ $line =~ ^[0-9]+$ ]] || exit 1
+id=$(sed -n "$((line + 1))p" <<<"$entries" | cut -f2)
+rbw get "$id" | xclip -l 1
