@@ -2288,29 +2288,13 @@ pub fn add(
 ) -> anyhow::Result<()> {
     check_new_field_names(fields.iter().map(|(name, _, _)| name.as_str()))?;
 
-    unlock()?;
-
-    let mut db = load_db()?;
-    // the folder is found among those the agent synced, whose names it
-    // decrypts without asking for the master password again
-    if db.user_id.is_none() || folder.is_some() {
-        crate::actions::sync()
-            .context("failed to sync before adding entry")?;
-        db = load_db()?;
-    }
-    let user_id = user_id(&db)?.to_string();
-    // unwrap is safe here because the call to unlock above is guaranteed to
-    // populate these or error
-    let mut access_token = db.access_token.as_ref().unwrap().clone();
-    let mut refresh_token = db.refresh_token.as_ref().unwrap().clone();
+    let db = load_db_to_add(folder, "failed to sync before adding entry")?;
 
     // before the editor opens, so that what the person types isn't lost
+    let user_id = user_id(&db)?;
     let target = org
         .map(|org| new_entry_target(&db, org, collections))
         .transpose()?;
-    // the values of an entry in an organization are encrypted with the
-    // organization's key
-    let org_id = target.as_ref().map(|target| target.org_id.as_str());
 
     let (password, notes) = if secure_note {
         let contents = rbw::edit::edit("", HELP_NOTES)?;
@@ -2323,100 +2307,168 @@ pub fn add(
         parse_editor(&without_help(&contents, HELP_PW))
     };
 
-    // encrypted once the editor is closed, right before the agent seals
-    // them, which it does without asking only for a while
-    let name = crate::actions::encrypt(name, None, org_id)?;
-    let username = username
-        .map(|username| crate::actions::encrypt(username, None, org_id))
-        .transpose()?;
-    let password = password
-        .map(|password| crate::actions::encrypt(&password, None, org_id))
-        .transpose()?;
-    let notes = notes
-        .map(|notes| crate::actions::encrypt(&notes, None, org_id))
-        .transpose()?;
-    let uris: Vec<_> = uris
-        .iter()
-        .map(|(uri, match_type)| encrypt_uri(uri, *match_type, None, org_id))
-        .collect::<anyhow::Result<_>>()?;
+    NewEntry {
+        name,
+        username,
+        password: password.as_deref(),
+        notes: notes.as_deref(),
+        uris,
+        fields,
+        folder,
+        secure_note,
+        run_again: "run the command again to add it",
+    }
+    .add(&db, user_id, target.as_ref(), || ())
+}
 
-    let fields: Vec<_> = fields
-        .iter()
-        .map(|(field_name, value, ty)| {
-            Ok(rbw::db::Field {
-                ty: Some(*ty),
-                name: Some(crate::actions::encrypt(
-                    field_name, None, org_id,
-                )?),
-                // the official clients store an empty value as null
-                value: if value.is_empty() {
-                    None
-                } else {
-                    Some(crate::actions::encrypt(value, None, org_id)?)
-                },
-                linked_id: None,
+// The local copy of the vault, for a command that adds an entry to it.
+fn load_db_to_add(
+    folder: Option<&str>,
+    sync_failed: &'static str,
+) -> anyhow::Result<rbw::db::Db> {
+    unlock()?;
+
+    let db = load_db()?;
+    // the folder is found among those the agent synced, whose names it
+    // decrypts without asking for the master password again
+    if db.user_id.is_none() || folder.is_some() {
+        crate::actions::sync().context(sync_failed)?;
+        return load_db();
+    }
+    Ok(db)
+}
+
+// An entry to add, in plaintext.
+struct NewEntry<'a> {
+    name: &'a str,
+    username: Option<&'a str>,
+    password: Option<&'a str>,
+    notes: Option<&'a str>,
+    uris: &'a [(String, Option<rbw::api::UriMatchType>)],
+    fields: &'a [(String, String, rbw::api::FieldType)],
+    folder: Option<&'a str>,
+    // or a login
+    secure_note: bool,
+    // what to do when the folder was created but the entry wasn't sent
+    run_again: &'a str,
+}
+
+impl NewEntry<'_> {
+    // Encrypts the entry and sends it to the server, creating its folder if
+    // there is none of that name. `on_server` runs once the server has it,
+    // even if a later step fails.
+    fn add(
+        &self,
+        db: &rbw::db::Db,
+        user_id: &str,
+        target: Option<&rbw::api::InOrganization>,
+        on_server: impl FnOnce(),
+    ) -> anyhow::Result<()> {
+        // unwrap is safe here because the call to unlock in load_db_to_add
+        // is guaranteed to populate these or error
+        let mut access_token = db.access_token.as_ref().unwrap().clone();
+        let mut refresh_token = db.refresh_token.as_ref().unwrap().clone();
+
+        // the values of an entry in an organization are encrypted with the
+        // organization's key
+        let org_id = target.map(|target| target.org_id.as_str());
+        let encrypt =
+            |value: &str| crate::actions::encrypt(value, None, org_id);
+
+        // encrypted once the editor is closed, right before the agent seals
+        // them, which it does without asking only for a while
+        let name = encrypt(self.name)?;
+        let username = self.username.map(encrypt).transpose()?;
+        let password = self.password.map(encrypt).transpose()?;
+        let notes = self.notes.map(encrypt).transpose()?;
+        let uris: Vec<_> = self
+            .uris
+            .iter()
+            .map(|(uri, match_type)| {
+                encrypt_uri(uri, *match_type, None, org_id)
             })
-        })
-        .collect::<anyhow::Result<_>>()?;
+            .collect::<anyhow::Result<_>>()?;
+        let fields: Vec<_> = self
+            .fields
+            .iter()
+            .map(|(field_name, value, ty)| {
+                Ok(rbw::db::Field {
+                    ty: Some(*ty),
+                    name: Some(encrypt(field_name)?),
+                    // the official clients store an empty value as null
+                    value: if value.is_empty() {
+                        None
+                    } else {
+                        Some(encrypt(value)?)
+                    },
+                    linked_id: None,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
 
-    let mut folder_id = None;
-    if let Some(folder_name) = folder {
-        let folders = decrypt_folder_names(&db.folders)?;
+        let mut folder_id = None;
+        if let Some(folder_name) = self.folder {
+            let folders = decrypt_folder_names(&db.folders)?;
 
-        for (id, name) in folders {
-            if name == folder_name {
-                folder_id = Some(id);
+            for (id, name) in folders {
+                if name == folder_name {
+                    folder_id = Some(id);
+                }
+            }
+            if folder_id.is_none() {
+                folder_id = Some(create_folder_for_entry(
+                    &mut access_token,
+                    &mut refresh_token,
+                    folder_name,
+                    self.run_again,
+                )?);
             }
         }
-        if folder_id.is_none() {
-            folder_id = Some(create_folder_for_entry(
-                &mut access_token,
-                &mut refresh_token,
-                folder_name,
-                "run the command again to add it",
-            )?);
-        }
-    }
 
-    let data = if secure_note {
-        rbw::db::EntryData::SecureNote
-    } else {
-        rbw::db::EntryData::Login {
-            username,
-            password,
-            uris,
-            totp: None,
-        }
-    };
+        let data = if self.secure_note {
+            rbw::db::EntryData::SecureNote
+        } else {
+            rbw::db::EntryData::Login {
+                username,
+                password,
+                uris,
+                totp: None,
+            }
+        };
 
-    let sealed = seal_entry(
-        &db,
-        new_entry(
+        let sealed = seal_entry(
+            db,
+            new_entry(
+                &name,
+                &data,
+                &fields,
+                notes.as_deref(),
+                folder_id.as_deref(),
+                false,
+                target,
+            ),
+        )?;
+        let written = rbw::actions::add(
+            &access_token,
+            &refresh_token,
+            user_id,
             &name,
             &data,
             &fields,
             notes.as_deref(),
             folder_id.as_deref(),
             false,
-            target.as_ref(),
-        ),
-    )?;
-    let written = rbw::actions::add(
-        &access_token,
-        &refresh_token,
-        &user_id,
-        &name,
-        &data,
-        &fields,
-        notes.as_deref(),
-        folder_id.as_deref(),
-        false,
-        target.as_ref(),
-        sealed.as_ref(),
-    )?;
-    after_server_write(written, |_| Ok(()))?;
-
-    Ok(())
+            target,
+            sealed.as_ref(),
+        );
+        if matches!(
+            written,
+            Ok(_) | Err(rbw::error::Error::ResponseAfterWrite { .. })
+        ) {
+            on_server();
+        }
+        after_server_write(written?, |_| Ok(()))
+    }
 }
 
 // The organization and collections that --org and --collection name for a
@@ -2485,97 +2537,29 @@ pub fn generate(
     let password = rbw::pwgen::pwgen(options)?;
 
     if let Some(name) = name {
-        unlock()?;
-
-        let mut db = load_db()?;
-        // the folder is found among those the agent synced, whose names it
-        // decrypts without asking for the master password again
-        if db.user_id.is_none() || folder.is_some() {
-            crate::actions::sync()
-                .context("failed to sync before generating a passphrase")?;
-            db = load_db()?;
-        }
-        let user_id = user_id(&db)?.to_string();
+        let db = load_db_to_add(
+            folder,
+            "failed to sync before generating a passphrase",
+        )?;
         let target = org
             .map(|org| new_entry_target(&db, org, collections))
             .transpose()?;
-        // unwrap is safe here because the call to unlock above is guaranteed
-        // to populate these or error
-        let mut access_token = db.access_token.as_ref().unwrap().clone();
-        let mut refresh_token = db.refresh_token.as_ref().unwrap().clone();
-
-        let org_id = target.as_ref().map(|target| target.org_id.as_str());
-        let name = crate::actions::encrypt(name, None, org_id)?;
-        let username = username
-            .map(|username| crate::actions::encrypt(username, None, org_id))
-            .transpose()?;
-        let encrypted = crate::actions::encrypt(&password, None, org_id)?;
-        let uris: Vec<_> = uris
-            .iter()
-            .map(|(uri, match_type)| {
-                encrypt_uri(uri, *match_type, None, org_id)
-            })
-            .collect::<anyhow::Result<_>>()?;
-
-        let mut folder_id = None;
-        if let Some(folder_name) = folder {
-            let folders = decrypt_folder_names(&db.folders)?;
-
-            for (id, name) in folders {
-                if name == folder_name {
-                    folder_id = Some(id);
-                }
-            }
-            if folder_id.is_none() {
-                folder_id = Some(create_folder_for_entry(
-                    &mut access_token,
-                    &mut refresh_token,
-                    folder_name,
-                    "run the command again to generate and add it",
-                )?);
-            }
-        }
-
-        let data = rbw::db::EntryData::Login {
+        NewEntry {
+            name,
             username,
-            password: Some(encrypted),
+            password: Some(&password),
+            notes: None,
             uris,
-            totp: None,
-        };
-        let sealed = seal_entry(
-            &db,
-            new_entry(
-                &name,
-                &data,
-                &[],
-                None,
-                folder_id.as_deref(),
-                false,
-                target.as_ref(),
-            ),
-        )?;
-        let written = rbw::actions::add(
-            &access_token,
-            &refresh_token,
-            &user_id,
-            &name,
-            &data,
-            &[],
-            None,
-            folder_id.as_deref(),
-            false,
-            target.as_ref(),
-            sealed.as_ref(),
-        );
+            fields: &[],
+            folder,
+            secure_note: false,
+            run_again: "run the command again to generate and add it",
+        }
         // shown once the server has it, so that a password that wasn't
         // saved isn't used
-        if matches!(
-            written,
-            Ok(_) | Err(rbw::error::Error::ResponseAfterWrite { .. })
-        ) {
+        .add(&db, user_id(&db)?, target.as_ref(), || {
             println!("{password}");
-        }
-        after_server_write(written?, |_| Ok(()))?;
+        })?;
     } else {
         println!("{password}");
     }
