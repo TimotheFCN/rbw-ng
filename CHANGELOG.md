@@ -19,8 +19,11 @@
   the same moment could lose one of the two changes. When that was a refresh
   token the server had just replaced, the next renewal logged the profile
   out. Each change now holds a lock, a file next to the local copy whose name
-  ends in `.lock`. Two processes that renew the login at once no longer log
-  it out either.
+  ends in `.lock`.
+* Commands and syncs that found the login expired at the same moment each
+  renewed it. At a server whose refresh tokens work only once, which
+  Bitwarden's and Vaultwarden's don't, all but one failed with
+  `not_logged_in`. One renews it now and the others wait for that.
 * `rbw purge` could be undone by another `rbw` command that was saving a
   renewed login at that moment and put the local copy of the vault back.
 * `rbw edit` damaged a password of several lines: it moved the lines after

@@ -3030,6 +3030,108 @@ def interrupted_login(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def renewals_at_once(server, password):
+    """Commands and syncs that find the login expired renew it at the same
+    time, at a server whose refresh tokens work once: none fails, and the
+    profile stays logged in, with every entry that was added."""
+    import fcntl
+    import threading
+    import urllib.parse
+
+    if not plain_http(server, "renewing a login several times at once"):
+        return
+    email = f"scripting-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    proxy = Middleman(server)
+    rbw = Rbw(home, proxy.url, email)
+    quiet = {"RBW_NONINTERACTIVE": "1", "RBW_ERROR_FORMAT": "json"}
+    lock = threading.Lock()
+    # the server's own refresh token, the one that rbw has to know, and what
+    # came of each renewal
+    tokens = {"server": None, "rbw": None}
+    renewals = []
+
+    def hand_out(answer):
+        answer = json.loads(answer)
+        tokens["server"] = answer["refresh_token"]
+        tokens["rbw"] = answer["refresh_token"] = f"once-{secrets.token_hex(8)}"
+        return 200, json.dumps(answer).encode()
+
+    def renew(method, path, body):
+        if path != "/identity/connect/token":
+            return None
+        form = dict(urllib.parse.parse_qsl(body.decode()))
+        if form["grant_type"] != "refresh_token":
+            return None
+        with lock:
+            renewals.append(form["refresh_token"] == tokens["rbw"])
+            if not renewals[-1]:
+                return 400, b'{"error":"invalid_grant"}'
+            form["refresh_token"] = tokens["server"]
+            request = urllib.request.Request(
+                server.rstrip("/") + path, data=urllib.parse.urlencode(form).encode())
+            with urllib.request.urlopen(request) as response:
+                return hand_out(response.read())
+
+    def expire():
+        """Makes the access token one that the server refuses, under the lock
+        that rbw takes too."""
+        path, _ = local_vault(rbw)
+        with open(f"{path}.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            _, db = local_vault(rbw)
+            db["access_token"] = "expired"
+            with open(f"{path}.new", "w") as file:
+                json.dump(db, file)
+            os.rename(f"{path}.new", path)
+
+    proxy.before = renew
+    proxy.change = lambda path, body: (
+        hand_out(body) if path == "/identity/connect/token" and b"refresh_token" in body
+        else None)
+    try:
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        rounds, writers = 5, 5
+        for number in range(rounds):
+            expire()
+            procs = []
+            for writer in range(writers):
+                proc = subprocess.Popen(
+                    [os.path.join(BIN, "rbw"), "item", "create"], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env={**rbw.env, **quiet})
+                proc.stdin.write(json.dumps({
+                    "type": 2, "name": f"note {number} {writer}", "notes": "x"}))
+                proc.stdin.close()
+                proc.stdin = None
+                procs.append(proc)
+            procs += [subprocess.Popen(
+                [os.path.join(BIN, "rbw"), "sync"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env={**rbw.env, **quiet}) for _ in range(2)]
+            failed = [err for proc in procs for _, err in [proc.communicate(timeout=60)]
+                      if proc.returncode != 0]
+            if failed:
+                check("renewing a login at the same time", False, f"{failed} {renewals}")
+        rbw.run("sync", env=quiet)
+        names = {item["name"] for item in rbw.json("item", "list", env=quiet)}
+        path, db = local_vault(rbw)
+        check("commands and syncs that renew the login at once all succeed",
+              len(names) == rounds * writers and renewals == [True] * rounds
+              and db["refresh_token"] == tokens["rbw"], f"{names} {renewals}")
+        check("and leave nothing beside the local copy of the vault but its locks",
+              {name.removeprefix(os.path.basename(path))
+               for name in os.listdir(os.path.dirname(path))
+               if name.startswith(os.path.basename(path))}
+              == {"", ".lock", ".renewal.lock"},
+              str(os.listdir(os.path.dirname(path))))
+    finally:
+        rbw.run("stop-agent", check=False)
+        proxy.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def attachment_failures(server, password):
     """What a server, or whoever is between, can do to a download: nothing
     but the attachment ends up at the destination."""
@@ -6513,6 +6615,7 @@ def main():
             return
         scenario(args.server, args.password)
         interrupted_login(args.server, args.password)
+        renewals_at_once(args.server, args.password)
         attachment_failures(args.server, args.password)
         upload_failures(args.server, args.password)
         upload_races(args.server, args.password)

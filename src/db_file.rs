@@ -11,6 +11,9 @@
 // process ends, however it does, and it keeps out other tasks of the same
 // process like other processes. Reading the copy takes no lock: a reader
 // finds the old file or the new one, both whole.
+//
+// A second lock, Renewal, lets one process at a time ask the server for new
+// tokens. Whoever holds it can hold the copy too, never the other way round.
 
 use crate::prelude::*;
 
@@ -23,6 +26,12 @@ use std::os::unix::fs::OpenOptionsExt as _;
 // change is made without the lock, as rbw-ng up to 1.23 made all of them.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
+// The same for whoever renews the login, who waits for the server. Two that
+// renew at once do no harm at a server whose refresh tokens work more than
+// once, so a server that hangs doesn't hold up the others for longer.
+const RENEWAL_PATIENCE: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
 // How long to wait before looking again.
 pub const RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 
@@ -33,7 +42,8 @@ pub const RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 pub struct Held {
     file: std::path::PathBuf,
     // None if the change goes on without the lock
-    lock: Option<std::fs::File>,
+    #[allow(dead_code)] // for its Drop
+    lock: Option<Lock>,
 }
 
 impl Held {
@@ -49,34 +59,14 @@ impl Held {
         file: &std::path::Path,
         patience: std::time::Duration,
     ) -> Option<Self> {
-        let deadline = std::time::Instant::now() + patience;
-        loop {
-            if let Some(held) = Self::now(file) {
-                return Some(held);
-            }
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(RETRY);
-        }
+        wait_for(patience, || Self::now(file))
     }
 
     // None if someone else holds the file.
     pub fn now(file: &std::path::Path) -> Option<Self> {
-        let lock = match try_lock(&lock_file(file)) {
-            Ok(Some(lock)) => Some(lock),
-            Ok(None) => return None,
-            // no folder, so no copy to change yet
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            // some network file systems have no locks
-            Err(e) => {
-                log::warn!("changing {} without a lock: {e}", file.display());
-                None
-            }
-        };
         Some(Self {
             file: file.to_path_buf(),
-            lock,
+            lock: Lock::take(file, ".lock")?,
         })
     }
 
@@ -142,7 +132,10 @@ impl Held {
                 source,
                 file: self.file.clone(),
             }
-        })
+        })?;
+        // removes its lock, unless someone holds it, who then does
+        drop(Renewal::now(&self.file));
+        Ok(())
     }
 
     fn to_json(&self, db: &crate::db::Db) -> Result<String> {
@@ -179,29 +172,102 @@ impl Held {
     }
 }
 
-impl Drop for Held {
-    fn drop(&mut self) {
-        let Some(lock) = &self.lock else {
-            return;
-        };
-        // The lock's name has the account's address: it goes with the copy.
-        // Whoever waits for it finds that it did (see try_lock).
-        let path = lock_file(&self.file);
-        if matches!(self.file.try_exists(), Ok(false))
-            && matches!(is_at(lock, &path), Ok(true))
-        {
-            let _ = std::fs::remove_file(&path);
-        }
-        // closing it isn't enough while a child that is being started still
-        // has a copy
-        let _ = rustix::fs::flock(lock, rustix::fs::FlockOperation::Unlock);
+// Held while a login is renewed, from before the server is asked until the
+// new tokens are in the local copy: a server that lets a refresh token work
+// once would refuse everyone else who sent the same one.
+#[must_use]
+pub struct Renewal {
+    #[allow(dead_code)] // for its Drop
+    lock: Option<Lock>,
+}
+
+impl Renewal {
+    // Waits for whoever else renews the login, up to RENEWAL_PATIENCE.
+    pub fn wait(file: &std::path::Path) -> Self {
+        wait_for(RENEWAL_PATIENCE, || Self::now(file)).unwrap_or_else(|| {
+            log::warn!(
+                "another rbw process has been renewing the login for too \
+                 long: going on without waiting for it"
+            );
+            Self { lock: None }
+        })
+    }
+
+    // None if someone else renews the login.
+    fn now(file: &std::path::Path) -> Option<Self> {
+        Some(Self {
+            lock: Lock::take(file, ".renewal.lock")?,
+        })
     }
 }
 
-fn lock_file(file: &std::path::Path) -> std::path::PathBuf {
-    let mut name = file.as_os_str().to_os_string();
-    name.push(".lock");
-    name.into()
+fn wait_for<T>(
+    patience: std::time::Duration,
+    now: impl Fn() -> Option<T>,
+) -> Option<T> {
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        if let Some(it) = now() {
+            return Some(it);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(RETRY);
+    }
+}
+
+// A lock on a file next to the copy.
+struct Lock {
+    // the copy
+    file: std::path::PathBuf,
+    path: std::path::PathBuf,
+    lock: std::fs::File,
+}
+
+impl Lock {
+    // None if someone else has it, and Some(None) if there can't be one.
+    // The outer Option tells whether to wait.
+    #[allow(clippy::option_option)]
+    fn take(file: &std::path::Path, suffix: &str) -> Option<Option<Self>> {
+        let mut path = file.as_os_str().to_os_string();
+        path.push(suffix);
+        let path = std::path::PathBuf::from(path);
+        match try_lock(&path) {
+            Ok(Some(lock)) => Some(Some(Self {
+                file: file.to_path_buf(),
+                path,
+                lock,
+            })),
+            Ok(None) => None,
+            // no folder, so no copy to change yet
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            // some network file systems have no locks
+            Err(e) => {
+                log::warn!(
+                    "going on without a lock on {}: {e}",
+                    path.display()
+                );
+                Some(None)
+            }
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // The lock's name has the account's address: it goes with the copy.
+        // Whoever waits for it finds that it did (see try_lock).
+        if matches!(self.file.try_exists(), Ok(false))
+            && matches!(is_at(&self.lock, &self.path), Ok(true))
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        // closing it isn't enough while a child that is being started still
+        // has a copy
+        let _ =
+            rustix::fs::flock(&self.lock, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 // None if someone else has the lock, or removed the file it was on before
@@ -334,6 +400,30 @@ mod tests {
     }
 
     #[test]
+    fn one_process_at_a_time_renews_a_login() {
+        let folder = Folder::new();
+        let file = folder.file();
+        let renewal = Renewal::now(&file).unwrap();
+        assert!(Renewal::now(&file).is_none());
+        // which leaves the copy to others meanwhile
+        let held = Held::now(&file).unwrap();
+        held.save(&crate::db::Db::new()).unwrap();
+        drop(renewal);
+        assert!(Renewal::now(&file).is_some());
+
+        // its lock goes with the copy, too, whether held or not
+        let renewal = Renewal::now(&file).unwrap();
+        Held::wait(file).remove().unwrap();
+        drop(renewal);
+        assert_eq!(folder.names(), Vec::<String>::new());
+        let folder = Folder::new();
+        drop(Renewal::wait(&folder.file()));
+        assert_eq!(folder.names().len(), 3);
+        Held::wait(folder.file()).remove().unwrap();
+        assert_eq!(folder.names(), Vec::<String>::new());
+    }
+
+    #[test]
     fn a_wait_for_a_stuck_process_ends() {
         let folder = Folder::new();
         let file = folder.file();
@@ -362,7 +452,7 @@ mod tests {
         let file = folder.file();
         let held = Held::now(&file).unwrap();
         // a child that has the lock, too, and that nothing makes let go
-        let fd = held.lock.as_ref().unwrap().as_raw_fd();
+        let fd = held.lock.as_ref().unwrap().lock.as_raw_fd();
         let mut child = {
             use std::os::unix::process::CommandExt as _;
 
@@ -381,8 +471,9 @@ mod tests {
             command.spawn().unwrap()
         };
         // as if this process died: closed, not unlocked
-        let mut held = std::mem::ManuallyDrop::new(held);
-        drop(held.lock.take());
+        let _held = std::mem::ManuallyDrop::new(held);
+        // SAFETY: nothing uses the file any more, nor closes it again
+        assert_eq!(unsafe { libc::close(fd) }, 0);
         assert!(Held::now(&file).is_none());
         child.kill().unwrap();
         child.wait().unwrap();
@@ -393,11 +484,11 @@ mod tests {
     fn a_lock_whose_file_was_replaced_doesnt_count() {
         let folder = Folder::new();
         let file = folder.file();
-        let path = lock_file(&file);
+        let path = file.with_extension("json.lock");
         let old = Held::now(&file).unwrap();
         std::fs::remove_file(&path).unwrap();
         let new = Held::now(&file).unwrap();
-        assert!(!is_at(old.lock.as_ref().unwrap(), &path).unwrap());
+        assert!(!is_at(&old.lock.as_ref().unwrap().lock, &path).unwrap());
         // the old one leaves the new one's file in place
         std::fs::remove_file(&file).unwrap();
         drop(old);

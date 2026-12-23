@@ -722,8 +722,8 @@ enum Rejected {
     // to do.
     Forget,
     // Another process stored a newer token while the request was in
-    // flight, for example the agent rotating it during a sync while `rbw
-    // edit` waited for the editor. Try that one instead.
+    // flight, without waiting for its turn (see db_file::Renewal), as
+    // versions up to 1.23 do. Try that one instead.
     Retry(String),
     // Nothing more to try.
     GiveUp,
@@ -743,13 +743,19 @@ fn on_rejected(db: &crate::db::Db, sent: &str, retried: bool) -> Rejected {
 // The db can have lost its tokens meanwhile, when two processes sent the
 // same refresh token and the server rejected the other's (see
 // Rejected::Forget): these are the login's, and it goes on. Only a db that
-// was removed stays that way.
+// was removed stays that way, and so do tokens other than the one that was
+// sent: they are of a newer login or renewal, and the ones here only serve
+// the request that needed them.
 fn store_refreshed(
     file: std::path::PathBuf,
+    sent: &str,
     tokens: &RefreshedTokens,
 ) -> Result<()> {
     let held = crate::db_file::Held::wait(file);
     let mut db = held.load()?;
+    if db.refresh_token.as_deref().is_some_and(|it| it != sent) {
+        return Ok(());
+    }
     db.access_token = Some(tokens.access_token.clone());
     db.refresh_token = Some(tokens.refresh_token.clone());
     held.save(&db)
@@ -802,9 +808,18 @@ where
     match f(access_token) {
         Ok(t) => Ok((None, t)),
         Err(Error::RequestUnauthorized) => {
-            let tokens = exchange_refresh_token(refresh_token)?;
-            let t = f(&tokens.access_token)?;
-            Ok((Some(tokens), t))
+            let mut renewed = renew(access_token, refresh_token)?;
+            let mut res = f(renewed.access_token());
+            // what another process stored can have expired since
+            if let (
+                Renewed::ByAnother(tokens),
+                Err(Error::RequestUnauthorized),
+            ) = (&renewed, &res)
+            {
+                renewed = renew(&tokens.access_token, &tokens.refresh_token)?;
+                res = f(renewed.access_token());
+            }
+            Ok((Some(renewed.into_tokens()), res?))
         }
         Err(e) => Err(e),
     }
@@ -826,17 +841,109 @@ where
 {
     match f(access_token).await {
         Err(Error::RequestUnauthorized) => {
-            let tokens = exchange_refresh_token_async(refresh_token).await?;
-            f(&tokens.access_token).await
+            let renewed = renew_async(access_token, refresh_token).await?;
+            match (f(renewed.access_token()).await, renewed) {
+                // see with_exchange_refresh_token
+                (
+                    Err(Error::RequestUnauthorized),
+                    Renewed::ByAnother(tokens),
+                ) => {
+                    let renewed = renew_async(
+                        &tokens.access_token,
+                        &tokens.refresh_token,
+                    )
+                    .await?;
+                    f(renewed.access_token()).await
+                }
+                (res, _) => res,
+            }
         }
         res => res,
     }
 }
 
-fn exchange_refresh_token(refresh_token: &str) -> Result<RefreshedTokens> {
+// The tokens to go on with after the server refused an access token.
+enum Renewed {
+    ByUs(RefreshedTokens),
+    // while this process waited for its turn, or before it asked
+    ByAnother(RefreshedTokens),
+}
+
+impl Renewed {
+    fn access_token(&self) -> &str {
+        match self {
+            Self::ByUs(tokens) | Self::ByAnother(tokens) => {
+                &tokens.access_token
+            }
+        }
+    }
+
+    fn into_tokens(self) -> RefreshedTokens {
+        match self {
+            Self::ByUs(tokens) | Self::ByAnother(tokens) => tokens,
+        }
+    }
+}
+
+// The stored tokens, if they aren't the ones with the access token that the
+// server refused.
+fn renewed_meanwhile(
+    file: &std::path::Path,
+    refused: &str,
+) -> Option<RefreshedTokens> {
+    let db = crate::db::Db::load_from(file).ok()?;
+    Some(RefreshedTokens {
+        access_token: db.access_token.filter(|token| token != refused)?,
+        refresh_token: db.refresh_token?,
+    })
+}
+
+// Renews the login once for all the processes that find it expired at the
+// same time: a server may take a refresh token only once.
+fn renew(refused: &str, refresh_token: &str) -> Result<Renewed> {
     let (client, config) = api_client()?;
     let file = db_file(&config);
+    let _renewal = file.as_deref().map(crate::db_file::Renewal::wait);
+    if let Some(tokens) = file
+        .as_deref()
+        .and_then(|file| renewed_meanwhile(file, refused))
+    {
+        return Ok(Renewed::ByAnother(tokens));
+    }
+    exchange_refresh_token(&client, file, refresh_token).map(Renewed::ByUs)
+}
 
+async fn renew_async(refused: &str, refresh_token: &str) -> Result<Renewed> {
+    let (client, config) = api_client_async().await?;
+    let file = db_file(&config);
+    let _renewal = if let Some(file) = file.clone() {
+        let refused = refused.to_string();
+        let waited = tokio::task::spawn_blocking(move || {
+            let renewal = crate::db_file::Renewal::wait(&file);
+            (renewal, renewed_meanwhile(&file, &refused))
+        })
+        .await;
+        match waited {
+            Ok((_, Some(tokens))) => return Ok(Renewed::ByAnother(tokens)),
+            Ok((renewal, None)) => Some(renewal),
+            Err(e) => {
+                log::warn!("failed to wait to renew the login: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    exchange_refresh_token_async(&client, file, refresh_token)
+        .await
+        .map(Renewed::ByUs)
+}
+
+fn exchange_refresh_token(
+    client: &crate::api::Client,
+    file: Option<std::path::PathBuf>,
+    refresh_token: &str,
+) -> Result<RefreshedTokens> {
     let mut sent = refresh_token.to_string();
     let mut retried = false;
     loop {
@@ -844,10 +951,10 @@ fn exchange_refresh_token(refresh_token: &str) -> Result<RefreshedTokens> {
             Ok((access_token, rotated)) => {
                 let tokens = RefreshedTokens {
                     access_token,
-                    refresh_token: rotated.unwrap_or(sent),
+                    refresh_token: rotated.unwrap_or_else(|| sent.clone()),
                 };
                 if let Some(file) = file {
-                    if let Err(e) = store_refreshed(file, &tokens) {
+                    if let Err(e) = store_refreshed(file, &sent, &tokens) {
                         log::warn!("failed to save refreshed tokens: {e}");
                     }
                 }
@@ -868,11 +975,10 @@ fn exchange_refresh_token(refresh_token: &str) -> Result<RefreshedTokens> {
 // The same for the agent, which changes the db away from its event loop. A
 // change that began goes through, also when nobody waits for it any more.
 async fn exchange_refresh_token_async(
+    client: &crate::api::Client,
+    file: Option<std::path::PathBuf>,
     refresh_token: &str,
 ) -> Result<RefreshedTokens> {
-    let (client, config) = api_client_async().await?;
-    let file = db_file(&config);
-
     let mut sent = refresh_token.to_string();
     let mut retried = false;
     loop {
@@ -880,12 +986,12 @@ async fn exchange_refresh_token_async(
             Ok((access_token, rotated)) => {
                 let tokens = RefreshedTokens {
                     access_token,
-                    refresh_token: rotated.unwrap_or(sent),
+                    refresh_token: rotated.unwrap_or_else(|| sent.clone()),
                 };
                 if let Some(file) = file {
                     let stored = tokens.clone();
                     match tokio::task::spawn_blocking(move || {
-                        store_refreshed(file, &stored)
+                        store_refreshed(file, &sent, &stored)
                     })
                     .await
                     {
@@ -1401,7 +1507,8 @@ pub(crate) mod tests {
         let mut db = writer.load().unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                super::store_refreshed(file.clone(), &tokens("new")).unwrap();
+                super::store_refreshed(file.clone(), "old", &tokens("new"))
+                    .unwrap();
             });
             std::thread::sleep(std::time::Duration::from_millis(50));
             db.last_sync = Some("now".to_string());
@@ -1423,14 +1530,43 @@ pub(crate) mod tests {
         held().save(&db_with_tokens("old")).unwrap();
         assert_eq!(super::after_rejection(file.clone(), "old", false), None);
         assert!(held().load().unwrap().needs_login());
-        super::store_refreshed(file.clone(), &tokens("new")).unwrap();
+        super::store_refreshed(file.clone(), "old", &tokens("new")).unwrap();
         // or already has
         assert_eq!(
             super::after_rejection(file.clone(), "old", false).as_deref(),
             Some("new")
         );
-        let db = held().load().unwrap();
-        assert_eq!(db.refresh_token.as_deref(), Some("new"));
+        let refresh_token = || held().load().unwrap().refresh_token;
+        assert_eq!(refresh_token().as_deref(), Some("new"));
+        // a late answer doesn't replace the tokens of a newer login
+        super::store_refreshed(file.clone(), "old", &tokens("late")).unwrap();
+        assert_eq!(refresh_token().as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn tokens_that_another_process_renewed_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db.json");
+        let save = |tokens: Option<super::RefreshedTokens>| {
+            let db = crate::db::Db {
+                access_token: tokens.as_ref().map(|t| t.access_token.clone()),
+                refresh_token: tokens.map(|t| t.refresh_token),
+                ..crate::db::Db::new()
+            };
+            crate::db_file::Held::wait(file.clone()).save(&db).unwrap();
+        };
+        let found = || {
+            super::renewed_meanwhile(&file, "access of old")
+                .map(|tokens| tokens.refresh_token)
+        };
+        // no db, the tokens that were refused, a newer login, and none
+        assert_eq!(found(), None);
+        save(Some(tokens("old")));
+        assert_eq!(found(), None);
+        save(Some(tokens("new")));
+        assert_eq!(found().as_deref(), Some("new"));
+        save(None);
+        assert_eq!(found(), None);
     }
 
     #[test]
@@ -1448,7 +1584,8 @@ pub(crate) mod tests {
             writer.save(&db).unwrap();
         });
         // or before
-        assert!(super::store_refreshed(file.clone(), &tokens("new")).is_err());
+        assert!(super::store_refreshed(file.clone(), "old", &tokens("new"))
+            .is_err());
         assert_eq!(super::after_rejection(file.clone(), "old", false), None);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
