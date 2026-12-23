@@ -746,6 +746,26 @@ def editor(rbw, quiet):
               rbw.json("item", "get", note["id"], env=quiet)["notes"]
               == "# Recovery\nSecond line")
 
+        two_lines = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 1, "name": "Two lines", "notes": "its notes",
+            "login": {"username": "md", "password": "first\r\nsecond\n"}}))
+        for how, result in {
+            "in the editor": rbw.in_terminal(append, "edit", "Two lines", env=quiet, check=False),
+            "piped": rbw.run("edit", "Two lines", env=quiet, check=False,
+                             stdin="pw\n\nnew\n"),
+        }.items():
+            check(f"rbw edit {how} refuses a password of several lines",
+                  result.returncode != 0 and "--field password" in result.stderr,
+                  result.stderr)
+        rbw.in_terminal(keep, "edit", "Two lines", "--field", "password", env=quiet)
+        rbw.in_terminal(append, "edit", "Two lines", "--field", "notes", env=quiet)
+        rbw.run("sync", env=quiet)
+        after = rbw.json("item", "get", two_lines["id"], env=quiet)
+        check("which --field keeps as it is",
+              after["login"]["password"] == "first\r\nsecond\n"
+              and not after["passwordHistory"]
+              and after["notes"].startswith("its notes\n"), str(after))
+
         prepend = editor_script(
             scripts, "prepend",
             "{ printf 'add-password\\n\\n# Heading\\nbody\\n'; cat \"$1\"; } > \"$1.new\"\n"
@@ -2318,7 +2338,7 @@ class Rbw:
             )
         return result
 
-    def in_terminal(self, editor, *args, env=None):
+    def in_terminal(self, editor, *args, env=None, check=True):
         """rbw with a terminal on stdin, as a person runs it, and the given
         script as $EDITOR."""
         primary, secondary = os.openpty()
@@ -2334,7 +2354,7 @@ class Rbw:
         finally:
             os.close(secondary)
             os.close(primary)
-        if result.returncode != 0:
+        if check and result.returncode != 0:
             raise AssertionError(
                 f"rbw {' '.join(args)} failed: {result.stderr.strip()}"
             )

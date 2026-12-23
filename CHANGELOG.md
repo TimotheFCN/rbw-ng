@@ -23,6 +23,12 @@
   it out either.
 * `rbw purge` could be undone by another `rbw` command that was saving a
   renewed login at that moment and put the local copy of the vault back.
+* `rbw edit` damaged a password of several lines: it moved the lines after
+  the first one to the notes. It refuses such an entry now and says to edit
+  one value at a time, with `--field password` or `--field notes`, also when
+  the new content is piped to it. In the
+  editor, `rbw edit --field NAME` no longer changes the line breaks of a
+  value that is saved as it was shown.
 
 ## [1.23.0] - 2026-12-22
 

@@ -3186,12 +3186,25 @@ fn check_piped_edit(
 }
 
 // The text `rbw edit` shows for a login or a secure note, before its help
-// text, and that help text.
+// text, and that help text. None is shown for a password of several lines:
+// its first line would be taken for the password and the others for notes,
+// so changing one of the two would damage it. Line breaks at its end only
+// show as blank lines, and it keeps them unless the password is changed.
 fn edit_template(
     decrypted: &DecryptedCipher,
 ) -> anyhow::Result<(String, &'static str)> {
     match &decrypted.data {
         DecryptedData::Login { password, .. } => {
+            if password
+                .as_deref()
+                .is_some_and(|password| parse_editor(password).1.is_some())
+            {
+                anyhow::bail!(
+                    "the entry's password has several lines, which can't be \
+                     told from the notes here; edit one at a time, with \
+                     --field password or --field notes"
+                );
+            }
             let mut contents =
                 format!("{}\n", password.as_deref().unwrap_or(""));
             if let Some(notes) = decrypted.notes.clone() {
@@ -3440,7 +3453,7 @@ fn read_field_value(
     if std::io::stdin().is_terminal() {
         let contents =
             rbw::edit::edit(&format!("{}\n", current.unwrap_or("")), help)?;
-        let value = parse_field_value(&contents, help);
+        let value = field_from_editor(current, &contents, help);
         Ok((value.clone(), Some(Typed::Field(value))))
     } else {
         // taken verbatim on purpose, not run through the editor parser
@@ -3456,6 +3469,23 @@ fn read_field_value(
             );
         }
         Ok((parse_piped_field_value(&input), None))
+    }
+}
+
+// The value that an editor saved, or the current one if it was saved as the
+// editor showed it: parsing drops the line breaks at its end and turns the
+// ones of Windows into plain ones, which must not count as an edit.
+fn field_from_editor(
+    current: Option<&str>,
+    contents: &str,
+    help: &str,
+) -> Option<String> {
+    let value = parse_field_value(contents, help);
+    let shown = current.and_then(|value| parse_field_value(value, help));
+    if value == shown {
+        current.map(str::to_string)
+    } else {
+        value
     }
 }
 
@@ -10486,8 +10516,9 @@ mod test {
             login(None, Some("notes")),
             login(Some(""), None),
             login(None, None),
-            // shown as two lines, and kept when saved as shown
-            login(Some("two\nlines"), Some("notes")),
+            // the line break at the end isn't seen, and kept
+            login(Some("pw\n"), Some("notes")),
+            login(Some("pw\r\n\r\n"), None),
             secure_note(Some("# Recovery")),
             secure_note(Some("# Recovery\nSecond line")),
             secure_note(Some("\n# a\n\n")),
@@ -10503,6 +10534,44 @@ mod test {
             let text = format!("{text}\n\n");
             assert_eq!(editor_change(decrypted, &text).unwrap(), UNCHANGED);
         }
+    }
+
+    #[test]
+    fn test_edit_refuses_a_password_of_several_lines() {
+        for password in ["two\nlines", "two\r\nlines", "\nsecond"] {
+            for notes in [None, Some("notes")] {
+                let decrypted = login(Some(password), notes);
+                let err = edit_template(&decrypted).unwrap_err().to_string();
+                assert!(err.contains("--field password"), "{err}");
+                // also when the server has such a password by the time the
+                // edit is saved
+                assert!(editor_change(&decrypted, "pw\n\nnew\n").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn test_field_from_editor() {
+        let help = HELP_FIELD;
+        for value in ["two\nlines", "two\r\nlines", "end\n", "\n a\n\n", "a"]
+        {
+            let shown = format!("{value}\n{help}");
+            assert_eq!(
+                field_from_editor(Some(value), &shown, help).as_deref(),
+                Some(value)
+            );
+            let edited = format!("{value}\nmore\n{help}");
+            assert_ne!(
+                field_from_editor(Some(value), &edited, help).as_deref(),
+                Some(value)
+            );
+            assert_eq!(field_from_editor(Some(value), help, help), None);
+        }
+        assert_eq!(field_from_editor(None, help, help), None);
+        assert_eq!(
+            field_from_editor(None, &format!("new\n{help}"), help).as_deref(),
+            Some("new")
+        );
     }
 
     #[test]
