@@ -338,7 +338,7 @@ fn invalid_signed_public_key() -> Error {
 pub async fn sync(
     access_token: &str,
     refresh_token: &str,
-) -> Result<(Option<RefreshedTokens>, crate::api::SyncData)> {
+) -> Result<crate::api::SyncData> {
     with_exchange_refresh_token_async(
         access_token,
         refresh_token,
@@ -360,7 +360,7 @@ pub async fn cipher(
     access_token: &str,
     refresh_token: &str,
     id: &str,
-) -> Result<(Option<RefreshedTokens>, serde_json::Value)> {
+) -> Result<serde_json::Value> {
     with_exchange_refresh_token_async(
         access_token,
         refresh_token,
@@ -713,13 +713,6 @@ pub struct RefreshedTokens {
     pub refresh_token: String,
 }
 
-impl RefreshedTokens {
-    pub fn store_in(self, db: &mut crate::db::Db) {
-        db.access_token = Some(self.access_token);
-        db.refresh_token = Some(self.refresh_token);
-    }
-}
-
 // What to do after the server rejected the refresh token that was sent.
 #[derive(Debug, PartialEq, Eq)]
 enum Rejected {
@@ -744,27 +737,58 @@ fn on_rejected(db: &crate::db::Db, sent: &str, retried: bool) -> Rejected {
     }
 }
 
-fn forget_tokens(db: &mut crate::db::Db) {
-    db.access_token = None;
-    db.refresh_token = None;
+// Saves what the server answered a refresh with, before anything else can
+// fail: a rotating server may already have used up the old refresh token.
+//
+// The db can have lost its tokens meanwhile, when two processes sent the
+// same refresh token and the server rejected the other's (see
+// Rejected::Forget): these are the login's, and it goes on. Only a db that
+// was removed stays that way.
+fn store_refreshed(
+    file: std::path::PathBuf,
+    tokens: &RefreshedTokens,
+) -> Result<()> {
+    let held = crate::db_file::Held::wait(file);
+    let mut db = held.load()?;
+    db.access_token = Some(tokens.access_token.clone());
+    db.refresh_token = Some(tokens.refresh_token.clone());
+    held.save(&db)
 }
 
-// A rotating server may already have used up the old refresh token, so the
-// new tokens are saved before anything else can fail. A db without tokens
-// was logged out in the meantime and stays that way.
-fn store_refreshed(db: &mut crate::db::Db, tokens: &RefreshedTokens) -> bool {
-    if db.refresh_token.is_none() {
-        return false;
+// After the server rejected the refresh token that was sent: another one to
+// try, if there is one.
+fn after_rejection(
+    file: std::path::PathBuf,
+    sent: &str,
+    retried: bool,
+) -> Option<String> {
+    let held = crate::db_file::Held::wait(file);
+    let mut db = match held.load() {
+        Ok(db) => db,
+        Err(e) => {
+            log::warn!("failed to load db: {e}");
+            return None;
+        }
+    };
+    match on_rejected(&db, sent, retried) {
+        Rejected::Forget => {
+            db.access_token = None;
+            db.refresh_token = None;
+            if let Err(e) = held.save(&db) {
+                log::warn!("failed to forget refresh token: {e}");
+            }
+            None
+        }
+        Rejected::Retry(stored) => Some(stored),
+        Rejected::GiveUp => None,
     }
-    tokens.clone().store_in(db);
-    true
 }
 
-fn db_location(config: &crate::config::Config) -> Option<(String, &str)> {
+fn db_file(config: &crate::config::Config) -> Option<std::path::PathBuf> {
     config
         .email
         .as_deref()
-        .map(|email| (config.server_name(), email))
+        .map(|email| crate::dirs::db_file(&config.server_name(), email))
 }
 
 fn with_exchange_refresh_token<F, T>(
@@ -790,7 +814,7 @@ async fn with_exchange_refresh_token_async<F, T>(
     access_token: &str,
     refresh_token: &str,
     f: F,
-) -> Result<(Option<RefreshedTokens>, T)>
+) -> Result<T>
 where
     F: Fn(
             &str,
@@ -801,30 +825,17 @@ where
     T: Send,
 {
     match f(access_token).await {
-        Ok(t) => Ok((None, t)),
         Err(Error::RequestUnauthorized) => {
             let tokens = exchange_refresh_token_async(refresh_token).await?;
-            let t = f(&tokens.access_token).await?;
-            Ok((Some(tokens), t))
+            f(&tokens.access_token).await
         }
-        Err(e) => Err(e),
+        res => res,
     }
 }
 
 fn exchange_refresh_token(refresh_token: &str) -> Result<RefreshedTokens> {
     let (client, config) = api_client()?;
-    let location = db_location(&config);
-    let load = || {
-        location
-            .as_ref()
-            .map(|(server, email)| crate::db::Db::load(server, email))
-            .transpose()
-    };
-    let save = |db: &crate::db::Db| {
-        location
-            .as_ref()
-            .map_or(Ok(()), |(server, email)| db.save(server, email))
-    };
+    let file = db_file(&config);
 
     let mut sent = refresh_token.to_string();
     let mut retried = false;
@@ -835,54 +846,32 @@ fn exchange_refresh_token(refresh_token: &str) -> Result<RefreshedTokens> {
                     access_token,
                     refresh_token: rotated.unwrap_or(sent),
                 };
-                let stored = load().and_then(|db| {
-                    db.map_or(Ok(()), |mut db| {
-                        if store_refreshed(&mut db, &tokens) {
-                            save(&db)
-                        } else {
-                            Ok(())
-                        }
-                    })
-                });
-                if let Err(e) = stored {
-                    log::warn!("failed to save refreshed tokens: {e}");
+                if let Some(file) = file {
+                    if let Err(e) = store_refreshed(file, &tokens) {
+                        log::warn!("failed to save refreshed tokens: {e}");
+                    }
                 }
                 return Ok(tokens);
             }
             Err(Error::RefreshTokenInvalid) => {
-                let Some(mut db) = load().unwrap_or_else(|e| {
-                    log::warn!("failed to load db: {e}");
-                    None
-                }) else {
-                    return Err(Error::RefreshTokenInvalid);
-                };
-                match on_rejected(&db, &sent, retried) {
-                    Rejected::Forget => {
-                        forget_tokens(&mut db);
-                        if let Err(e) = save(&db) {
-                            log::warn!("failed to forget refresh token: {e}");
-                        }
-                        return Err(Error::RefreshTokenInvalid);
-                    }
-                    Rejected::Retry(stored) => {
-                        sent = stored;
-                        retried = true;
-                    }
-                    Rejected::GiveUp => {
-                        return Err(Error::RefreshTokenInvalid)
-                    }
-                }
+                sent = file
+                    .clone()
+                    .and_then(|file| after_rejection(file, &sent, retried))
+                    .ok_or(Error::RefreshTokenInvalid)?;
+                retried = true;
             }
             Err(e) => return Err(e),
         }
     }
 }
 
+// The same for the agent, which changes the db away from its event loop. A
+// change that began goes through, also when nobody waits for it any more.
 async fn exchange_refresh_token_async(
     refresh_token: &str,
 ) -> Result<RefreshedTokens> {
     let (client, config) = api_client_async().await?;
-    let location = db_location(&config);
+    let file = db_file(&config);
 
     let mut sent = refresh_token.to_string();
     let mut retried = false;
@@ -893,50 +882,40 @@ async fn exchange_refresh_token_async(
                     access_token,
                     refresh_token: rotated.unwrap_or(sent),
                 };
-                if let Some((server, email)) = &location {
-                    let stored = async {
-                        let mut db =
-                            crate::db::Db::load_async(server, email).await?;
-                        if store_refreshed(&mut db, &tokens) {
-                            db.save_async(server, email).await?;
+                if let Some(file) = file {
+                    let stored = tokens.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        store_refreshed(file, &stored)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            log::warn!(
+                                "failed to save refreshed tokens: {e}"
+                            );
                         }
-                        Ok::<_, Error>(())
-                    }
-                    .await;
-                    if let Err(e) = stored {
-                        log::warn!("failed to save refreshed tokens: {e}");
+                        Err(e) => {
+                            log::warn!(
+                                "failed to save refreshed tokens: {e}"
+                            );
+                        }
                     }
                 }
                 return Ok(tokens);
             }
             Err(Error::RefreshTokenInvalid) => {
-                let Some((server, email)) = &location else {
-                    return Err(Error::RefreshTokenInvalid);
-                };
-                let mut db =
-                    match crate::db::Db::load_async(server, email).await {
-                        Ok(db) => db,
-                        Err(e) => {
-                            log::warn!("failed to load db: {e}");
-                            return Err(Error::RefreshTokenInvalid);
-                        }
-                    };
-                match on_rejected(&db, &sent, retried) {
-                    Rejected::Forget => {
-                        forget_tokens(&mut db);
-                        if let Err(e) = db.save_async(server, email).await {
-                            log::warn!("failed to forget refresh token: {e}");
-                        }
-                        return Err(Error::RefreshTokenInvalid);
-                    }
-                    Rejected::Retry(stored) => {
-                        sent = stored;
-                        retried = true;
-                    }
-                    Rejected::GiveUp => {
-                        return Err(Error::RefreshTokenInvalid)
-                    }
-                }
+                let file = file.clone();
+                sent = tokio::task::spawn_blocking(move || {
+                    file.and_then(|file| {
+                        after_rejection(file, &sent, retried)
+                    })
+                })
+                .await
+                .ok()
+                .flatten()
+                .ok_or(Error::RefreshTokenInvalid)?;
+                retried = true;
             }
             Err(e) => return Err(e),
         }
@@ -1396,17 +1375,81 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn logged_out_db_is_left_alone() {
-        let mut db = crate::db::Db::new();
+    fn a_db_without_tokens_has_none_to_try() {
         assert_eq!(
-            super::on_rejected(&db, "rejected", false),
+            super::on_rejected(&crate::db::Db::new(), "rejected", false),
             Rejected::GiveUp
         );
-        let tokens = super::RefreshedTokens {
-            access_token: "access".to_string(),
-            refresh_token: "refresh".to_string(),
-        };
-        assert!(!super::store_refreshed(&mut db, &tokens));
-        assert!(db.refresh_token.is_none());
+    }
+
+    fn tokens(refresh_token: &str) -> super::RefreshedTokens {
+        super::RefreshedTokens {
+            access_token: format!("access of {refresh_token}"),
+            refresh_token: refresh_token.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_rotated_token_survives_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db.json");
+        let held = || crate::db_file::Held::wait(file.clone());
+        held().save(&db_with_tokens("old")).unwrap();
+
+        // one writer has read the db when another has a new token to save
+        let writer = held();
+        let mut db = writer.load().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                super::store_refreshed(file.clone(), &tokens("new")).unwrap();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            db.last_sync = Some("now".to_string());
+            writer.save(&db).unwrap();
+        });
+        let db = held().load().unwrap();
+        assert_eq!(db.refresh_token.as_deref(), Some("new"));
+        assert_eq!(db.access_token.as_deref(), Some("access of new"));
+        assert_eq!(db.last_sync.as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn two_refreshes_with_the_same_token_leave_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db.json");
+        let held = || crate::db_file::Held::wait(file.clone());
+        // the server took the token from one, which hasn't saved the new one
+        // yet when the server's rejection reaches the other
+        held().save(&db_with_tokens("old")).unwrap();
+        assert_eq!(super::after_rejection(file.clone(), "old", false), None);
+        assert!(held().load().unwrap().needs_login());
+        super::store_refreshed(file.clone(), &tokens("new")).unwrap();
+        // or already has
+        assert_eq!(
+            super::after_rejection(file.clone(), "old", false).as_deref(),
+            Some("new")
+        );
+        let db = held().load().unwrap();
+        assert_eq!(db.refresh_token.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn tokens_dont_bring_a_purged_db_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db.json");
+        let held = || crate::db_file::Held::wait(file.clone());
+        held().save(&db_with_tokens("old")).unwrap();
+        // the purge comes between another process reading the db and saving
+        let writer = held();
+        let db = writer.load().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| held().remove().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            writer.save(&db).unwrap();
+        });
+        // or before
+        assert!(super::store_refreshed(file.clone(), &tokens("new")).is_err());
+        assert_eq!(super::after_rejection(file.clone(), "old", false), None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

@@ -3827,6 +3827,9 @@ pub fn purge(all: bool) -> anyhow::Result<()> {
     if all {
         errors.extend(crate::service::uninstall_if_installed().err());
         errors.extend(stop_agent().err());
+        // before its folder, whose removal another process could cross. What
+        // keeps the vault from being removed also keeps its folder.
+        let _ = remove_db();
         for dir in rbw::dirs::profile_dirs() {
             remove_folder(&dir, &mut errors);
         }
@@ -5985,8 +5988,14 @@ fn remove_db() -> anyhow::Result<()> {
     config.email.as_ref().map_or_else(
         || Err(anyhow::anyhow!("failed to find email address in config")),
         |email| {
-            rbw::db::Db::remove(&config.server_name(), email)
-                .map_err(anyhow::Error::new)
+            // Held, or a process that saves tokens it refreshed could put
+            // back what it read before
+            rbw::db_file::Held::wait(rbw::dirs::db_file(
+                &config.server_name(),
+                email,
+            ))
+            .remove()
+            .map_err(anyhow::Error::new)
         },
     )
 }

@@ -1,8 +1,6 @@
 use crate::prelude::*;
 
-use std::io::{Read as _, Write as _};
-
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncReadExt as _;
 
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, Eq, PartialEq,
@@ -1027,22 +1025,21 @@ impl Db {
         Self::default()
     }
 
+    // To change what it loads, see db_file::Held.
     pub fn load(server: &str, email: &str) -> Result<Self> {
-        let file = crate::dirs::db_file(server, email);
-        let mut fh =
-            std::fs::File::open(&file).map_err(|source| Error::LoadDb {
-                source,
-                file: file.clone(),
-            })?;
-        let mut json = String::new();
-        fh.read_to_string(&mut json)
-            .map_err(|source| Error::LoadDb {
-                source,
-                file: file.clone(),
-            })?;
-        let slf: Self = serde_json::from_str(&json)
-            .map_err(|source| Error::LoadDbJson { source, file })?;
-        Ok(slf)
+        Self::load_from(&crate::dirs::db_file(server, email))
+    }
+
+    // The db at this path.
+    pub fn load_from(file: &std::path::Path) -> Result<Self> {
+        let json = std::fs::read(file).map_err(|source| Error::LoadDb {
+            source,
+            file: file.to_path_buf(),
+        })?;
+        serde_json::from_slice(&json).map_err(|source| Error::LoadDbJson {
+            source,
+            file: file.to_path_buf(),
+        })
     }
 
     pub async fn load_async(server: &str, email: &str) -> Result<Self> {
@@ -1085,86 +1082,6 @@ impl Db {
         })?;
         serde_json::from_slice(&json)
             .map_err(|source| Error::LoadDbJson { source, file })
-    }
-
-    // Writes to a temporary file next to the db and renames it into place,
-    // so the agent and the command line, which both read and write the db,
-    // never see a partly written file.
-    pub fn save(&self, server: &str, email: &str) -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        let file = crate::dirs::db_file(server, email);
-        let json = serde_json::to_string(self).map_err(|source| {
-            Error::SaveDbJson {
-                source,
-                file: file.clone(),
-            }
-        })?;
-        // unwrap is safe here because Self::filename is explicitly
-        // constructed as a filename in a directory
-        std::fs::create_dir_all(file.parent().unwrap()).map_err(
-            |source| Error::SaveDb {
-                source,
-                file: file.clone(),
-            },
-        )?;
-        let temp = temp_file(&file);
-        let res = (|| {
-            let mut fh = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
-            fh.write_all(json.as_bytes())?;
-            fh.sync_all()?;
-            std::fs::rename(&temp, &file)
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&temp);
-        }
-        res.map_err(|source| Error::SaveDb { source, file })
-    }
-
-    // See save.
-    pub async fn save_async(&self, server: &str, email: &str) -> Result<()> {
-        let file = crate::dirs::db_file(server, email);
-        let json = serde_json::to_string(self).map_err(|source| {
-            Error::SaveDbJson {
-                source,
-                file: file.clone(),
-            }
-        })?;
-        // unwrap is safe here because Self::filename is explicitly
-        // constructed as a filename in a directory
-        tokio::fs::create_dir_all(file.parent().unwrap())
-            .await
-            .map_err(|source| Error::SaveDbAsync {
-                source,
-                file: file.clone(),
-            })?;
-        let temp = temp_file(&file);
-        let res = async {
-            let mut fh = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-                .await?;
-            fh.write_all(json.as_bytes()).await?;
-            fh.sync_all().await?;
-            tokio::fs::rename(&temp, &file).await
-        }
-        .await;
-        if res.is_err() {
-            let _ = tokio::fs::remove_file(&temp).await;
-        }
-        res.map_err(|source| Error::SaveDbAsync { source, file })
-    }
-
-    pub fn remove(server: &str, email: &str) -> Result<()> {
-        let file = crate::dirs::db_file(server, email);
-        remove_with_temp_files(&file)
-            .map_err(|source| Error::RemoveDb { source, file })
     }
 
     pub fn needs_login(&self) -> bool {

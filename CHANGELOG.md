@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+* An `rbw` command and the agent that changed the local copy of the vault at
+  the same moment could lose one of the two changes. When that was a refresh
+  token the server had just replaced, the next renewal logged the profile
+  out. Each change now holds a lock, a file next to the local copy whose name
+  ends in `.lock`. Two processes that renew the login at once no longer log
+  it out either.
+* `rbw purge` could be undone by another `rbw` command that was saving a
+  renewed login at that moment and put the local copy of the vault back.
+
 ## [1.23.0] - 2026-12-22
 
 ### Added

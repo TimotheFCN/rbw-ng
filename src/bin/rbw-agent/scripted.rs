@@ -154,7 +154,6 @@ pub async fn login_with(
                 state.clone(),
                 login,
                 master_password,
-                db,
                 email,
             )
             .await?;

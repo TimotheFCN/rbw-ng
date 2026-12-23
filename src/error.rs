@@ -363,12 +363,6 @@ pub enum Error {
     },
 
     #[error("failed to save db to {}", .file.display())]
-    SaveDbAsync {
-        source: tokio::io::Error,
-        file: std::path::PathBuf,
-    },
-
-    #[error("failed to save db to {}", .file.display())]
     SaveDbJson {
         source: serde_json::Error,
         file: std::path::PathBuf,
