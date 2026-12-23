@@ -3,7 +3,10 @@
 
 use crate::proxy_tests::{
     assert_all_failed, assert_all_succeeded, run_requests_trusting,
-    tls_config, Certificate, ClientCert, Server, CA,
+    tls_config, tls_with_groups, Certificate, ClientCert, Server, CA,
+};
+use rustls::crypto::aws_lc_rs::kx_group::{
+    SECP256R1, SECP384R1, X25519, X25519MLKEM768,
 };
 
 // A server that has this certificate, and its address.
@@ -53,6 +56,38 @@ async fn a_trusted_certificate_still_has_to_name_the_server() {
         let output = run_requests_trusting(Some(trusted), &url, &[]).await;
         assert_all_failed(&output, "invalid peer certificate");
     }
+}
+
+// A server can take the post-quantum key exchange alone, or not know it.
+#[tokio::test]
+async fn servers_take_the_key_exchange_that_they_know() {
+    let certificate = Certificate::new(&["localhost"], Some(&CA));
+    for group in [X25519MLKEM768, X25519, SECP256R1, SECP384R1] {
+        let tls = tls_config(
+            tls_with_groups(&[group]),
+            &certificate,
+            ClientCert::Required,
+        );
+        let server = Server::with_tls(Some(tls)).await;
+        let url = format!("https://localhost:{}", server.port);
+        let output = run_requests_trusting(Some(&CA.pem()), &url, &[]).await;
+        assert_all_succeeded(&output);
+    }
+}
+
+#[tokio::test]
+async fn servers_can_still_speak_tls_1_2() {
+    let tls = tls_config(
+        rustls::ServerConfig::builder_with_protocol_versions(&[
+            &rustls::version::TLS12,
+        ]),
+        &Certificate::new(&["localhost"], Some(&CA)),
+        ClientCert::Required,
+    );
+    let server = Server::with_tls(Some(tls)).await;
+    let url = format!("https://localhost:{}", server.port);
+    let output = run_requests_trusting(Some(&CA.pem()), &url, &[]).await;
+    assert_all_succeeded(&output);
 }
 
 // even for a server that needs no certificate: whoever set it expects it to

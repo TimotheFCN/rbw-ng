@@ -2075,7 +2075,7 @@ fn client_builder(
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(reqwest::Client::builder()
         .proxies(proxies)
-        .use_preconfigured_tls(tls)
+        .tls_backend_preconfigured(tls)
         .user_agent(user_agent())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT))

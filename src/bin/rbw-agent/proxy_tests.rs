@@ -4,6 +4,7 @@
 // so each test runs `requests` below in a process of its own.
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite;
 
@@ -182,6 +183,20 @@ fn certificate_params(names: &[&str]) -> rcgen::CertificateParams {
     params
 }
 
+// The start of the configuration of a server that takes only these groups for
+// the key exchange.
+pub fn tls_with_groups(
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+    rustls::ServerConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+}
+
 pub fn tls_config(
     builder: rustls::ConfigBuilder<
         rustls::ServerConfig,
@@ -308,7 +323,7 @@ async fn notify(stream: impl Stream) {
 // An HTTP, SOCKS4 and SOCKS5 proxy that asks for USER and PASSWORD if
 // `login`, and leads to the server whatever the address asked for, which it
 // logs. As an HTTP proxy, it also speaks TLS, and then wants the client
-// certificate.
+// certificate and the post-quantum key exchange.
 struct Proxy {
     port: u16,
     asked: Log,
@@ -335,7 +350,7 @@ impl Proxy {
                         // the start of a TLS handshake
                         0x16 => {
                             let tls = tls_config(
-                                rustls::ServerConfig::builder(),
+                                tls_with_groups(&[X25519MLKEM768]),
                                 &VAULT,
                                 ClientCert::Required,
                             );

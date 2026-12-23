@@ -51,9 +51,12 @@ shellcheck packaging/*.sh packaging/*/*.sh tools/check-macos tools/generate_word
 ```
 
 `--all-features` includes `fido2`, which on Linux needs `libudev-dev` and
-`pkg-config`. The musl build leaves it out, as the release does. CI also
-runs clippy on the default build, which has stand-ins for what `fido2`
-leaves out, and tools/scripting-check on both builds.
+`pkg-config`. CI also runs clippy on the default build, which has stand-ins
+for what `fido2` leaves out, and tools/scripting-check on both builds.
+
+The Linux release is a static musl build, without `fido2`. To build it, add
+the `x86_64-unknown-linux-musl` target with rustup and install `musl-tools`,
+whose `musl-gcc` compiles aws-lc-sys, the C part of the TLS library.
 
 `tools/check-macos` needs the `aarch64-apple-darwin` target (it adds it with
 rustup if missing). It type-checks and lints everything behind

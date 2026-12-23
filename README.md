@@ -43,6 +43,8 @@ separate install of rbw-ng.
 * Self-hosted servers and Vaultwarden, SSO login, email, authenticator app,
   YubiKey OTP and security key (FIDO2/U2F) two-factor, client certificates and
   extra HTTP headers for servers behind Cloudflare Access or another proxy.
+* Post-quantum key exchange (X25519MLKEM768) with servers and proxies that
+  know it.
 * Servers with a certificate of a private authority or of their own
   ([docs/scripting.md](docs/scripting.md#certificates)).
 * HTTP and SOCKS5 proxies, from `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`

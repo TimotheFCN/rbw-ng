@@ -4,6 +4,11 @@
 
 ### Added
 
+* Connections to servers now prefer a post-quantum key exchange,
+  X25519MLKEM768: what someone records of them today can't be decrypted by a
+  quantum computer later. Servers that accept nothing else now work, and those
+  that don't know it work as before (original idea: Adrien le Maire,
+  doy/rbw#404).
 * `rbw config set ca_cert_path PATH` names a PEM file with certificates to
   trust besides the system's: that of a private certificate authority, or a
   server's own. It works the same on Linux and macOS, for the server, its

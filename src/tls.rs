@@ -41,7 +41,8 @@ impl Tls {
 
     // Reads the certificates anew, the system's too.
     pub fn client_config(&self) -> Result<rustls::ClientConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider =
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder =
             rustls::ClientConfig::builder_with_provider(provider.clone())
                 .with_safe_default_protocol_versions()
@@ -165,6 +166,30 @@ impl ServerCertVerifier for NoCertificates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::NamedGroup;
+
+    // What an eavesdropper records today can't be read later with a quantum
+    // computer, and servers that want this group only can be reached. Others
+    // take one of the rest.
+    #[test]
+    fn a_post_quantum_key_exchange_is_offered_first() {
+        let config = Tls::default().client_config().unwrap();
+        let offered: Vec<_> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        );
+    }
 
     #[test]
     fn the_client_certificate_can_be_left_out() {

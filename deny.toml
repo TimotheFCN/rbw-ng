@@ -35,6 +35,9 @@ multiple-versions = "deny"
 wildcards = "deny"
 deny = [
     { name = "openssl-sys" },
+    # rustls uses aws-lc-rs, which has the post-quantum key exchange that
+    # ring lacks
+    { name = "ring" },
 ]
 skip = [
     # authenticator 0.5 still uses these older versions.
@@ -85,23 +88,4 @@ allow = [
     "Unicode-3.0",
     "MPL-2.0",
     "Zlib",
-]
-exceptions = [
-    { name = "ring", allow = ["OpenSSL", "MIT", "ISC"] }
-]
-
-[[licenses.clarify]]
-name = "ring"
-version = "*"
-expression = "MIT AND ISC AND OpenSSL"
-license-files = [
-    { path = "LICENSE", hash = 0xbd0eed23 }
-]
-
-[[licenses.clarify]]
-name = "encoding_rs"
-version = "*"
-expression = "(Apache-2.0 OR MIT) AND BSD-3-Clause"
-license-files = [
-    { path = "COPYRIGHT", hash = 0x39f8ad31 }
 ]
