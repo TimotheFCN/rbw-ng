@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.24.0] - 2026-12-23
+
 ### Added
 
 * `rbw get --raw` gives each custom field's `linked_id`, which says what a
