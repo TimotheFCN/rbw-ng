@@ -89,7 +89,7 @@ value. Some codes carry more:
 | `forbidden` | the server refused, for example an entry in a read-only collection |
 | `unsupported` | `rbw` can't do this yet, for example decrypt a value encrypted with an algorithm it doesn't support |
 | `invalid_input` | the input or the arguments are wrong |
-| `network` | the server can't be reached |
+| `network` | the server can't be reached, or the connection failed before its whole answer came |
 | `wrong_server` | the server's address leads to something that isn't a Bitwarden server, such as a web site or a wrong path |
 | `server` | the server answered with an error; `status` is its HTTP status, if any |
 | `agent` | `rbw-agent` can't be started or reached |
@@ -267,8 +267,8 @@ expired. It cannot log in from scratch. `--device` works with
 `RBW_NONINTERACTIVE=1`, prints progress to stderr, and produces no stdout or
 session key. If JSON errors are enabled, the last line on stderr after any
 progress is the JSON error. It checks for approval every 20 seconds by
-default and retries rate limits and temporary network failures until its
-15-minute deadline. To change the interval for a profile, run
+default and retries rate limits, server errors (HTTP 5xx) and temporary
+network failures until its 15-minute deadline. To change the interval for a profile, run
 `rbw config set device_approval_poll_interval SECONDS` with a positive
 integer shorter than the approval deadline. Shorter intervals can hit
 Vaultwarden's rate limit. Several `rbw unlock --device` that run at once
@@ -1060,7 +1060,12 @@ doesn't decrypt. The id of an entry always finds it.
 `name: value` line each. A linked field, which has no value of its own,
 says which value of the entry it shows, as in `alias: (linked to password)`,
 and a boolean field without a value is `false`. In `rbw get --raw`, each
-custom field has its `type`: `text`, `hidden`, `boolean` or `linked`.
+custom field has its `type`: `text`, `hidden`, `boolean` or `linked`, and
+its `linked_id`: Bitwarden's number for the value a linked field shows, such
+as `101` for a login's password, and `null` for the others.
+
+`rbw get --field NAME` of a linked field prints the value it shows, and an
+empty line if the entry doesn't have that value.
 
 ### Entries that ask for the master password again
 

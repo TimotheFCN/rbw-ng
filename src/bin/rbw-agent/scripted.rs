@@ -149,26 +149,11 @@ pub async fn login_with(
         result => result,
     };
     match result {
-        Ok((
-            access_token,
-            refresh_token,
-            kdf,
-            iterations,
-            memory,
-            parallelism,
-            protected_key,
-        )) => {
+        Ok(login) => {
             crate::actions::login_success(
                 state.clone(),
-                access_token,
-                refresh_token,
-                kdf,
-                iterations,
-                memory,
-                parallelism,
-                protected_key,
+                login,
                 master_password,
-                db,
                 email,
             )
             .await?;

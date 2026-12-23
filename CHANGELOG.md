@@ -2,6 +2,65 @@
 
 ## [Unreleased]
 
+## [1.24.0] - 2026-12-23
+
+### Added
+
+* `rbw get --raw` gives each custom field's `linked_id`, which says what a
+  linked field shows: Bitwarden's number for it, such as `101` for a login's
+  password, and `null` for fields of other types.
+
+### Changed
+
+* `rbw get --field NAME` of a linked custom field prints the value it links
+  to, such as the entry's password. It printed an empty line before.
+
+### Fixed
+
+* An `rbw` command and the agent that changed the local copy of the vault at
+  the same moment could lose one of the two changes. When that was a refresh
+  token the server had just replaced, the next renewal logged the profile
+  out. Each change now holds a lock, a file next to the local copy whose name
+  ends in `.lock`.
+* Commands and syncs that found the login expired at the same moment each
+  renewed it. At a server whose refresh tokens work only once, which
+  Bitwarden's and Vaultwarden's don't, all but one failed with
+  `not_logged_in`. One renews it now and the others wait for that.
+* `rbw purge` could be undone by another `rbw` command that was saving a
+  renewed login at that moment and put the local copy of the vault back.
+* `rbw edit` damaged a password of several lines: it moved the lines after
+  the first one to the notes. It refuses such an entry now and says to edit
+  one value at a time, with `--field password` or `--field notes`, also when
+  the new content is piped to it. In the
+  editor, `rbw edit --field NAME` no longer changes the line breaks of a
+  value that is saved as it was shown.
+* A server error (HTTP 5xx) while rbw waits for a device approval, such as
+  that of a proxy whose server restarts, no longer ends the approval. rbw
+  asks again until the approval's deadline, as it does after a network error.
+* A server that sent its answer a few bytes at a time could hold a login or a
+  sync, and every command waiting for it, forever. An answer now has to come
+  at 1 KB/s on average after its first minute, and within an hour.
+* A connection that fails in the middle of the server's answer is reported as
+  `network`. A login said `wrong_server` and other commands `server`, and it
+  ended a device approval that was waiting.
+* On a terminal, rbw shows more invisible characters of an entry's text as
+  `?`, so that fewer names can pass for another: soft hyphens, Hangul
+  fillers and others, and variation selectors and zero width joiners after
+  characters that they don't change, such as Latin letters. Emoji and scripts
+  that need them are shown as before. `rbw-fzf` does the same.
+* A long secret without a digit in a server's error message, such as 1 in 200
+  API key secrets, is left out of rbw's messages and logs like the others.
+* `git-credential-rbw` took a line of an entry's username or notes that
+  looked like `Username:` or `URI:` for the entry's own, so whoever shares an
+  entry could choose the username that git sends. It reads the entry's JSON
+  now, gives git the exact password, and refuses a username or password with
+  a line break. It no longer sends the entry's URIs back to git as `host`,
+  which has the address already.
+* `rbw-rofi` could look up another entry than the one picked when a name or
+  username had a `/`, a space or a quote. It picks entries by id now, as
+  `rbw-fzf` does, and shows text that a terminal would act on as `?`. It
+  needs Perl with JSON::PP, as `rbw-fzf` does.
+
 ## [1.23.0] - 2026-12-22
 
 ### Added

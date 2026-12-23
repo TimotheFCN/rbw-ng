@@ -235,6 +235,7 @@ def ssh_key_types(rbw, quiet):
     private scalar OpenSSH writes short, leaves security keys out, and
     refuses RSA with SHA-1 without failing the other keys."""
     if not shutil.which("ssh-add") or not shutil.which("ssh-keygen"):
+        skip("the SSH agent's key types", "ssh-add and ssh-keygen")
         return
     folder = tempfile.mkdtemp(dir=rbw.env["TMPDIR"])
     socket_path = os.path.join(
@@ -745,6 +746,26 @@ def editor(rbw, quiet):
               rbw.json("item", "get", note["id"], env=quiet)["notes"]
               == "# Recovery\nSecond line")
 
+        two_lines = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 1, "name": "Two lines", "notes": "its notes",
+            "login": {"username": "md", "password": "first\r\nsecond\n"}}))
+        for how, result in {
+            "in the editor": rbw.in_terminal(append, "edit", "Two lines", env=quiet, check=False),
+            "piped": rbw.run("edit", "Two lines", env=quiet, check=False,
+                             stdin="pw\n\nnew\n"),
+        }.items():
+            check(f"rbw edit {how} refuses a password of several lines",
+                  result.returncode != 0 and "--field password" in result.stderr,
+                  result.stderr)
+        rbw.in_terminal(keep, "edit", "Two lines", "--field", "password", env=quiet)
+        rbw.in_terminal(append, "edit", "Two lines", "--field", "notes", env=quiet)
+        rbw.run("sync", env=quiet)
+        after = rbw.json("item", "get", two_lines["id"], env=quiet)
+        check("which --field keeps as it is",
+              after["login"]["password"] == "first\r\nsecond\n"
+              and not after["passwordHistory"]
+              and after["notes"].startswith("its notes\n"), str(after))
+
         prepend = editor_script(
             scripts, "prepend",
             "{ printf 'add-password\\n\\n# Heading\\nbody\\n'; cat \"$1\"; } > \"$1.new\"\n"
@@ -1079,12 +1100,7 @@ def shared_lookalikes(rbw, quiet, call, seal, owner_id, org_id, collection_id):
     # has the address
     planted(site.removeprefix("https://"))
     rbw.run("sync", env=quiet)
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin",
-                          "git-credential-rbw")
-    result = subprocess.run(["sh", helper, "get"],
-                            input="protocol=https\nhost=forge.example.net\n\n",
-                            capture_output=True, text=True, env={**rbw.env, **quiet},
-                            timeout=120)
+    result = git_credential(rbw, quiet, "forge.example.net")
     check("git-credential-rbw stops at an address several entries have",
           result.returncode != 0 and result.stdout == ""
           and "multiple entries found" in result.stderr, str(result))
@@ -1483,12 +1499,102 @@ def read_commands(rbw, quiet, server, email, password):
 
     created = archived_entries(rbw, quiet, call, seal, create)
     created += undecryptable_values(rbw, quiet, seal, create)
-    created += custom_fields(rbw, quiet, seal, create)
+    created += custom_fields(rbw, quiet, call, seal, create)
     created += faked_lines(rbw, quiet, seal, create)
     created += with_totp(rbw, quiet, call, seal, create)
     for cipher in created:
         rbw.run("item", "delete", cipher, env=quiet)
     unreadable_folder(rbw, quiet, call, seal, create)
+    credential_in_old_folder(rbw, quiet, call, seal, create)
+
+
+def script(name):
+    """The path of a script in bin/."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", name)
+
+
+def git_credential(rbw, quiet, host):
+    return subprocess.run(["sh", script("git-credential-rbw"), "get"],
+                          input=f"protocol=https\nhost={host}\n\n",
+                          capture_output=True, text=True, env={**rbw.env, **quiet},
+                          timeout=120)
+
+
+def scripts(rbw, quiet):
+    """The scripts in bin/ that give an entry to git, fzf and rofi, with
+    entries whose text is made to mislead them."""
+    created = []
+
+    def login(name, password, username="me", **item):
+        entry = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 1, "name": name, **item,
+            "login": {"username": username, "password": password,
+                      "uris": [{"uri": item.pop("uri")}] if "uri" in item else []}}))
+        created.append(entry["id"])
+
+    credential = lambda host: git_credential(rbw, quiet, host)
+
+    forged = "x\npassword=evil\nusername=evil\nUsername: evil\nURI: evil\n    \"password\": \"evil\","
+    odd = "p\"\\n\\\\t%s\t$x \u00e9`' \\"
+    login("Git notes", odd, username="me \\\"", notes=forged, uri="https://notes.git.example",
+          fields=[{"type": 0, "name": forged, "value": forged}])
+    result = credential("notes.git.example")
+    check("git-credential-rbw gives the exact password and username, and nothing of the notes",
+          result.returncode == 0
+          and result.stdout == f"password={odd}\nusername=me \\\"\n", str(result))
+    login("Git no user", "only-password", username=None, uri="https://nouser.git.example")
+    check("the password alone if there is no username",
+          credential("nouser.git.example").stdout == "password=only-password\n")
+    login("Git username", "pw", username="me\nhost=evil.example", uri="https://user.git.example")
+    login("Git password", "pw\nusername=evil", uri="https://pw.git.example")
+    for host in ("user.git.example", "pw.git.example"):
+        result = credential(host)
+        check(f"and nothing for a value with a line break ({host})",
+              result.returncode != 0 and result.stdout == "" and "line break" in result.stderr,
+              str(result))
+
+    if subprocess.run(["perl", "-MJSON::PP", "-e1"], capture_output=True).returncode != 0:
+        skip("rbw-fzf and rbw-rofi", "Perl's JSON::PP module")
+    else:
+        # two that look the same in the list
+        login("Pick/one two", "first", username="a'b")
+        login("Pick", "second", username="one two/a'b")
+        login("Pay\u200dpal\u00ad \u2764\ufe0f", "lookalike", username="x\ty")
+        folder = tempfile.mkdtemp(prefix="rbw-pickers-")
+        clip = os.path.join(folder, "clip")
+        fakes = {
+            # each picks the first or the last line that has $WANT
+            "fzf": 'grep -aF "$WANT" | $WHICH -n 1',
+            "rofi": 'n=$(grep -nF "$WANT" | $WHICH -n 1); [ "$n" ] && echo $((${n%%:*} - 1))',
+            "xclip": 'cat > "$CLIP"',
+        }
+        for name, body in fakes.items():
+            with open(os.path.join(folder, name), "w") as file:
+                file.write(f"#!/bin/sh\n{body}\n")
+            os.chmod(os.path.join(folder, name), 0o755)
+
+        def picks(picker, want, which="head"):
+            result = subprocess.run(
+                ["bash", script(picker)], capture_output=True, text=True, timeout=120,
+                env={**rbw.env, **quiet, "PATH": f"{folder}:{rbw.env['PATH']}",
+                     "CLIP": clip, "WANT": want, "WHICH": which})
+            if picker == "rbw-fzf" or result.returncode != 0:
+                return result.stdout
+            with open(clip) as file:
+                return file.read()
+
+        try:
+            for picker in ("rbw-fzf", "rbw-rofi"):
+                check(f"{picker} gives the password of the entry that was picked",
+                      {picks(picker, "Pick/one two/a'b", which) for which in ("head", "tail")}
+                      == {"first\n", "second\n"}
+                      and picks(picker, "Pay?pal? \u2764\ufe0f/x?y") == "lookalike\n"
+                      and picks(picker, "Git notes") == odd + "\n")
+                check("and nothing if none was", picks(picker, "Not there") == "")
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+    for entry in created:
+        rbw.run("item", "delete", entry, env=quiet)
 
 
 def archived_entries(rbw, quiet, call, seal, create):
@@ -1632,7 +1738,29 @@ def unreadable_folder(rbw, quiet, call, seal, create):
         rbw.run("sync", env=quiet)
 
 
-def custom_fields(rbw, quiet, seal, create):
+def credential_in_old_folder(rbw, quiet, call, seal, create):
+    """git-credential-rbw needs only the username and the password, not a
+    folder's name of a type that rbw doesn't read, which lookups go past."""
+    name = encrypt(secrets.token_bytes(32), secrets.token_bytes(32), b"x")
+    folder = call("/api/folders", {"name": f"1.{name.split('.', 1)[1]}"})["id"]
+    odd = "in \\n folder\\\\"
+    for host, password, output in (
+            ("odd.old.example", odd, f"password={odd}\nusername=me\\\n"),
+            ("lines.old.example", "two\nlines", "")):
+        entry = create(host, folderId=folder, login={
+            "username": seal("me\\"), "password": seal(password),
+            "uris": [{"uri": seal(f"https://{host}")}]})
+        rbw.run("sync", env=quiet)
+        result = git_credential(rbw, quiet, host)
+        call(f"/api/ciphers/{entry}", method="DELETE")
+        check(f"git-credential-rbw doesn't need the folder's name ({host})",
+              result.stdout == output and (result.returncode == 0) == bool(output)
+              and ("line break" in result.stderr) != bool(output), str(result))
+    call(f"/api/folders/{folder}", method="DELETE")
+    rbw.run("sync", env=quiet)
+
+
+def custom_fields(rbw, quiet, call, seal, create):
     """get --full shows the custom fields of every kind of entry, linked
     and boolean ones readably."""
     fields = [{"type": 0, "name": seal("pin"), "value": seal("1234")},
@@ -1643,6 +1771,13 @@ def custom_fields(rbw, quiet, seal, create):
     card = create("Read card", type=3, card={"number": seal("4111")}, fields=fields)
     login = create("Read linked", login={"password": seal("linked-password")}, fields=[
         {"type": 3, "name": seal("alias"), "value": None, "linkedId": 101}])
+    closed = create("Closed linked", reprompt=1, login={
+        "username": seal("me"), "password": seal("closed-password")}, fields=[
+        {"type": 3, "name": seal("alias"), "value": None, "linkedId": 101},
+        {"type": 3, "name": seal("who"), "value": None, "linkedId": 100}])
+    linked_card = create("Card linked", type=3, card={"number": seal("4111")}, fields=[
+        {"type": 3, "name": seal("alias"), "value": None, "linkedId": 305},
+        {"type": 3, "name": seal("none"), "value": None, "linkedId": 303}])
     rbw.run("sync", env=quiet)
     get = lambda *args: rbw.run("get", *args, env=quiet).stdout
     shown = "pin: 1234\nsecret: s3cret\nenabled: true\n"
@@ -1658,11 +1793,27 @@ def custom_fields(rbw, quiet, seal, create):
     check("get --raw has the fields' types",
           [(f["name"], f["type"]) for f in raw["fields"]]
           == [("pin", "text"), ("secret", "hidden"), ("enabled", "boolean")], str(raw))
-    check("and the linked one's",
-          json.loads(get("Read linked", "--raw"))["fields"][0]["type"] == "linked")
+    check("and what the linked one links to",
+          json.loads(get("Read linked", "--raw"))["fields"]
+          == [{"name": "alias", "value": None, "type": "linked", "linked_id": 101}]
+          and all(f["linked_id"] is None for f in raw["fields"]))
+    check("get --field of a linked field gives the value it links to",
+          get("Read linked", "--field", "alias") == "linked-password\n"
+          and get("Card linked", "--field", "alias") == "4111\n")
+    check("and an empty line when the entry has no such value",
+          get("Card linked", "--field", "none") == "\n")
+    for field in ("alias", "who"):
+        result = rbw.run("get", "Closed linked", "--field", field,
+                         env={**quiet, "RBW_ERROR_FORMAT": "json"}, check=False)
+        check(f"but needs the master password for a closed entry ({field})",
+              result.returncode == 1 and result.stdout == ""
+              and json_error(result.stderr) == "reprompt_required",
+              result.stdout + result.stderr)
     check("get --list-fields lists them",
           get("Read note", "--list-fields") == "notes\npin\nsecret\nenabled\n")
-    return [note, card, login]
+    # rbw deletes a closed entry only once it is open
+    call(f"/api/ciphers/{closed}/delete", method="PUT")
+    return [note, card, login, linked_card]
 
 
 def faked_lines(rbw, quiet, seal, create):
@@ -2294,7 +2445,7 @@ class Rbw:
             )
         return result
 
-    def in_terminal(self, editor, *args, env=None):
+    def in_terminal(self, editor, *args, env=None, check=True):
         """rbw with a terminal on stdin, as a person runs it, and the given
         script as $EDITOR."""
         primary, secondary = os.openpty()
@@ -2310,7 +2461,7 @@ class Rbw:
         finally:
             os.close(secondary)
             os.close(primary)
-        if result.returncode != 0:
+        if check and result.returncode != 0:
             raise AssertionError(
                 f"rbw {' '.join(args)} failed: {result.stderr.strip()}"
             )
@@ -2343,6 +2494,23 @@ class Rbw:
 
 
 PASSED = 0
+SKIPPED = 0
+
+
+def skip(what, needs):
+    """Says that a part of the check doesn't run here, and what it needs."""
+    global SKIPPED
+    SKIPPED += 1
+    print(f"skip {what}: needs {needs}")
+
+
+def plain_http(server, what):
+    """Whether the server can be reached through the check's own servers and
+    proxies, which speak plain http; says that `what` is skipped if not."""
+    if server.startswith("http://"):
+        return True
+    skip(what, "a server over plain http")
+    return False
 
 
 def check(name, condition, detail=""):
@@ -2946,7 +3114,7 @@ class Middleman:
 
 def interrupted_login(server, password):
     """A login whose first sync fails can be finished by logging in again."""
-    if not server.startswith("http://"):
+    if not plain_http(server, "finishing an interrupted login"):
         return
     email = f"scripting-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -2969,13 +3137,115 @@ def interrupted_login(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def renewals_at_once(server, password):
+    """Commands and syncs that find the login expired renew it at the same
+    time, at a server whose refresh tokens work once: none fails, and the
+    profile stays logged in, with every entry that was added."""
+    import fcntl
+    import threading
+    import urllib.parse
+
+    if not plain_http(server, "renewing a login several times at once"):
+        return
+    email = f"scripting-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    proxy = Middleman(server)
+    rbw = Rbw(home, proxy.url, email)
+    quiet = {"RBW_NONINTERACTIVE": "1", "RBW_ERROR_FORMAT": "json"}
+    lock = threading.Lock()
+    # the server's own refresh token, the one that rbw has to know, and what
+    # came of each renewal
+    tokens = {"server": None, "rbw": None}
+    renewals = []
+
+    def hand_out(answer):
+        answer = json.loads(answer)
+        tokens["server"] = answer["refresh_token"]
+        tokens["rbw"] = answer["refresh_token"] = f"once-{secrets.token_hex(8)}"
+        return 200, json.dumps(answer).encode()
+
+    def renew(method, path, body):
+        if path != "/identity/connect/token":
+            return None
+        form = dict(urllib.parse.parse_qsl(body.decode()))
+        if form["grant_type"] != "refresh_token":
+            return None
+        with lock:
+            renewals.append(form["refresh_token"] == tokens["rbw"])
+            if not renewals[-1]:
+                return 400, b'{"error":"invalid_grant"}'
+            form["refresh_token"] = tokens["server"]
+            request = urllib.request.Request(
+                server.rstrip("/") + path, data=urllib.parse.urlencode(form).encode())
+            with urllib.request.urlopen(request) as response:
+                return hand_out(response.read())
+
+    def expire():
+        """Makes the access token one that the server refuses, under the lock
+        that rbw takes too."""
+        path, _ = local_vault(rbw)
+        with open(f"{path}.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            _, db = local_vault(rbw)
+            db["access_token"] = "expired"
+            with open(f"{path}.new", "w") as file:
+                json.dump(db, file)
+            os.rename(f"{path}.new", path)
+
+    proxy.before = renew
+    proxy.change = lambda path, body: (
+        hand_out(body) if path == "/identity/connect/token" and b"refresh_token" in body
+        else None)
+    try:
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        rounds, writers = 5, 5
+        for number in range(rounds):
+            expire()
+            procs = []
+            for writer in range(writers):
+                proc = subprocess.Popen(
+                    [os.path.join(BIN, "rbw"), "item", "create"], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env={**rbw.env, **quiet})
+                proc.stdin.write(json.dumps({
+                    "type": 2, "name": f"note {number} {writer}", "notes": "x"}))
+                proc.stdin.close()
+                proc.stdin = None
+                procs.append(proc)
+            procs += [subprocess.Popen(
+                [os.path.join(BIN, "rbw"), "sync"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env={**rbw.env, **quiet}) for _ in range(2)]
+            failed = [err for proc in procs for _, err in [proc.communicate(timeout=60)]
+                      if proc.returncode != 0]
+            if failed:
+                check("renewing a login at the same time", False, f"{failed} {renewals}")
+        rbw.run("sync", env=quiet)
+        names = {item["name"] for item in rbw.json("item", "list", env=quiet)}
+        path, db = local_vault(rbw)
+        check("commands and syncs that renew the login at once all succeed",
+              len(names) == rounds * writers and renewals == [True] * rounds
+              and db["refresh_token"] == tokens["rbw"], f"{names} {renewals}")
+        check("and leave nothing beside the local copy of the vault but its locks",
+              {name.removeprefix(os.path.basename(path))
+               for name in os.listdir(os.path.dirname(path))
+               if name.startswith(os.path.basename(path))}
+              == {"", ".lock", ".renewal.lock"},
+              str(os.listdir(os.path.dirname(path))))
+    finally:
+        rbw.run("stop-agent", check=False)
+        proxy.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def attachment_failures(server, password):
     """What a server, or whoever is between, can do to a download: nothing
     but the attachment ends up at the destination."""
     import signal
     import threading
 
-    if not server.startswith("http://"):
+    if not plain_http(server, "attachments that fail to download"):
         return
     email = f"scripting-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -3148,7 +3418,7 @@ def upload_failures(server, password):
     import signal
     import threading
 
-    if not server.startswith("http://"):
+    if not plain_http(server, "attachments that fail to upload"):
         return
     email = f"scripting-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -3457,7 +3727,7 @@ def upload_races(server, password):
     import signal
     import threading
 
-    if not server.startswith("http://"):
+    if not plain_http(server, "uploads that cross other changes"):
         return
     email = f"scripting-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -3775,7 +4045,7 @@ def planted_keys(server, email, password, user_key):
     """A server that names the key of a closed or a deleted item as that of
     an attachment, and sends the item's notes as the file: rbw would decrypt
     them without the master password."""
-    if not server.startswith("http://"):
+    if not plain_http(server, "planted attachment keys"):
         return
     call, _ = api(server, email, password)
     user_id = call("/api/accounts/profile")["id"]
@@ -3856,7 +4126,7 @@ def attached_meanwhile(server, email, password, user_key):
     import signal
     import threading
 
-    if not server.startswith("http://"):
+    if not plain_http(server, "attachments added meanwhile"):
         return
     call, _ = api(server, email, password)
     user_id = call("/api/accounts/profile")["id"]
@@ -4318,6 +4588,7 @@ def scenario(server, password):
         untrusted_local_copies(rbw, quiet, password, before, item_id)
         minted_values(rbw)
         read_commands(rbw, quiet, server, email, password)
+        scripts(rbw, quiet)
         # what an agent leaves that quits between writing the vault and
         # renaming it into place
         saved = [os.path.join(folder, name) for folder, _, files in os.walk(home)
@@ -4538,9 +4809,55 @@ def v2_signed_keys(rbw, quiet, password, user_key):
           rbw.json("status", "--json")["status"] == "unlocked")
 
 
+def v2_view_key(rbw, quiet, password, user_key, login_id, login_password):
+    """The views of sealed items that the agent hands out: what encrypts
+    their values stays in the agent, and only until it locks."""
+    _, db = local_vault(rbw)
+    entry = local_entry(db, login_id)
+    view = opened(rbw, entry)
+    value = view["data"]["Login"]["password"]
+    check("a view of a sealed item comes without a key",
+          view["key"] is None and value.startswith("2."), str(view)[:300])
+    check("and the item's key doesn't open its values",
+          not opens_with(unwrap(user_key, entry["key"]).secret, value))
+    check("the agent opens them",
+          decrypt_value(rbw, view, value).get("plaintext") == login_password)
+    rbw.run("lock")
+    rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+    answer = decrypt_value(rbw, view, value)
+    check("until it locks: later it has another key",
+          answer.get("code") == STALE
+          and opened(rbw, entry)["data"]["Login"]["password"] != value, str(answer))
+
+
+def v2_device_unlock(rbw, quiet, server, email, password, user_key):
+    """An unlock with device approval notes the account's security version
+    in the local copy, as one with the password does."""
+    rbw.run("config", "set", "device_approval_poll_interval", "1")
+    pending, answer = approving_device(server, email, password, user_key)
+    rbw.stop()
+    path, db = local_vault(rbw)
+    check("the local copy has the account's security version",
+          db.pop("security_version") == 2)
+    # as a version of rbw-ng that didn't note it leaves the copy
+    save_local_vault(path, db)
+    proc, _ = unlock_device(rbw, quiet)
+    try:
+        answer(pending()[0], True)
+        status, output = ended(proc)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    check("device approval unlocks a V2 account",
+          status == 0 and rbw.json("status", "--json")["status"] == "unlocked", output)
+    check("and notes its security version",
+          local_vault(rbw)[1].get("security_version") == 2)
+
+
 def v2_ssh_agent(rbw, deploy_id):
     """The SSH agent offers and signs with a key of a sealed item."""
     if not shutil.which("ssh-add"):
+        skip("the SSH agent with a sealed key", "ssh-add")
         return
     env = {**rbw.env, "SSH_AUTH_SOCK": os.path.join(
         rbw.env["XDG_RUNTIME_DIR"], "rbw-scripting-check", "ssh-agent-socket")}
@@ -4549,6 +4866,7 @@ def v2_ssh_agent(rbw, deploy_id):
     check("the SSH agent lists the sealed key",
           SSH_PUBLIC_KEY.split()[1] in listed.stdout, listed.stdout + listed.stderr)
     if not shutil.which("ssh-keygen"):
+        skip("signing with a sealed key", "ssh-keygen")
         return
     folder = tempfile.mkdtemp(dir=rbw.env["TMPDIR"])
     public = os.path.join(folder, "key.pub")
@@ -4740,7 +5058,9 @@ def scenario_v2(server, password):
         v2_seal_over(rbw, before, ids["Account key login"], ids["Bank"])
         untrusted_local_copies(rbw, quiet, password, before, ids["Account key login"])
 
+        v2_view_key(rbw, quiet, password, user_key, ids["Sealed login"], "sealed-password-2")
         v2_signed_keys(rbw, quiet, password, user_key)
+        v2_device_unlock(rbw, quiet, server, email, password, user_key)
     finally:
         rbw.stop()
         shutil.rmtree(home, ignore_errors=True)
@@ -5031,10 +5351,10 @@ def registering(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def approving_device(server, email, password):
+def approving_device(server, email, password, user_key=None):
     """Another device of the account, which answers requests to log in with
     a device; returns a function that lists the pending requests and one
-    that approves or denies one."""
+    that approves or denies one. `user_key` is a V2 account's key."""
     import uuid
 
     from cryptography.hazmat.primitives import hashes, serialization
@@ -5042,8 +5362,11 @@ def approving_device(server, email, password):
 
     device = str(uuid.uuid4())
     call, _ = api(server, email, password, device)
-    user_key = decrypt(*stretched_key(email, password),
-                       call("/api/accounts/profile")["key"])
+    if user_key is None:
+        user_key = decrypt(*stretched_key(email, password),
+                           call("/api/accounts/profile")["key"])
+    else:
+        user_key = user_key.encoded()
 
     def pending():
         # an answer sets the response date; until then, Vaultwarden 1.37
@@ -5182,6 +5505,37 @@ def device_approval(server, password):
               stderr)
         for request in pending():
             answer(request, False)
+
+        if plain_http(server, "device approval while the server has errors"):
+            errors = [500, 502, 503, 504]
+            answered = []
+
+            def fails(method, path, body):
+                if "/auth-requests/" not in path or len(answered) == len(errors):
+                    return None
+                answered.append(errors[len(answered)])
+                return answered[-1], b"Bad gateway"
+
+            proxy = Middleman(server)
+            try:
+                rbw.run("config", "set", "base_url", proxy.url)
+                rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+                rbw.run("lock")
+                proxy.before = fails
+                proc, _ = waits()
+                deadline = time.time() + 30
+                while proc.poll() is None and answered != errors and time.time() < deadline:
+                    time.sleep(0.1)
+                requests = pending()
+                if requests:
+                    answer(requests[0], True)
+                status, stderr = ended(proc)
+                check("unlock --device waits through errors of the server",
+                      status == 0 and answered == errors and unlocked(),
+                      f"{answered} {stderr}")
+            finally:
+                rbw.run("stop-agent", check=False)
+                proxy.stop()
     finally:
         for proc in procs:
             if proc.poll() is None:
@@ -5342,7 +5696,7 @@ def ssh_device_unlock(server, password):
     requests for a while."""
     tools = ("ssh-add", "ssh-keygen", "script")
     if not all(shutil.which(tool) for tool in tools):
-        print(f"skip SSH agent device unlock: needs {', '.join(tools)}")
+        skip("SSH agent device unlock", ", ".join(tools))
         return
     email = f"scripting-ssh-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -5693,8 +6047,7 @@ class Outage:
 def sync_errors(server, password):
     """A sync that fails, in the background or not, shows in rbw status as
     syncError until one succeeds."""
-    if not server.startswith("http://"):
-        print("skip sync errors: they need a server over plain http")
+    if not plain_http(server, "sync errors"):
         return
     email = f"scripting-outage-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -5812,7 +6165,8 @@ class Proxy:
     of the notifications without an answer."""
 
     USER = "proxy-user"
-    PASSWORD = "proxy-pass"
+    # with an @, which has to be written %40 in an address, but often isn't
+    PASSWORD = "first-half@second-half"
 
     def __init__(self, server, storage=None):
         import socketserver
@@ -5937,8 +6291,7 @@ class Proxy:
 def proxies(server, password):
     """A server that only a proxy reaches: every request goes through it, the
     notifications too, and the vault stays up to date without them."""
-    if not server.startswith("http://"):
-        print("skip proxies: they need a server over plain http")
+    if not plain_http(server, "proxies"):
         return
     email = f"scripting-proxy-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -5983,8 +6336,13 @@ def proxies(server, password):
         proxy.silent = True
         started = time.time()
         rbw.run("login", "--password-stdin", stdin=password, env=quiet)
-        note = rbw.json("item", "create", env=quiet, stdin=json.dumps({
-            "type": 2, "name": "Behind a proxy", "notes": "x"}))["id"]
+        created = rbw.run("item", "create", env=quiet, stdin=json.dumps({
+            "type": 2, "name": "Behind a proxy", "notes": "x"}))
+        note = json.loads(created.stdout)["id"]
+        check("rbw's own logs don't hold the proxy's password",
+              "TRACE" in created.stderr
+              and not any(half in created.stderr for half in proxy.PASSWORD.split("@")),
+              created.stderr)
         rbw.run("sync")
         check("login, writes and sync go through an HTTP proxy, and don't wait for "
               "notifications that it leaves unanswered",
@@ -6012,7 +6370,8 @@ def proxies(server, password):
               not proxy.token_seen)
         logs = agent_logs(home)
         check("the agent's logs hold neither the proxy's password nor a token",
-              "vault.invalid" in logs and proxy.PASSWORD not in logs
+              "vault.invalid" in logs
+              and not any(half in logs for half in proxy.PASSWORD.split("@"))
               and b64(f"{proxy.USER}:{proxy.PASSWORD}".encode()) not in logs
               and "access_token=ey" not in logs)
 
@@ -6067,14 +6426,14 @@ def private_name():
     if name != "localhost" and found and not any(
             ipaddress.ip_address(ip).is_global for ip in found):
         return name
-    print("skip names that lead to a private address: this computer's own doesn't")
+    skip("names that lead to a private address", "this computer's own to be one")
     return None
 
 
 def proxied_attachments(server, password):
     """Attachments of a server that only a proxy reaches, kept there or at
     another host, which only the proxy reaches either."""
-    if not server.startswith("http://"):
+    if not plain_http(server, "attachments through proxies"):
         return
     email = f"scripting-proxy-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -6152,7 +6511,9 @@ def proxied_attachments(server, password):
                 check("nor is one to a name that leads to a private address",
                       error["code"] == "server" and storage.asked == []
                       and f"{private}, whose name leads" in error["message"], str(error))
-                before = server_attachments(call, note_id)
+                # not the links, whose tokens differ from one second to the next
+                on_server = lambda: [a["id"] for a in server_attachments(call, note_id)]
+                before = on_server()
 
                 def to_private(path, body):
                     given = to_storage(path, body)
@@ -6164,7 +6525,7 @@ def proxied_attachments(server, password):
                 check("nor is a file sent to one, and nothing is left attached",
                       error["code"] == "server" and storage.asked == []
                       and f"{private}, whose name leads" in error["message"]
-                      and server_attachments(call, note_id) == before,
+                      and on_server() == before,
                       str(error))
 
             for host, there in ((b"vault.invalid", front), (b"files.invalid", storage)):
@@ -6220,7 +6581,7 @@ def client_certificate(folder):
 def redirects(server, password):
     """The server redirects: what is only for it, the extra headers and the
     client certificate, goes to no other one."""
-    if not server.startswith("http://"):
+    if not plain_http(server, "redirects"):
         return
     email = f"scripting-redirect-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -6334,6 +6695,11 @@ def cold_start(server):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def summary():
+    skipped = f", {SKIPPED} parts skipped (see above)" if SKIPPED else ""
+    return f"{PASSED} checks passed{skipped}"
+
+
 def main():
     global BIN
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -6360,10 +6726,11 @@ def main():
     try:
         if args.mail:
             emailed_two_step(args.server, args.password, Mail(args.mail))
-            print(f"{PASSED} checks passed")
+            print(summary())
             return
         scenario(args.server, args.password)
         interrupted_login(args.server, args.password)
+        renewals_at_once(args.server, args.password)
         attachment_failures(args.server, args.password)
         upload_failures(args.server, args.password)
         upload_races(args.server, args.password)
@@ -6386,7 +6753,7 @@ def main():
     except AssertionError as e:
         print(f"FAIL {e}")
         sys.exit(1)
-    print(f"{PASSED} checks passed")
+    print(summary())
 
 
 if __name__ == "__main__":

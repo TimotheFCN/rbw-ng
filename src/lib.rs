@@ -7,6 +7,7 @@ pub mod cipherstring;
 pub mod config;
 pub mod cose;
 pub mod db;
+pub mod db_file;
 pub mod device_approval;
 pub mod dirs;
 pub mod edit;

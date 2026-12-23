@@ -254,9 +254,8 @@ pub fn one_line(text: &str) -> String {
         if !line.is_empty() {
             line.push(' ');
         }
-        let word: String = word
-            .chars()
-            .map(|c| if crate::text::acts_on(c) { '?' } else { c })
+        let word: String = crate::text::marked(word)
+            .map(|(c, acted_on)| if acted_on { '?' } else { c })
             .collect();
         line.push_str(&without_secrets(&word));
     }
@@ -272,11 +271,13 @@ fn cut(text: &str) -> String {
 
 // A server can quote the value it refuses, such as "The value '2.kD8...' is
 // not valid". Tokens, keys, password hashes and encrypted values are all long
-// runs of the characters of base64, base64url or hex, with a digit among
-// them unlike long words; the shortest is an API key's secret, of 30
-// characters. The / of base64 is that of paths too, so what is long only with
-// it counts when it also has both cases. The id of an entry or the like looks
-// the same but isn't secret.
+// runs of the characters of base64, base64url or hex, the shortest an API
+// key's secret, of 30 characters. Unlike long words, nearly all have a digit
+// among them, and the others (1 in 200 of those API keys) have capitals side
+// by side among small letters, as words written together only do for an
+// abbreviation. The / of base64 is that of paths too, so what is long only
+// with it counts when it has a digit and both cases. The id of an entry or
+// the like looks the same but isn't secret.
 fn without_secrets(word: &str) -> String {
     const SHORTEST: usize = 30;
     // % as in %2B, for a + in an address
@@ -286,15 +287,24 @@ fn without_secrets(word: &str) -> String {
     };
     let is_id =
         |part: &str| part.len() == 36 && uuid::Uuid::parse_str(part).is_ok();
-    let long = |text: &str| {
-        text.len() >= SHORTEST && text.contains(|c: char| c.is_ascii_digit())
+    let has_digit = |text: &str| text.contains(|c: char| c.is_ascii_digit());
+    let random = |text: &str| {
+        has_digit(text)
+            || text.contains(|c: char| c.is_ascii_lowercase())
+                && text
+                    .as_bytes()
+                    .windows(2)
+                    .any(|pair| pair.iter().all(u8::is_ascii_uppercase))
     };
     let secret = |run: &str| {
         let parts: Vec<&str> =
             run.split(['/', '=']).filter(|part| !is_id(part)).collect();
         let all = parts.concat();
-        parts.iter().any(|part| long(part))
-            || long(&all)
+        parts
+            .iter()
+            .any(|part| part.len() >= SHORTEST && random(part))
+            || all.len() >= SHORTEST
+                && has_digit(&all)
                 && all.contains(|c: char| c.is_ascii_uppercase())
                 && all.contains(|c: char| c.is_ascii_lowercase())
     };
@@ -442,6 +452,8 @@ mod tests {
             "2.kD8zXm3v1mKb0Z0k0w9uGg==|dGVzdA==|q83vASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4k=",
             "6mPzHkHj3qA5yG8nq5bJ0S1nI4M8d7Zf1nJb0m2dY3E=",
             "Qm4XJkdTrLwYbHcNfPzVgSaKeRuDtM",
+            // one without a digit
+            "QmhXJkdTrLwYbHcNfPzVgSaKeRuDtM",
             // a key of base64 with a / in it
             "q83vASNFZ4mr/e8BI0VniavN7wEj/WeJq83vASNFZ4k=",
             // a password hash as in an address
@@ -469,6 +481,9 @@ mod tests {
             "See https://github.com/dani-garcia/vaultwarden/wiki/Enabling-HTTPS",
             "See https://github.com/dani-garcia/vaultwarden/issues/12345",
             "The MasterPasswordAuthenticationHash field is required.",
+            "ORGANIZATION_USER_RESET_PASSWORD_ENROLLMENT isn't allowed",
+            "OrganizationUserResetPasswordEnrollmentRequest isn't valid",
+            "See /help/article/About-Organizations/Reset-Password-Enrollment",
             "/api/ciphers/3fa85f64-5717-4562-b3fc-2c963f66afa6 is gone",
             "No cipher with id=3fa85f64-5717-4562-b3fc-2c963f66afa6",
         ] {

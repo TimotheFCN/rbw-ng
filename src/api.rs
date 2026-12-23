@@ -2436,6 +2436,7 @@ impl Client {
             .connect_timeout(CONNECT_TIMEOUT)
             // a server that stops answering, but not a large vault on a
             // slow link, which a limit on the whole request would cut off
+            // (json.rs has one that grows with what came)
             .read_timeout(READ_TIMEOUT);
         if let Some(client_cert_path) = self.client_cert_path.as_ref() {
             let mut buf = Vec::new();
@@ -2568,7 +2569,10 @@ impl Client {
         // a web page instead of JSON: some other site
         let prelogin_res: PreloginRes =
             res.json_with_path().await.map_err(|error| match error {
-                Error::AnswerTooLarge { .. } => error,
+                // the last one when the connection failed on the way
+                Error::AnswerTooLarge { .. }
+                | Error::AnswerTooSlow
+                | Error::Reqwest { .. } => error,
                 _ => Error::WrongServer,
             })?;
         Ok((
@@ -5480,6 +5484,56 @@ mod tests {
             answer(&mut stream);
         });
         url
+    }
+
+    // A connection that ends in the middle of an answer says nothing about
+    // whose server it is, nor that the answer was a wrong one.
+    #[test]
+    fn an_answer_cut_off_is_a_network_error() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for answer in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"kdf\":",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+             7\r\n{\"kdf\":",
+        ] {
+            let client = || {
+                let url = raw_server(move |stream| {
+                    use std::io::Write as _;
+
+                    stream.write_all(answer.as_bytes()).unwrap();
+                });
+                Client::new(
+                    &url,
+                    &url,
+                    &url,
+                    None,
+                    axum::http::HeaderMap::new(),
+                )
+            };
+            let errors = [
+                runtime.block_on(client().prelogin("a@b.c")).unwrap_err(),
+                runtime
+                    .block_on(client().exchange_refresh_token_async("old"))
+                    .unwrap_err(),
+                client().exchange_refresh_token("old").unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(
+                    crate::error::code(&anyhow::Error::new(error)),
+                    crate::protocol::ErrorCode::Network
+                );
+            }
+            let polled = runtime.block_on(async {
+                let client =
+                    client().device_approval_client("device").await.unwrap();
+                let request = crate::device_approval::Request::new().unwrap();
+                client.poll(&request, uuid::Uuid::new_v4()).await.err()
+            });
+            assert_eq!(
+                crate::error::code(&polled.unwrap()),
+                crate::protocol::ErrorCode::Network
+            );
+        }
     }
 
     const ATTACH_TO: AttachTo = AttachTo {

@@ -236,6 +236,9 @@ pub struct SyncFlight {
     started: std::sync::atomic::AtomicU64,
     // the number of the last one that succeeded
     succeeded: std::sync::atomic::AtomicU64,
+    // the syncs started when the queued one was last asked for, if one is
+    // queued (see queue)
+    queued: std::sync::Mutex<Option<u64>>,
 }
 
 impl SyncFlight {
@@ -246,7 +249,49 @@ impl SyncFlight {
         use std::sync::atomic::Ordering;
 
         let asked = self.started.load(Ordering::SeqCst);
-        let _running = self.running.lock().await;
+        let running = self.running.lock().await;
+        self.run_since(running, asked, sync).await
+    }
+
+    // Queues a sync that nobody waits for the end of. One queued sync answers
+    // all that ask before it starts, so when there is one already, returns
+    // false; otherwise true, and the caller has to run it with run_queued, in
+    // a task that isn't aborted, or none can be queued again.
+    #[must_use]
+    pub fn queue(&self) -> bool {
+        use std::sync::atomic::Ordering;
+
+        // asked anew: a sync that started since may miss this change
+        self.queued
+            .lock()
+            .unwrap()
+            .replace(self.started.load(Ordering::SeqCst))
+            .is_none()
+    }
+
+    pub async fn run_queued<F>(&self, sync: F) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        let running = self.running.lock().await;
+        let asked = self.queued.lock().unwrap().take();
+        let Some(asked) = asked else {
+            return Ok(());
+        };
+        self.run_since(running, asked, sync).await
+    }
+
+    async fn run_since<F>(
+        &self,
+        _running: tokio::sync::MutexGuard<'_, ()>,
+        asked: u64,
+        sync: F,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        use std::sync::atomic::Ordering;
+
         if self.succeeded.load(Ordering::SeqCst) > asked {
             return Ok(());
         }
@@ -642,6 +687,80 @@ mod test {
             .await
             .is_err());
         flight.run(async { Ok(()) }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn syncs_nobody_waits_for_queue_only_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let flight = std::sync::Arc::new(SyncFlight::default());
+        let runs = std::sync::Arc::new(AtomicU32::new(0));
+        // a sync that counts itself and goes on until released
+        let held = |queued: bool| {
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let (flight, runs) = (flight.clone(), runs.clone());
+            let task = tokio::spawn(async move {
+                let sync = async {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    released.await.unwrap();
+                    Ok(())
+                };
+                if queued {
+                    flight.run_queued(sync).await
+                } else {
+                    flight.run(sync).await
+                }
+            });
+            (release, task)
+        };
+        let reached = |count| {
+            let runs = runs.clone();
+            async move {
+                while runs.load(Ordering::SeqCst) < count {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+
+        let (release_first, first) = held(false);
+        reached(1).await;
+        // someone waits for a second one, before what is queued
+        let (release_second, second) = held(false);
+        tokio::task::yield_now().await;
+        assert!(flight.queue());
+        let (release_queued, queued) = held(true);
+        tokio::task::yield_now().await;
+        for _ in 0..1000 {
+            assert!(!flight.queue());
+        }
+        release_first.send(()).unwrap();
+        reached(2).await;
+        // asked once the second one runs, which may miss the change: the
+        // queued one doesn't take its result
+        assert!(!flight.queue());
+        release_second.send(()).unwrap();
+        reached(3).await;
+        // it started, so the next notification needs another
+        assert!(flight.queue());
+        release_queued.send(()).unwrap();
+        for task in [first, second, queued] {
+            task.await.unwrap().unwrap();
+        }
+        flight
+            .run_queued(async {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+        // also after one that failed
+        assert!(flight.queue());
+        assert!(flight
+            .run_queued(async { Err(anyhow::anyhow!("offline")) })
+            .await
+            .is_err());
+        assert!(flight.queue());
     }
 
     #[test]

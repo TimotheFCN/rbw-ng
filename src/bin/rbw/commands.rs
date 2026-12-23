@@ -603,15 +603,16 @@ impl DecryptedCipher {
         }
         // display_field prints the first custom field whose name holds
         // `field`; one whose name didn't decrypt before it may be that one
-        let found = self.fields.iter().position(|f| {
-            f.name
-                .as_ref()
-                .is_some_and(|name| name.to_lowercase().contains(&field))
-        });
+        let found = self.find_custom_field(&field);
         let before = found.unwrap_or(self.fields.len());
+        // and the value that a linked one shows
+        let linked = found
+            .and_then(|i| self.fields[i].links_to())
+            .map_or_else(Vec::new, linked_fields);
         self.require(desc, |value| match value {
             EntryValue::CustomName(i) => *i < before,
             EntryValue::Custom(i, _) => Some(*i) == found,
+            EntryValue::Field(f) => linked.contains(f),
             _ => false,
         })
     }
@@ -778,16 +779,7 @@ impl DecryptedCipher {
                 Ok(Field::Password) => {
                     self.display_short(desc, out);
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
             DecryptedData::Card {
                 cardholder_name,
@@ -835,16 +827,7 @@ impl DecryptedCipher {
                         out.value(notes);
                     }
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
             DecryptedData::Identity {
                 address1,
@@ -930,31 +913,13 @@ impl DecryptedCipher {
                         out.value(notes);
                     }
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
             DecryptedData::SecureNote => match field.parse() {
                 Ok(Field::Notes) => {
                     self.display_short(desc, out);
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
             DecryptedData::SshKey {
                 fingerprint,
@@ -979,17 +944,129 @@ impl DecryptedCipher {
                         out.value(notes);
                     }
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                out.line(f.value.as_deref().unwrap_or(""));
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(desc, field, out),
             },
+        }
+    }
+
+    // The first custom field whose name holds `field`, which is in lower
+    // case. A linked field shows the value of the entry it links to.
+    fn display_custom_field(
+        &self,
+        desc: &str,
+        field: &str,
+        out: &mut Output,
+    ) {
+        let Some(found) = self.find_custom_field(field) else {
+            return;
+        };
+        let found = &self.fields[found];
+        let Some(linked) = found.links_to() else {
+            out.line(found.value.as_deref().unwrap_or(""));
+            return;
+        };
+        if linked == rbw::api::LinkedIdType::IdentityCompany {
+            crate::text::warn(format_args!(
+                "'{}' of '{}' is linked to the company, which rbw doesn't \
+                 read",
+                in_error(found.name.as_deref().unwrap_or(field)),
+                in_error(desc)
+            ));
+        }
+        let value = self.linked_value(linked).unwrap_or_default();
+        // the only one that may span lines
+        if linked == rbw::api::LinkedIdType::LoginPassword {
+            out.value(&value);
+        } else {
+            out.line(&value);
+        }
+    }
+
+    fn find_custom_field(&self, field: &str) -> Option<usize> {
+        self.fields.iter().position(|f| {
+            f.name
+                .as_ref()
+                .is_some_and(|name| name.to_lowercase().contains(field))
+        })
+    }
+
+    // The value of the entry that a linked field shows, None if the entry
+    // has none, as after a change of its type.
+    fn linked_value(&self, id: rbw::api::LinkedIdType) -> Option<String> {
+        use rbw::api::LinkedIdType as L;
+
+        match &self.data {
+            DecryptedData::Login {
+                username, password, ..
+            } => match id {
+                L::LoginUsername => username.clone(),
+                L::LoginPassword => password.clone(),
+                _ => None,
+            },
+            DecryptedData::Card {
+                cardholder_name,
+                number,
+                brand,
+                exp_month,
+                exp_year,
+                code,
+            } => match id {
+                L::CardCardholderName => cardholder_name.clone(),
+                L::CardExpMonth => exp_month.clone(),
+                L::CardExpYear => exp_year.clone(),
+                L::CardCode => code.clone(),
+                L::CardBrand => brand.clone(),
+                L::CardNumber => number.clone(),
+                _ => None,
+            },
+            DecryptedData::Identity {
+                title,
+                first_name,
+                middle_name,
+                last_name,
+                address1,
+                address2,
+                address3,
+                city,
+                state,
+                postal_code,
+                country,
+                phone,
+                email,
+                ssn,
+                license_number,
+                passport_number,
+                username,
+            } => match id {
+                L::IdentityTitle => title.clone(),
+                L::IdentityFirstName => first_name.clone(),
+                L::IdentityMiddleName => middle_name.clone(),
+                L::IdentityLastName => last_name.clone(),
+                L::IdentityFullName => {
+                    let names: Vec<_> =
+                        [title, first_name, middle_name, last_name]
+                            .into_iter()
+                            .flatten()
+                            .map(String::as_str)
+                            .collect();
+                    (!names.is_empty()).then(|| names.join(" "))
+                }
+                L::IdentityAddress1 => address1.clone(),
+                L::IdentityAddress2 => address2.clone(),
+                L::IdentityAddress3 => address3.clone(),
+                L::IdentityCity => city.clone(),
+                L::IdentityState => state.clone(),
+                L::IdentityPostalCode => postal_code.clone(),
+                L::IdentityCountry => country.clone(),
+                L::IdentityPhone => phone.clone(),
+                L::IdentityEmail => email.clone(),
+                L::IdentitySsn => ssn.clone(),
+                L::IdentityUsername => username.clone(),
+                L::IdentityPassportNumber => passport_number.clone(),
+                L::IdentityLicenseNumber => license_number.clone(),
+                _ => None,
+            },
+            DecryptedData::SecureNote | DecryptedData::SshKey { .. } => None,
         }
     }
 
@@ -1509,9 +1586,17 @@ struct DecryptedField {
     value: Option<String>,
     #[serde(serialize_with = "serialize_field_type", rename = "type")]
     ty: Option<rbw::api::FieldType>,
-    // the value of the entry that a linked field shows
-    #[serde(skip)]
+    // the value of the entry that a linked field shows, as Bitwarden's
+    // number for it
     linked_id: Option<rbw::api::LinkedIdType>,
+}
+
+impl DecryptedField {
+    // What a linked field shows. Other fields show their own value.
+    fn links_to(&self) -> Option<rbw::api::LinkedIdType> {
+        self.linked_id
+            .filter(|_| self.ty == Some(rbw::api::FieldType::Linked))
+    }
 }
 
 // What a linked field shows, by the name `rbw get --field` gives it where
@@ -1545,6 +1630,40 @@ fn linked_name(id: rbw::api::LinkedIdType) -> &'static str {
         L::IdentityFirstName => "first_name",
         L::IdentityLastName => "last_name",
         L::IdentityFullName => "name",
+    }
+}
+
+// The values that make up what a linked field shows.
+fn linked_fields(id: rbw::api::LinkedIdType) -> Vec<Field> {
+    use rbw::api::LinkedIdType as L;
+    match id {
+        L::LoginUsername | L::IdentityUsername => vec![Field::Username],
+        L::LoginPassword => vec![Field::Password],
+        L::CardCardholderName => vec![Field::Cardholder],
+        L::CardExpMonth => vec![Field::ExpMonth],
+        L::CardExpYear => vec![Field::ExpYear],
+        L::CardCode => vec![Field::Cvv],
+        L::CardBrand => vec![Field::Brand],
+        L::CardNumber => vec![Field::CardNumber],
+        L::IdentityTitle => vec![Field::Title],
+        L::IdentityFirstName => vec![Field::FirstName],
+        L::IdentityMiddleName => vec![Field::MiddleName],
+        L::IdentityLastName => vec![Field::LastName],
+        L::IdentityFullName => IDENTITY_NAME.to_vec(),
+        L::IdentityAddress1 => vec![Field::Address1],
+        L::IdentityAddress2 => vec![Field::Address2],
+        L::IdentityAddress3 => vec![Field::Address3],
+        L::IdentityCity => vec![Field::City],
+        L::IdentityState => vec![Field::State],
+        L::IdentityPostalCode => vec![Field::PostalCode],
+        L::IdentityCountry => vec![Field::Country],
+        L::IdentityPhone => vec![Field::Phone],
+        L::IdentityEmail => vec![Field::Email],
+        L::IdentitySsn => vec![Field::Ssn],
+        L::IdentityPassportNumber => vec![Field::Passport],
+        L::IdentityLicenseNumber => vec![Field::License],
+        // not among the values rbw reads
+        L::IdentityCompany => vec![],
     }
 }
 
@@ -2288,29 +2407,13 @@ pub fn add(
 ) -> anyhow::Result<()> {
     check_new_field_names(fields.iter().map(|(name, _, _)| name.as_str()))?;
 
-    unlock()?;
-
-    let mut db = load_db()?;
-    // the folder is found among those the agent synced, whose names it
-    // decrypts without asking for the master password again
-    if db.user_id.is_none() || folder.is_some() {
-        crate::actions::sync()
-            .context("failed to sync before adding entry")?;
-        db = load_db()?;
-    }
-    let user_id = user_id(&db)?.to_string();
-    // unwrap is safe here because the call to unlock above is guaranteed to
-    // populate these or error
-    let mut access_token = db.access_token.as_ref().unwrap().clone();
-    let mut refresh_token = db.refresh_token.as_ref().unwrap().clone();
+    let db = load_db_to_add(folder, "failed to sync before adding entry")?;
 
     // before the editor opens, so that what the person types isn't lost
+    let user_id = user_id(&db)?;
     let target = org
         .map(|org| new_entry_target(&db, org, collections))
         .transpose()?;
-    // the values of an entry in an organization are encrypted with the
-    // organization's key
-    let org_id = target.as_ref().map(|target| target.org_id.as_str());
 
     let (password, notes) = if secure_note {
         let contents = rbw::edit::edit("", HELP_NOTES)?;
@@ -2323,100 +2426,168 @@ pub fn add(
         parse_editor(&without_help(&contents, HELP_PW))
     };
 
-    // encrypted once the editor is closed, right before the agent seals
-    // them, which it does without asking only for a while
-    let name = crate::actions::encrypt(name, None, org_id)?;
-    let username = username
-        .map(|username| crate::actions::encrypt(username, None, org_id))
-        .transpose()?;
-    let password = password
-        .map(|password| crate::actions::encrypt(&password, None, org_id))
-        .transpose()?;
-    let notes = notes
-        .map(|notes| crate::actions::encrypt(&notes, None, org_id))
-        .transpose()?;
-    let uris: Vec<_> = uris
-        .iter()
-        .map(|(uri, match_type)| encrypt_uri(uri, *match_type, None, org_id))
-        .collect::<anyhow::Result<_>>()?;
+    NewEntry {
+        name,
+        username,
+        password: password.as_deref(),
+        notes: notes.as_deref(),
+        uris,
+        fields,
+        folder,
+        secure_note,
+        run_again: "run the command again to add it",
+    }
+    .add(&db, user_id, target.as_ref(), || ())
+}
 
-    let fields: Vec<_> = fields
-        .iter()
-        .map(|(field_name, value, ty)| {
-            Ok(rbw::db::Field {
-                ty: Some(*ty),
-                name: Some(crate::actions::encrypt(
-                    field_name, None, org_id,
-                )?),
-                // the official clients store an empty value as null
-                value: if value.is_empty() {
-                    None
-                } else {
-                    Some(crate::actions::encrypt(value, None, org_id)?)
-                },
-                linked_id: None,
+// The local copy of the vault, for a command that adds an entry to it.
+fn load_db_to_add(
+    folder: Option<&str>,
+    sync_failed: &'static str,
+) -> anyhow::Result<rbw::db::Db> {
+    unlock()?;
+
+    let db = load_db()?;
+    // the folder is found among those the agent synced, whose names it
+    // decrypts without asking for the master password again
+    if db.user_id.is_none() || folder.is_some() {
+        crate::actions::sync().context(sync_failed)?;
+        return load_db();
+    }
+    Ok(db)
+}
+
+// An entry to add, in plaintext.
+struct NewEntry<'a> {
+    name: &'a str,
+    username: Option<&'a str>,
+    password: Option<&'a str>,
+    notes: Option<&'a str>,
+    uris: &'a [(String, Option<rbw::api::UriMatchType>)],
+    fields: &'a [(String, String, rbw::api::FieldType)],
+    folder: Option<&'a str>,
+    // or a login
+    secure_note: bool,
+    // what to do when the folder was created but the entry wasn't sent
+    run_again: &'a str,
+}
+
+impl NewEntry<'_> {
+    // Encrypts the entry and sends it to the server, creating its folder if
+    // there is none of that name. `on_server` runs once the server has it,
+    // even if a later step fails.
+    fn add(
+        &self,
+        db: &rbw::db::Db,
+        user_id: &str,
+        target: Option<&rbw::api::InOrganization>,
+        on_server: impl FnOnce(),
+    ) -> anyhow::Result<()> {
+        // unwrap is safe here because the call to unlock in load_db_to_add
+        // is guaranteed to populate these or error
+        let mut access_token = db.access_token.as_ref().unwrap().clone();
+        let mut refresh_token = db.refresh_token.as_ref().unwrap().clone();
+
+        // the values of an entry in an organization are encrypted with the
+        // organization's key
+        let org_id = target.map(|target| target.org_id.as_str());
+        let encrypt =
+            |value: &str| crate::actions::encrypt(value, None, org_id);
+
+        // encrypted once the editor is closed, right before the agent seals
+        // them, which it does without asking only for a while
+        let name = encrypt(self.name)?;
+        let username = self.username.map(encrypt).transpose()?;
+        let password = self.password.map(encrypt).transpose()?;
+        let notes = self.notes.map(encrypt).transpose()?;
+        let uris: Vec<_> = self
+            .uris
+            .iter()
+            .map(|(uri, match_type)| {
+                encrypt_uri(uri, *match_type, None, org_id)
             })
-        })
-        .collect::<anyhow::Result<_>>()?;
+            .collect::<anyhow::Result<_>>()?;
+        let fields: Vec<_> = self
+            .fields
+            .iter()
+            .map(|(field_name, value, ty)| {
+                Ok(rbw::db::Field {
+                    ty: Some(*ty),
+                    name: Some(encrypt(field_name)?),
+                    // the official clients store an empty value as null
+                    value: if value.is_empty() {
+                        None
+                    } else {
+                        Some(encrypt(value)?)
+                    },
+                    linked_id: None,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
 
-    let mut folder_id = None;
-    if let Some(folder_name) = folder {
-        let folders = decrypt_folder_names(&db.folders)?;
+        let mut folder_id = None;
+        if let Some(folder_name) = self.folder {
+            let folders = decrypt_folder_names(&db.folders)?;
 
-        for (id, name) in folders {
-            if name == folder_name {
-                folder_id = Some(id);
+            for (id, name) in folders {
+                if name == folder_name {
+                    folder_id = Some(id);
+                }
+            }
+            if folder_id.is_none() {
+                folder_id = Some(create_folder_for_entry(
+                    &mut access_token,
+                    &mut refresh_token,
+                    folder_name,
+                    self.run_again,
+                )?);
             }
         }
-        if folder_id.is_none() {
-            folder_id = Some(create_folder_for_entry(
-                &mut access_token,
-                &mut refresh_token,
-                folder_name,
-                "run the command again to add it",
-            )?);
-        }
-    }
 
-    let data = if secure_note {
-        rbw::db::EntryData::SecureNote
-    } else {
-        rbw::db::EntryData::Login {
-            username,
-            password,
-            uris,
-            totp: None,
-        }
-    };
+        let data = if self.secure_note {
+            rbw::db::EntryData::SecureNote
+        } else {
+            rbw::db::EntryData::Login {
+                username,
+                password,
+                uris,
+                totp: None,
+            }
+        };
 
-    let sealed = seal_entry(
-        &db,
-        new_entry(
+        let sealed = seal_entry(
+            db,
+            new_entry(
+                &name,
+                &data,
+                &fields,
+                notes.as_deref(),
+                folder_id.as_deref(),
+                false,
+                target,
+            ),
+        )?;
+        let written = rbw::actions::add(
+            &access_token,
+            &refresh_token,
+            user_id,
             &name,
             &data,
             &fields,
             notes.as_deref(),
             folder_id.as_deref(),
             false,
-            target.as_ref(),
-        ),
-    )?;
-    let written = rbw::actions::add(
-        &access_token,
-        &refresh_token,
-        &user_id,
-        &name,
-        &data,
-        &fields,
-        notes.as_deref(),
-        folder_id.as_deref(),
-        false,
-        target.as_ref(),
-        sealed.as_ref(),
-    )?;
-    after_server_write(written, |_| Ok(()))?;
-
-    Ok(())
+            target,
+            sealed.as_ref(),
+        );
+        if matches!(
+            written,
+            Ok(_) | Err(rbw::error::Error::ResponseAfterWrite { .. })
+        ) {
+            on_server();
+        }
+        after_server_write(written?, |_| Ok(()))
+    }
 }
 
 // The organization and collections that --org and --collection name for a
@@ -2485,97 +2656,29 @@ pub fn generate(
     let password = rbw::pwgen::pwgen(options)?;
 
     if let Some(name) = name {
-        unlock()?;
-
-        let mut db = load_db()?;
-        // the folder is found among those the agent synced, whose names it
-        // decrypts without asking for the master password again
-        if db.user_id.is_none() || folder.is_some() {
-            crate::actions::sync()
-                .context("failed to sync before generating a passphrase")?;
-            db = load_db()?;
-        }
-        let user_id = user_id(&db)?.to_string();
+        let db = load_db_to_add(
+            folder,
+            "failed to sync before generating a passphrase",
+        )?;
         let target = org
             .map(|org| new_entry_target(&db, org, collections))
             .transpose()?;
-        // unwrap is safe here because the call to unlock above is guaranteed
-        // to populate these or error
-        let mut access_token = db.access_token.as_ref().unwrap().clone();
-        let mut refresh_token = db.refresh_token.as_ref().unwrap().clone();
-
-        let org_id = target.as_ref().map(|target| target.org_id.as_str());
-        let name = crate::actions::encrypt(name, None, org_id)?;
-        let username = username
-            .map(|username| crate::actions::encrypt(username, None, org_id))
-            .transpose()?;
-        let encrypted = crate::actions::encrypt(&password, None, org_id)?;
-        let uris: Vec<_> = uris
-            .iter()
-            .map(|(uri, match_type)| {
-                encrypt_uri(uri, *match_type, None, org_id)
-            })
-            .collect::<anyhow::Result<_>>()?;
-
-        let mut folder_id = None;
-        if let Some(folder_name) = folder {
-            let folders = decrypt_folder_names(&db.folders)?;
-
-            for (id, name) in folders {
-                if name == folder_name {
-                    folder_id = Some(id);
-                }
-            }
-            if folder_id.is_none() {
-                folder_id = Some(create_folder_for_entry(
-                    &mut access_token,
-                    &mut refresh_token,
-                    folder_name,
-                    "run the command again to generate and add it",
-                )?);
-            }
-        }
-
-        let data = rbw::db::EntryData::Login {
+        NewEntry {
+            name,
             username,
-            password: Some(encrypted),
+            password: Some(&password),
+            notes: None,
             uris,
-            totp: None,
-        };
-        let sealed = seal_entry(
-            &db,
-            new_entry(
-                &name,
-                &data,
-                &[],
-                None,
-                folder_id.as_deref(),
-                false,
-                target.as_ref(),
-            ),
-        )?;
-        let written = rbw::actions::add(
-            &access_token,
-            &refresh_token,
-            &user_id,
-            &name,
-            &data,
-            &[],
-            None,
-            folder_id.as_deref(),
-            false,
-            target.as_ref(),
-            sealed.as_ref(),
-        );
+            fields: &[],
+            folder,
+            secure_note: false,
+            run_again: "run the command again to generate and add it",
+        }
         // shown once the server has it, so that a password that wasn't
         // saved isn't used
-        if matches!(
-            written,
-            Ok(_) | Err(rbw::error::Error::ResponseAfterWrite { .. })
-        ) {
+        .add(&db, user_id(&db)?, target.as_ref(), || {
             println!("{password}");
-        }
-        after_server_write(written?, |_| Ok(()))?;
+        })?;
     } else {
         println!("{password}");
     }
@@ -3083,12 +3186,25 @@ fn check_piped_edit(
 }
 
 // The text `rbw edit` shows for a login or a secure note, before its help
-// text, and that help text.
+// text, and that help text. None is shown for a password of several lines:
+// its first line would be taken for the password and the others for notes,
+// so changing one of the two would damage it. Line breaks at its end only
+// show as blank lines, and it keeps them unless the password is changed.
 fn edit_template(
     decrypted: &DecryptedCipher,
 ) -> anyhow::Result<(String, &'static str)> {
     match &decrypted.data {
         DecryptedData::Login { password, .. } => {
+            if password
+                .as_deref()
+                .is_some_and(|password| parse_editor(password).1.is_some())
+            {
+                anyhow::bail!(
+                    "the entry's password has several lines, which can't be \
+                     told from the notes here; edit one at a time, with \
+                     --field password or --field notes"
+                );
+            }
             let mut contents =
                 format!("{}\n", password.as_deref().unwrap_or(""));
             if let Some(notes) = decrypted.notes.clone() {
@@ -3337,7 +3453,7 @@ fn read_field_value(
     if std::io::stdin().is_terminal() {
         let contents =
             rbw::edit::edit(&format!("{}\n", current.unwrap_or("")), help)?;
-        let value = parse_field_value(&contents, help);
+        let value = field_from_editor(current, &contents, help);
         Ok((value.clone(), Some(Typed::Field(value))))
     } else {
         // taken verbatim on purpose, not run through the editor parser
@@ -3353,6 +3469,23 @@ fn read_field_value(
             );
         }
         Ok((parse_piped_field_value(&input), None))
+    }
+}
+
+// The value that an editor saved, or the current one if it was saved as the
+// editor showed it: parsing drops the line breaks at its end and turns the
+// ones of Windows into plain ones, which must not count as an edit.
+fn field_from_editor(
+    current: Option<&str>,
+    contents: &str,
+    help: &str,
+) -> Option<String> {
+    let value = parse_field_value(contents, help);
+    let shown = current.and_then(|value| parse_field_value(value, help));
+    if value == shown {
+        current.map(str::to_string)
+    } else {
+        value
     }
 }
 
@@ -3827,6 +3960,9 @@ pub fn purge(all: bool) -> anyhow::Result<()> {
     if all {
         errors.extend(crate::service::uninstall_if_installed().err());
         errors.extend(stop_agent().err());
+        // before its folder, whose removal another process could cross. What
+        // keeps the vault from being removed also keeps its folder.
+        let _ = remove_db();
         for dir in rbw::dirs::profile_dirs() {
             remove_folder(&dir, &mut errors);
         }
@@ -5985,8 +6121,14 @@ fn remove_db() -> anyhow::Result<()> {
     config.email.as_ref().map_or_else(
         || Err(anyhow::anyhow!("failed to find email address in config")),
         |email| {
-            rbw::db::Db::remove(&config.server_name(), email)
-                .map_err(anyhow::Error::new)
+            // Held, or a process that saves tokens it refreshed could put
+            // back what it read before
+            rbw::db_file::Held::wait(rbw::dirs::db_file(
+                &config.server_name(),
+                email,
+            ))
+            .remove()
+            .map_err(anyhow::Error::new)
         },
     )
 }
@@ -6416,8 +6558,13 @@ mod test {
         // the field's keys are as before
         assert_eq!(
             json["fields"][0],
-            serde_json::json!({"name": "pin", "value": "1234", "type": "text"})
+            serde_json::json!({
+                "name": "pin", "value": "1234", "type": "text",
+                "linked_id": null,
+            })
         );
+        // and a linked one has what it links to
+        assert_eq!(json["fields"][5]["linked_id"], 101);
     }
 
     #[test]
@@ -6440,6 +6587,100 @@ mod test {
                 &mut Output::new(&mut out, false, false),
             );
             assert_eq!(String::from_utf8(out).unwrap(), printed, "{field}");
+        }
+    }
+
+    fn field_of(cipher: &DecryptedCipher, field: &str) -> String {
+        let mut out = vec![];
+        cipher.display_field(
+            "entry",
+            field,
+            &mut Output::new(&mut out, false, false),
+        );
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn get_field_of_a_linked_field_prints_what_it_links_to() {
+        use rbw::api::LinkedIdType as L;
+
+        let linked =
+            |id| custom_field("alias", None, rbw::api::FieldType::Linked, id);
+        let login = DecryptedCipher {
+            fields: every_kind_of_field(),
+            ..shared_login("pass\nword")
+        };
+        assert_eq!(field_of(&login, "login"), "pass\nword\n");
+        // only a linked field shows another value
+        let text = DecryptedCipher {
+            fields: vec![custom_field(
+                "alias",
+                Some("own"),
+                rbw::api::FieldType::Text,
+                Some(L::LoginPassword),
+            )],
+            ..login.clone()
+        };
+        assert_eq!(field_of(&text, "alias"), "own\n");
+
+        let identity = DecryptedData::Identity {
+            title: Some("Mx".to_string()),
+            first_name: Some("Alex".to_string()),
+            middle_name: None,
+            last_name: Some("Martin".to_string()),
+            address1: None,
+            address2: None,
+            address3: None,
+            city: None,
+            state: None,
+            postal_code: None,
+            country: None,
+            phone: None,
+            email: None,
+            ssn: Some("1 23 45".to_string()),
+            license_number: None,
+            passport_number: None,
+            username: None,
+        };
+        for (id, printed) in [
+            (Some(L::IdentityFullName), "Mx Alex Martin\n"),
+            (Some(L::IdentitySsn), "1 23 45\n"),
+            // nothing there, or not read, or of another type of entry
+            (Some(L::IdentityCity), "\n"),
+            (Some(L::IdentityCompany), "\n"),
+            (Some(L::LoginPassword), "\n"),
+            (None, "\n"),
+        ] {
+            let identity = DecryptedCipher {
+                data: identity.clone(),
+                fields: vec![linked(id)],
+                ..login.clone()
+            };
+            assert_eq!(field_of(&identity, "alias"), printed, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_linked_field_needs_the_value_it_links_to() {
+        let mut entry = make_full_entry("a");
+        entry.fields[0].ty = Some(rbw::api::FieldType::Linked);
+        entry.fields[0].value = None;
+        entry.fields[0].linked_id =
+            Some(rbw::api::LinkedIdType::LoginPassword);
+        let code = rbw::protocol::ErrorCode::Unsupported;
+        let failed =
+            decrypted_with(&entry, |c| c == "a password", Some(&code));
+        for (field, readable) in [
+            ("a field name", false),
+            ("password", false),
+            ("a hidden name", true),
+            ("username", true),
+        ] {
+            let result = failed.require_field("a", field);
+            assert_eq!(result.is_ok(), readable, "{field}");
+            if let Err(e) = result {
+                assert_eq!(rbw::error::code(&e), code);
+            }
         }
     }
 
@@ -10275,8 +10516,9 @@ mod test {
             login(None, Some("notes")),
             login(Some(""), None),
             login(None, None),
-            // shown as two lines, and kept when saved as shown
-            login(Some("two\nlines"), Some("notes")),
+            // the line break at the end isn't seen, and kept
+            login(Some("pw\n"), Some("notes")),
+            login(Some("pw\r\n\r\n"), None),
             secure_note(Some("# Recovery")),
             secure_note(Some("# Recovery\nSecond line")),
             secure_note(Some("\n# a\n\n")),
@@ -10292,6 +10534,44 @@ mod test {
             let text = format!("{text}\n\n");
             assert_eq!(editor_change(decrypted, &text).unwrap(), UNCHANGED);
         }
+    }
+
+    #[test]
+    fn test_edit_refuses_a_password_of_several_lines() {
+        for password in ["two\nlines", "two\r\nlines", "\nsecond"] {
+            for notes in [None, Some("notes")] {
+                let decrypted = login(Some(password), notes);
+                let err = edit_template(&decrypted).unwrap_err().to_string();
+                assert!(err.contains("--field password"), "{err}");
+                // also when the server has such a password by the time the
+                // edit is saved
+                assert!(editor_change(&decrypted, "pw\n\nnew\n").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn test_field_from_editor() {
+        let help = HELP_FIELD;
+        for value in ["two\nlines", "two\r\nlines", "end\n", "\n a\n\n", "a"]
+        {
+            let shown = format!("{value}\n{help}");
+            assert_eq!(
+                field_from_editor(Some(value), &shown, help).as_deref(),
+                Some(value)
+            );
+            let edited = format!("{value}\nmore\n{help}");
+            assert_ne!(
+                field_from_editor(Some(value), &edited, help).as_deref(),
+                Some(value)
+            );
+            assert_eq!(field_from_editor(Some(value), help, help), None);
+        }
+        assert_eq!(field_from_editor(None, help, help), None);
+        assert_eq!(
+            field_from_editor(None, &format!("new\n{help}"), help).as_deref(),
+            Some("new")
+        );
     }
 
     #[test]

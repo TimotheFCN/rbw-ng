@@ -113,16 +113,7 @@ impl Agent {
                     self.state.lock().await.clear_all();
                 }
                 Event::Sync(()) => {
-                    let state = self.state.clone();
-                    tokio::spawn(async move {
-                        // this could fail if we aren't logged in, but we
-                        // don't care about that
-                        if let Err(e) =
-                            crate::actions::sync(None, state.clone()).await
-                        {
-                            eprintln!("failed to sync: {e:#}");
-                        }
-                    });
+                    crate::actions::sync_in_background(&self.state).await;
                     self.state.lock().await.set_sync_timeout();
                 }
             }

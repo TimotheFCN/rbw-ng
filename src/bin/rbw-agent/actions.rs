@@ -116,41 +116,13 @@ pub async fn login(
             .await
             .context("failed to read password from pinentry")?;
             match server_login(sock, &email, password.clone(), None).await {
-                Ok((
-                    access_token,
-                    refresh_token,
-                    kdf,
-                    iterations,
-                    memory,
-                    parallelism,
-                    protected_key,
-                )) => {
-                    login_success(
-                        state.clone(),
-                        access_token,
-                        refresh_token,
-                        kdf,
-                        iterations,
-                        memory,
-                        parallelism,
-                        protected_key,
-                        password,
-                        db,
-                        email,
-                    )
-                    .await?;
+                Ok(login) => {
+                    login_success(state.clone(), login, password, email)
+                        .await?;
                     break 'attempts;
                 }
                 Err(rbw::error::Error::NewDeviceVerificationRequired) => {
-                    let (
-                        access_token,
-                        refresh_token,
-                        kdf,
-                        iterations,
-                        memory,
-                        parallelism,
-                        protected_key,
-                    ) = login_with_code(
+                    let login = login_with_code(
                         sock,
                         environment,
                         &email,
@@ -158,20 +130,8 @@ pub async fn login(
                         CodePrompt::NewDevice,
                     )
                     .await?;
-                    login_success(
-                        state.clone(),
-                        access_token,
-                        refresh_token,
-                        kdf,
-                        iterations,
-                        memory,
-                        parallelism,
-                        protected_key,
-                        password,
-                        db,
-                        email,
-                    )
-                    .await?;
+                    login_success(state.clone(), login, password, email)
+                        .await?;
                     break 'attempts;
                 }
                 Err(rbw::error::Error::TwoFactorRequired {
@@ -202,7 +162,7 @@ pub async fn login(
                             )
                             .await?;
                         }
-                        let tokens = if provider
+                        let login = if provider
                             == rbw::api::TwoFactorProviderType::WebAuthn
                         {
                             match crate::security_key::login(
@@ -217,7 +177,7 @@ pub async fn login(
                             )
                             .await
                             {
-                                Ok(tokens) => tokens,
+                                Ok(login) => login,
                                 Err(e)
                                     if offered.peek().is_some()
                                         && crate::security_key::skippable(
@@ -240,29 +200,8 @@ pub async fn login(
                             )
                             .await?
                         };
-                        let (
-                            access_token,
-                            refresh_token,
-                            kdf,
-                            iterations,
-                            memory,
-                            parallelism,
-                            protected_key,
-                        ) = tokens;
-                        login_success(
-                            state.clone(),
-                            access_token,
-                            refresh_token,
-                            kdf,
-                            iterations,
-                            memory,
-                            parallelism,
-                            protected_key,
-                            password,
-                            db,
-                            email,
-                        )
-                        .await?;
+                        login_success(state.clone(), login, password, email)
+                            .await?;
                         break 'attempts;
                     }
                     return Err(anyhow::anyhow!(
@@ -480,25 +419,34 @@ async fn for_client<T>(
 
 pub async fn login_success(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    access_token: String,
-    refresh_token: String,
-    kdf: rbw::api::KdfType,
-    iterations: u32,
-    memory: Option<u32>,
-    parallelism: Option<u32>,
-    protected_key: String,
+    login: rbw::actions::LoginTokens,
     password: rbw::locked::Password,
-    mut db: rbw::db::Db,
     email: String,
 ) -> anyhow::Result<()> {
-    db.access_token = Some(access_token.clone());
-    db.refresh_token = Some(refresh_token.clone());
+    let rbw::actions::LoginTokens {
+        access_token,
+        refresh_token,
+        kdf,
+        iterations,
+        memory,
+        parallelism,
+        protected_key,
+    } = login;
+    // what a db that is there says besides the login, such as the security
+    // version, stays
+    let held = hold_db().await?;
+    let mut db = held
+        .load_async()
+        .await
+        .unwrap_or_else(|_| rbw::db::Db::new());
+    db.access_token = Some(access_token);
+    db.refresh_token = Some(refresh_token);
     db.kdf = Some(kdf);
     db.iterations = Some(iterations);
     db.memory = memory;
     db.parallelism = parallelism;
     db.protected_key = Some(protected_key.clone());
-    save_db(&db).await?;
+    held.save_async(&db).await?;
 
     sync(None, state.clone()).await?;
     let db = load_db().await?;
@@ -984,15 +932,26 @@ pub async fn unlock_success(
 // the state is (see device_approval::run), and whatever came after that
 // would never run. Neither thing written is needed to unlock, so failing
 // to write them fails nothing: the security version stays the lower one,
-// as before this unlock, and a later agent syncs before it decrypts.
+// as before this unlock, and a later agent syncs before it decrypts. So
+// they aren't worth a long wait for the local copy either, as the state stays
+// locked meanwhile.
 pub async fn finish_unlock(
     mut state: tokio::sync::MutexGuard<'_, crate::state::State>,
     unlocked: rbw::actions::Unlocked,
 ) {
     let stored = async {
-        let mut db = load_db().await?;
+        let file = db_file().await?;
+        let held = tokio::task::spawn_blocking(move || {
+            rbw::db_file::Held::wait_at_most(
+                &file,
+                std::time::Duration::from_secs(1),
+            )
+        })
+        .await?
+        .context("another rbw process is changing the local copy")?;
+        let mut db = held.load_async().await?;
         if note_unlock(&mut db, state.known.as_ref(), &unlocked) {
-            save_db(&db).await?;
+            held.save_async(&db).await?;
         }
         anyhow::Ok(())
     }
@@ -1106,13 +1065,7 @@ pub async fn sync(
     // boxed: the request and the answer it parses are large, and every
     // caller's future would carry them
     sync_flight
-        .run(Box::pin(async {
-            let res = sync_once(state.clone()).await;
-            if let Err(e) = &res {
-                keep_sync_error(&state, e).await;
-            }
-            res
-        }))
+        .run(Box::pin(sync_and_keep_error(state.clone())))
         .await?;
 
     if let Some(sock) = sock {
@@ -1120,6 +1073,41 @@ pub async fn sync(
     }
 
     Ok(())
+}
+
+// Syncs once for all the notifications and timers that ask while a sync
+// runs: a server that sends many would otherwise leave a task waiting for
+// each.
+pub async fn sync_in_background(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) {
+    let sync_flight = state.lock().await.sync_flight.clone();
+    if !sync_flight.queue() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        // this could fail if we aren't logged in, but we don't care about
+        // that
+        if let Err(e) = sync_flight
+            .run_queued(Box::pin(sync_and_keep_error(state)))
+            .await
+        {
+            eprintln!("failed to sync: {e:#}");
+        }
+    });
+}
+
+async fn sync_and_keep_error(
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) -> anyhow::Result<()> {
+    let res = sync_once(state).await;
+    if let Err(e) = &res {
+        if let Err(e) = keep_sync_error(e).await {
+            log::warn!("failed to keep why the sync failed: {e:#}");
+        }
+    }
+    res
 }
 
 async fn sync_once(
@@ -1137,7 +1125,7 @@ async fn sync_once(
     } else {
         return Err(anyhow::anyhow!("failed to find refresh token in db"));
     };
-    let (tokens, synced) = rbw::actions::sync(&access_token, &refresh_token)
+    let synced = rbw::actions::sync(&access_token, &refresh_token)
         .await
         .context("failed to sync database from server")?;
     let known = crate::reprompt::Known::new(
@@ -1152,14 +1140,14 @@ async fn sync_once(
     // finds the values the agent knows when it reads the local copy again,
     // and a local copy that fails to be written leaves the agent with the
     // vault it knew.
-    let mut locked = state.lock().await;
+    let (mut locked, held) = lock_with_db(&state, db_file().await?).await?;
     // the rbw command line can write the db while the sync is in flight, for
     // example to store tokens it refreshed, so apply the results to what is
     // on disk now rather than to the copy read before the request
-    let mut db = load_db().await?;
-    let learned = learn_sync(&locked, &mut db, tokens, synced, &known)
+    let mut db = held.load_async().await?;
+    let learned = learn_sync(&locked, &mut db, synced, &known)
         .context("failed to sync database from server")?;
-    save_db(&db).await?;
+    held.save_async(&db).await?;
     locked.set_known(known);
     learned.apply(&mut locked);
     drop(locked);
@@ -1179,22 +1167,16 @@ async fn sync_once(
 // Keeps why a sync failed in the local copy of the vault, where rbw status
 // reads it without asking the agent, and where it outlives the agent and
 // the unlock; the next sync that succeeds clears it (see learn_sync).
-async fn keep_sync_error(
-    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    error: &anyhow::Error,
-) {
-    // as a sync that succeeds writes the db: with the state locked, to the
-    // db as it is on disk now
-    let _locked = state.lock().await;
-    let Ok(mut db) = load_db().await else {
-        return;
+async fn keep_sync_error(error: &anyhow::Error) -> anyhow::Result<()> {
+    let held = hold_db().await?;
+    // without a local copy, there is no sync to tell of
+    let Ok(mut db) = held.load_async().await else {
+        return Ok(());
     };
-    if !note_sync_error(&mut db, error, std::time::SystemTime::now()) {
-        return;
+    if note_sync_error(&mut db, error, std::time::SystemTime::now()) {
+        held.save_async(&db).await?;
     }
-    if let Err(e) = save_db(&db).await {
-        log::warn!("failed to keep why the sync failed: {e:#}");
-    }
+    Ok(())
 }
 
 // Puts why a sync failed in the local copy of the vault, `db`, which the
@@ -1264,7 +1246,9 @@ impl Learned {
 }
 
 // Puts what a sync brought in the local copy of the vault, `db`, which the
-// caller then writes, with the state locked.
+// caller then writes, with the state locked. The tokens stay as they are: if
+// the sync refreshed them, it saved them then, and another process may have
+// saved newer ones since.
 //
 // An unlocked agent holds the account's keys as they were when it unlocked.
 // When a sync changes them, it checks the new ones as an unlock does, with
@@ -1276,7 +1260,6 @@ impl Learned {
 fn learn_sync(
     state: &crate::state::State,
     db: &mut rbw::db::Db,
-    tokens: Option<rbw::actions::RefreshedTokens>,
     synced: rbw::api::SyncData,
     known: &crate::reprompt::Known,
 ) -> rbw::error::Result<Learned> {
@@ -1324,9 +1307,6 @@ fn learn_sync(
         }
         _ => KeysAfterSync::Same,
     };
-    if let Some(tokens) = tokens {
-        tokens.store_in(db);
-    }
     db.protected_key = Some(synced.protected_key);
     db.protected_private_key = Some(synced.protected_private_key);
     db.protected_org_keys = synced.protected_org_keys;
@@ -2439,7 +2419,7 @@ async fn seal(
     // key of its own tells whether it has attachments
     let server = match &base {
         Some(base) if base.blob.is_none() || base.key.is_none() => {
-            Some(server_cipher(&state, &db, &base.id).await?)
+            Some(server_cipher(&db, &base.id).await?)
         }
         _ => None,
     };
@@ -2621,7 +2601,6 @@ async fn seal_plaintexts(
 }
 
 async fn server_cipher(
-    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     db: &rbw::db::Db,
     id: &str,
 ) -> anyhow::Result<serde_json::Value> {
@@ -2630,20 +2609,9 @@ async fn server_cipher(
     else {
         return Err(anyhow::anyhow!("failed to find access token in db"));
     };
-    let (tokens, cipher) =
-        rbw::actions::cipher(access_token, refresh_token, id)
-            .await
-            .context("failed to fetch the entry from the server")?;
-    if let Some(tokens) = tokens {
-        // the state locked, so that no sync writes the local copy between
-        // this read of it and this write, which would put the older vault
-        // back; the rbw command line may have written it meanwhile
-        let _state = state.lock().await;
-        let mut db = load_db().await?;
-        tokens.store_in(&mut db);
-        save_db(&db).await?;
-    }
-    Ok(cipher)
+    rbw::actions::cipher(access_token, refresh_token, id)
+        .await
+        .context("failed to fetch the entry from the server")
 }
 
 fn json_field<'a>(
@@ -2726,14 +2694,54 @@ async fn load_db_meta() -> anyhow::Result<rbw::db::DbMeta> {
         .map_err(anyhow::Error::new)
 }
 
-async fn save_db(db: &rbw::db::Db) -> anyhow::Result<()> {
+async fn db_file() -> anyhow::Result<std::path::PathBuf> {
     let config = rbw::config::Config::load_async().await?;
-    if let Some(email) = &config.email {
-        db.save_async(&config.server_name(), email)
-            .await
-            .map_err(anyhow::Error::new)
-    } else {
-        Err(anyhow::anyhow!("failed to find email address in config"))
+    let email = config.email.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("failed to find email address in config")
+    })?;
+    Ok(rbw::dirs::db_file(&config.server_name(), email))
+}
+
+// The local copy of the vault, to change it. This can wait for another
+// process, so not with the state locked: see lock_with_db for a change that
+// needs both.
+async fn hold_db() -> anyhow::Result<rbw::db_file::Held> {
+    let file = db_file().await?;
+    Ok(
+        tokio::task::spawn_blocking(move || rbw::db_file::Held::wait(file))
+            .await?,
+    )
+}
+
+// The state locked and the local copy of the vault held, for a change to the
+// one that has to fit the other. While it waits for one of them, it leaves
+// the other to whoever wants it: a prompt for the master password can keep
+// the state locked for minutes, and a stuck process the local copy for
+// seconds.
+async fn lock_with_db(
+    state: &tokio::sync::Mutex<crate::state::State>,
+    file: std::path::PathBuf,
+) -> anyhow::Result<(
+    tokio::sync::MutexGuard<'_, crate::state::State>,
+    rbw::db_file::Held,
+)> {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        let locked = state.lock().await;
+        let file = file.clone();
+        let enough = rbw::db_file::Held::waited_enough(waited);
+        let held = tokio::task::spawn_blocking(move || {
+            rbw::db_file::Held::now(&file).or_else(|| {
+                enough.then(|| rbw::db_file::Held::without_lock(file))
+            })
+        })
+        .await?;
+        if let Some(held) = held {
+            return Ok((locked, held));
+        }
+        drop(locked);
+        tokio::time::sleep(rbw::db_file::RETRY).await;
+        waited += rbw::db_file::RETRY;
     }
 }
 
@@ -4037,6 +4045,42 @@ mod test {
         }
     }
 
+    #[tokio::test]
+    async fn a_wait_for_the_state_or_the_local_copy_leaves_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("db.json");
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::state::State::unlocked_for_test(keys()),
+        ));
+        let lock_both = || {
+            let (state, file) = (state.clone(), file.clone());
+            tokio::spawn(
+                async move { lock_with_db(&state, file).await.map(drop) },
+            )
+        };
+        let pause = std::time::Duration::from_millis(50);
+
+        // a prompt has the state
+        let prompt = state.lock().await;
+        let waiting = lock_both();
+        tokio::time::sleep(pause).await;
+        assert!(rbw::db_file::Held::now(&file).is_some());
+        assert!(!waiting.is_finished());
+        drop(prompt);
+        waiting.await.unwrap().unwrap();
+
+        // another process has the local copy
+        let held = rbw::db_file::Held::now(&file).unwrap();
+        let waiting = lock_both();
+        tokio::time::sleep(pause).await;
+        for _ in 0..10 {
+            drop(tokio::time::timeout(pause, state.lock()).await.unwrap());
+        }
+        assert!(!waiting.is_finished());
+        drop(held);
+        waiting.await.unwrap().unwrap();
+    }
+
     fn no_known() -> crate::reprompt::Known {
         crate::reprompt::Known::new(&[], &[], &[], &[])
     }
@@ -4052,13 +4096,8 @@ mod test {
                 security_version: Some(2),
                 ..rbw::db::Db::new()
             };
-            let learned = learn_sync(
-                &state,
-                &mut db,
-                None,
-                v1_sync(user_id),
-                &no_known(),
-            );
+            let learned =
+                learn_sync(&state, &mut db, v1_sync(user_id), &no_known());
             assert!(matches!(
                 learned,
                 Err(rbw::error::Error::AccountKeysRolledBack)
@@ -4080,7 +4119,7 @@ mod test {
         };
         let (synced, _) = v2_account();
         let learned =
-            learn_sync(&state, &mut db, None, synced, &no_known()).unwrap();
+            learn_sync(&state, &mut db, synced, &no_known()).unwrap();
         // the local copy holds the account as it is now, with no MAC from
         // a key that isn't the account's
         assert!(db.account_keys.is_some());
@@ -4101,7 +4140,7 @@ mod test {
         assert_eq!(state.security_version, 1);
         let mut db = rbw::db::Db::new();
         let learned =
-            learn_sync(&state, &mut db, None, synced, &no_known()).unwrap();
+            learn_sync(&state, &mut db, synced, &no_known()).unwrap();
         assert_eq!(db.security_version, Some(2));
         assert!(db.known_mac.is_some());
         learned.apply(&mut state);
@@ -4114,7 +4153,7 @@ mod test {
         // and a sync that changes none of the keys leaves them be
         let (synced, _) = v2_account();
         let learned =
-            learn_sync(&state, &mut db, None, synced, &no_known()).unwrap();
+            learn_sync(&state, &mut db, synced, &no_known()).unwrap();
         assert!(matches!(learned.keys, KeysAfterSync::Same));
     }
 
@@ -4234,16 +4273,12 @@ mod test {
             "2027-01-01T10:01:00Z"
         );
 
-        // and a sync that succeeds clears it
+        // and a sync that succeeds clears it, and leaves the tokens, which
+        // another process can have refreshed during the sync
         let state = crate::state::State::unlocked_for_test(keys());
-        let _learned = learn_sync(
-            &state,
-            &mut db,
-            None,
-            v1_sync("account"),
-            &no_known(),
-        )
-        .unwrap();
+        let _learned =
+            learn_sync(&state, &mut db, v1_sync("account"), &no_known())
+                .unwrap();
         assert_eq!(db.sync_error, None);
         assert_ne!(db.last_sync.as_deref(), Some("2026-11-26T10:00:00Z"));
     }

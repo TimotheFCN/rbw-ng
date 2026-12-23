@@ -529,7 +529,9 @@ enum Opt {
             will be saved as the password and the remainder will be saved \
             as a note. Only the help text that rbw adds to the file is \
             removed; lines starting with # are kept. If the password and \
-            the notes are unchanged, nothing is saved.\n\n\
+            the notes are unchanged, nothing is saved. A login whose \
+            password has several lines can only be edited with \
+            --field.\n\n\
             With --field, only that field is edited: the entry name, \
             notes, a login's username, password, totp or uris (one per \
             line), or a custom field. When stdin is not a terminal, the \
