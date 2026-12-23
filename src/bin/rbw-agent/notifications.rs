@@ -70,7 +70,7 @@ impl Handler {
 async fn open_hub(access_token: &str) -> anyhow::Result<Websocket> {
     let (client, config) = rbw::actions::api_client_async().await?;
     let url = hub_url(&config.notifications_url(), access_token)?;
-    let connector = Connector::new(&client).await?;
+    let connector = Connector::new(&client)?;
     tokio::time::timeout(SUBSCRIBE_TIMEOUT, connector.subscribe(url))
         .await
         .context("timed out")?
@@ -86,9 +86,9 @@ pub struct Connector {
 }
 
 impl Connector {
-    pub async fn new(client: &rbw::api::Client) -> anyhow::Result<Self> {
+    pub fn new(client: &rbw::api::Client) -> anyhow::Result<Self> {
         Ok(Self {
-            http: client.notifications_client().await?,
+            http: client.notifications_client()?,
             headers: client.notifications_headers(),
             proxies: rbw::proxy::Proxies::from_env(),
         })

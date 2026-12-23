@@ -274,7 +274,6 @@ async fn wire_format_and_poll_outcomes() {
     let client =
         crate::api::Client::new(&url, "", "", None, HeaderMap::new())
             .device_approval_client("rbw-device")
-            .await
             .unwrap();
     client
         .check_session("cached-access", "user-id", "me@example.com")

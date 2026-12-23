@@ -410,8 +410,7 @@ async fn first_notification(
         &format!("{base_url}/notifications"),
         "secret.jwt",
     )?;
-    let websocket = crate::notifications::Connector::new(client)
-        .await?
+    let websocket = crate::notifications::Connector::new(client)?
         .subscribe(url)
         .await?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

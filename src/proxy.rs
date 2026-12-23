@@ -212,22 +212,16 @@ pub trait UseProxies: Sized {
     fn proxies(self, proxies: &Proxies) -> Self;
 }
 
-macro_rules! use_proxies {
-    ($builder:ty) => {
-        impl UseProxies for $builder {
-            fn proxies(self, proxies: &Proxies) -> Self {
-                let builder = self.proxy(proxies.for_reqwest());
-                if proxies.want_ipv4() {
-                    builder.dns_resolver(std::sync::Arc::new(Ipv4First))
-                } else {
-                    builder
-                }
-            }
+impl UseProxies for reqwest::ClientBuilder {
+    fn proxies(self, proxies: &Proxies) -> Self {
+        let builder = self.proxy(proxies.for_reqwest());
+        if proxies.want_ipv4() {
+            builder.dns_resolver(std::sync::Arc::new(Ipv4First))
+        } else {
+            builder
         }
-    };
+    }
 }
-use_proxies!(reqwest::ClientBuilder);
-use_proxies!(reqwest::blocking::ClientBuilder);
 
 // Looks names up as reqwest does by itself, but with the IPv4 addresses
 // first: through a SOCKS4 proxy, it connects to the first one.
@@ -430,17 +424,17 @@ mod test {
     }
 
     // even if nothing checked before that it can be used
-    #[test]
-    fn a_request_never_goes_around_a_proxy_that_cant_be_used() {
+    #[tokio::test]
+    async fn a_request_never_goes_around_a_proxy_that_cant_be_used() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         server.set_nonblocking(true).unwrap();
         let url = format!("http://{}", server.local_addr().unwrap());
         let proxies = proxies(&[("ALL_PROXY", "nonsense://p")]);
-        let client = reqwest::blocking::Client::builder()
+        let client = reqwest::Client::builder()
             .proxies(&proxies)
             .build()
             .unwrap();
-        assert!(client.get(url).send().unwrap_err().is_connect());
+        assert!(client.get(url).send().await.unwrap_err().is_connect());
         assert!(server.accept().is_err());
     }
 }
