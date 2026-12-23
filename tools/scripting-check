@@ -6094,6 +6094,14 @@ def proxied_attachments(server, password):
     download = ["item", "attachment", "get", note_id, file_id, "--stdout"]
     private = private_name()
 
+    def attachment_snapshot():
+        # Vaultwarden signs a fresh download URL on each read. Its token
+        # can change across a second boundary even when no file changed.
+        attachments = server_attachments(call, note_id)
+        for attachment in attachments:
+            attachment.pop("url", None)
+        return attachments
+
     def links_to(host):
         """Has the server's links lead to this host."""
         front.change = lambda path, body: (200, body.replace(
@@ -6152,7 +6160,7 @@ def proxied_attachments(server, password):
                 check("nor is one to a name that leads to a private address",
                       error["code"] == "server" and storage.asked == []
                       and f"{private}, whose name leads" in error["message"], str(error))
-                before = server_attachments(call, note_id)
+                before = attachment_snapshot()
 
                 def to_private(path, body):
                     given = to_storage(path, body)
@@ -6164,7 +6172,7 @@ def proxied_attachments(server, password):
                 check("nor is a file sent to one, and nothing is left attached",
                       error["code"] == "server" and storage.asked == []
                       and f"{private}, whose name leads" in error["message"]
-                      and server_attachments(call, note_id) == before,
+                      and attachment_snapshot() == before,
                       str(error))
 
             for host, there in ((b"vault.invalid", front), (b"files.invalid", storage)):
