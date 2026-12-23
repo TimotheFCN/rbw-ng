@@ -235,6 +235,7 @@ def ssh_key_types(rbw, quiet):
     private scalar OpenSSH writes short, leaves security keys out, and
     refuses RSA with SHA-1 without failing the other keys."""
     if not shutil.which("ssh-add") or not shutil.which("ssh-keygen"):
+        skip("the SSH agent's key types", "ssh-add and ssh-keygen")
         return
     folder = tempfile.mkdtemp(dir=rbw.env["TMPDIR"])
     socket_path = os.path.join(
@@ -2343,6 +2344,23 @@ class Rbw:
 
 
 PASSED = 0
+SKIPPED = 0
+
+
+def skip(what, needs):
+    """Says that a part of the check doesn't run here, and what it needs."""
+    global SKIPPED
+    SKIPPED += 1
+    print(f"skip {what}: needs {needs}")
+
+
+def plain_http(server, what):
+    """Whether the server can be reached through the check's own servers and
+    proxies, which speak plain http; says that `what` is skipped if not."""
+    if server.startswith("http://"):
+        return True
+    skip(what, "a server over plain http")
+    return False
 
 
 def check(name, condition, detail=""):
@@ -2946,7 +2964,7 @@ class Middleman:
 
 def interrupted_login(server, password):
     """A login whose first sync fails can be finished by logging in again."""
-    if not server.startswith("http://"):
+    if not plain_http(server, "finishing an interrupted login"):
         return
     email = f"scripting-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -2975,7 +2993,7 @@ def attachment_failures(server, password):
     import signal
     import threading
 
-    if not server.startswith("http://"):
+    if not plain_http(server, "attachments that fail to download"):
         return
     email = f"scripting-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -3148,7 +3166,7 @@ def upload_failures(server, password):
     import signal
     import threading
 
-    if not server.startswith("http://"):
+    if not plain_http(server, "attachments that fail to upload"):
         return
     email = f"scripting-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -3457,7 +3475,7 @@ def upload_races(server, password):
     import signal
     import threading
 
-    if not server.startswith("http://"):
+    if not plain_http(server, "uploads that cross other changes"):
         return
     email = f"scripting-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -3775,7 +3793,7 @@ def planted_keys(server, email, password, user_key):
     """A server that names the key of a closed or a deleted item as that of
     an attachment, and sends the item's notes as the file: rbw would decrypt
     them without the master password."""
-    if not server.startswith("http://"):
+    if not plain_http(server, "planted attachment keys"):
         return
     call, _ = api(server, email, password)
     user_id = call("/api/accounts/profile")["id"]
@@ -3856,7 +3874,7 @@ def attached_meanwhile(server, email, password, user_key):
     import signal
     import threading
 
-    if not server.startswith("http://"):
+    if not plain_http(server, "attachments added meanwhile"):
         return
     call, _ = api(server, email, password)
     user_id = call("/api/accounts/profile")["id"]
@@ -4538,9 +4556,55 @@ def v2_signed_keys(rbw, quiet, password, user_key):
           rbw.json("status", "--json")["status"] == "unlocked")
 
 
+def v2_view_key(rbw, quiet, password, user_key, login_id, login_password):
+    """The views of sealed items that the agent hands out: what encrypts
+    their values stays in the agent, and only until it locks."""
+    _, db = local_vault(rbw)
+    entry = local_entry(db, login_id)
+    view = opened(rbw, entry)
+    value = view["data"]["Login"]["password"]
+    check("a view of a sealed item comes without a key",
+          view["key"] is None and value.startswith("2."), str(view)[:300])
+    check("and the item's key doesn't open its values",
+          not opens_with(unwrap(user_key, entry["key"]).secret, value))
+    check("the agent opens them",
+          decrypt_value(rbw, view, value).get("plaintext") == login_password)
+    rbw.run("lock")
+    rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
+    answer = decrypt_value(rbw, view, value)
+    check("until it locks: later it has another key",
+          answer.get("code") == STALE
+          and opened(rbw, entry)["data"]["Login"]["password"] != value, str(answer))
+
+
+def v2_device_unlock(rbw, quiet, server, email, password, user_key):
+    """An unlock with device approval notes the account's security version
+    in the local copy, as one with the password does."""
+    rbw.run("config", "set", "device_approval_poll_interval", "1")
+    pending, answer = approving_device(server, email, password, user_key)
+    rbw.stop()
+    path, db = local_vault(rbw)
+    check("the local copy has the account's security version",
+          db.pop("security_version") == 2)
+    # as a version of rbw-ng that didn't note it leaves the copy
+    save_local_vault(path, db)
+    proc, _ = unlock_device(rbw, quiet)
+    try:
+        answer(pending()[0], True)
+        status, output = ended(proc)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    check("device approval unlocks a V2 account",
+          status == 0 and rbw.json("status", "--json")["status"] == "unlocked", output)
+    check("and notes its security version",
+          local_vault(rbw)[1].get("security_version") == 2)
+
+
 def v2_ssh_agent(rbw, deploy_id):
     """The SSH agent offers and signs with a key of a sealed item."""
     if not shutil.which("ssh-add"):
+        skip("the SSH agent with a sealed key", "ssh-add")
         return
     env = {**rbw.env, "SSH_AUTH_SOCK": os.path.join(
         rbw.env["XDG_RUNTIME_DIR"], "rbw-scripting-check", "ssh-agent-socket")}
@@ -4549,6 +4613,7 @@ def v2_ssh_agent(rbw, deploy_id):
     check("the SSH agent lists the sealed key",
           SSH_PUBLIC_KEY.split()[1] in listed.stdout, listed.stdout + listed.stderr)
     if not shutil.which("ssh-keygen"):
+        skip("signing with a sealed key", "ssh-keygen")
         return
     folder = tempfile.mkdtemp(dir=rbw.env["TMPDIR"])
     public = os.path.join(folder, "key.pub")
@@ -4740,7 +4805,9 @@ def scenario_v2(server, password):
         v2_seal_over(rbw, before, ids["Account key login"], ids["Bank"])
         untrusted_local_copies(rbw, quiet, password, before, ids["Account key login"])
 
+        v2_view_key(rbw, quiet, password, user_key, ids["Sealed login"], "sealed-password-2")
         v2_signed_keys(rbw, quiet, password, user_key)
+        v2_device_unlock(rbw, quiet, server, email, password, user_key)
     finally:
         rbw.stop()
         shutil.rmtree(home, ignore_errors=True)
@@ -5031,10 +5098,10 @@ def registering(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def approving_device(server, email, password):
+def approving_device(server, email, password, user_key=None):
     """Another device of the account, which answers requests to log in with
     a device; returns a function that lists the pending requests and one
-    that approves or denies one."""
+    that approves or denies one. `user_key` is a V2 account's key."""
     import uuid
 
     from cryptography.hazmat.primitives import hashes, serialization
@@ -5042,8 +5109,11 @@ def approving_device(server, email, password):
 
     device = str(uuid.uuid4())
     call, _ = api(server, email, password, device)
-    user_key = decrypt(*stretched_key(email, password),
-                       call("/api/accounts/profile")["key"])
+    if user_key is None:
+        user_key = decrypt(*stretched_key(email, password),
+                           call("/api/accounts/profile")["key"])
+    else:
+        user_key = user_key.encoded()
 
     def pending():
         # an answer sets the response date; until then, Vaultwarden 1.37
@@ -5342,7 +5412,7 @@ def ssh_device_unlock(server, password):
     requests for a while."""
     tools = ("ssh-add", "ssh-keygen", "script")
     if not all(shutil.which(tool) for tool in tools):
-        print(f"skip SSH agent device unlock: needs {', '.join(tools)}")
+        skip("SSH agent device unlock", ", ".join(tools))
         return
     email = f"scripting-ssh-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -5693,8 +5763,7 @@ class Outage:
 def sync_errors(server, password):
     """A sync that fails, in the background or not, shows in rbw status as
     syncError until one succeeds."""
-    if not server.startswith("http://"):
-        print("skip sync errors: they need a server over plain http")
+    if not plain_http(server, "sync errors"):
         return
     email = f"scripting-outage-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -5937,8 +6006,7 @@ class Proxy:
 def proxies(server, password):
     """A server that only a proxy reaches: every request goes through it, the
     notifications too, and the vault stays up to date without them."""
-    if not server.startswith("http://"):
-        print("skip proxies: they need a server over plain http")
+    if not plain_http(server, "proxies"):
         return
     email = f"scripting-proxy-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -6067,14 +6135,14 @@ def private_name():
     if name != "localhost" and found and not any(
             ipaddress.ip_address(ip).is_global for ip in found):
         return name
-    print("skip names that lead to a private address: this computer's own doesn't")
+    skip("names that lead to a private address", "this computer's own to be one")
     return None
 
 
 def proxied_attachments(server, password):
     """Attachments of a server that only a proxy reaches, kept there or at
     another host, which only the proxy reaches either."""
-    if not server.startswith("http://"):
+    if not plain_http(server, "attachments through proxies"):
         return
     email = f"scripting-proxy-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -6222,7 +6290,7 @@ def client_certificate(folder):
 def redirects(server, password):
     """The server redirects: what is only for it, the extra headers and the
     client certificate, goes to no other one."""
-    if not server.startswith("http://"):
+    if not plain_http(server, "redirects"):
         return
     email = f"scripting-redirect-{secrets.token_hex(4)}@example.com"
     register(server, email, password)
@@ -6336,6 +6404,11 @@ def cold_start(server):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def summary():
+    skipped = f", {SKIPPED} parts skipped (see above)" if SKIPPED else ""
+    return f"{PASSED} checks passed{skipped}"
+
+
 def main():
     global BIN
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -6362,7 +6435,7 @@ def main():
     try:
         if args.mail:
             emailed_two_step(args.server, args.password, Mail(args.mail))
-            print(f"{PASSED} checks passed")
+            print(summary())
             return
         scenario(args.server, args.password)
         interrupted_login(args.server, args.password)
@@ -6388,7 +6461,7 @@ def main():
     except AssertionError as e:
         print(f"FAIL {e}")
         sys.exit(1)
-    print(f"{PASSED} checks passed")
+    print(summary())
 
 
 if __name__ == "__main__":
