@@ -36,7 +36,7 @@
 use std::borrow::Cow;
 use std::io::IsTerminal as _;
 
-use rbw::text::acts_on;
+use rbw::text::marked;
 
 // Whether stdout is a terminal, which interprets the bytes it is given.
 pub fn stdout_is_terminal() -> bool {
@@ -158,9 +158,10 @@ fn replace(text: &str, to_terminal: bool, keep_layout: bool) -> Cow<'_, str> {
     }
     let mut printed = String::with_capacity(text.len());
     let mut changed = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if acts_on(c) && !lays_out(c, chars.peek().copied(), keep_layout) {
+    let mut chars = marked(text).peekable();
+    while let Some((c, acted_on)) = chars.next() {
+        let next = chars.peek().map(|(c, _)| *c);
+        if acted_on && !lays_out(c, next, keep_layout) {
             printed.push('?');
             changed = true;
         } else {
@@ -183,8 +184,9 @@ mod test {
         "AUDIT\u{1b}]52;c;RVZJTA==\u{7}\rspoofed\u{1b}[2KEND";
 
     fn controllable(text: &str) -> Vec<char> {
-        text.chars()
-            .filter(|c| acts_on(*c) && !matches!(c, '\n' | '\t'))
+        marked(text)
+            .filter(|(c, acted_on)| *acted_on && !matches!(c, '\n' | '\t'))
+            .map(|(c, _)| c)
             .collect()
     }
 
@@ -268,10 +270,43 @@ mod test {
             '\u{e0001}', // language tag
             '\u{e0041}', // tag latin capital letter a
             '\u{e007f}', // cancel tag
+            '\u{ad}',    // soft hyphen
+            '\u{34f}',   // combining grapheme joiner
+            '\u{115f}',  // hangul choseong filler
+            '\u{1160}',  // hangul jungseong filler
+            '\u{180b}',  // mongolian free variation selector one
+            '\u{180e}',  // mongolian vowel separator
+            '\u{200c}',  // zero width non-joiner
+            '\u{200d}',  // zero width joiner
+            '\u{3164}',  // hangul filler
+            '\u{fe00}',  // variation selector-1
+            '\u{fe0f}',  // variation selector-16
+            '\u{ffa0}',  // halfwidth hangul filler
+            '\u{e0100}', // variation selector-17
+            '\u{e01ef}', // variation selector-256
         ] {
             let text = format!("a{c}b");
             assert_eq!(printable(&text, true), "a?b", "{c:?}");
             assert_eq!(printable_value(&text, true), "a?b", "{c:?}");
+        }
+    }
+
+    #[test]
+    fn what_changes_the_character_before_it_counts_only_once() {
+        for (text, shown) in [
+            // a second selector or joiner has nothing left to change
+            ("\u{2764}\u{fe0f}\u{fe0f}", "\u{2764}\u{fe0f}?"),
+            ("\u{1f469}\u{200d}\u{200d}", "\u{1f469}\u{200d}?"),
+            ("\u{e9}\u{fe0f}", "\u{e9}?"),
+            ("\u{443}\u{200d}", "\u{443}?"),
+            ("\u{6771}\u{200d}\u{4eac}", "\u{6771}?\u{4eac}"),
+            ("\u{d55c}\u{200c}\u{ad6d}", "\u{d55c}?\u{ad6d}"),
+            ("\u{30ab}\u{200c}\u{30ca}", "\u{30ab}?\u{30ca}"),
+            ("\u{200d}\u{1f469}", "?\u{1f469}"),
+            // digits only take one in a keycap
+            ("1\u{fe0f}2", "1?2"),
+        ] {
+            assert_eq!(printable(text, true), shown);
         }
     }
 
@@ -300,6 +335,23 @@ mod test {
             // with a zero width joiner
             "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}",
             "\u{1f469}\u{200d}\u{1f4bb}",
+            // with a variation selector: a red heart, one on fire, a
+            // rainbow flag and a keycap
+            "\u{2764}\u{fe0f}",
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "1\u{fe0f}\u{20e3}",
+            // one with a skin tone
+            "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}",
+            // the Japanese city of Katsuragi, with its own form of a letter
+            "\u{845b}\u{e0100}\u{57ce}\u{5e02}",
+            // Hindi with a joiner, and Mongolian with a vowel separator and
+            // a variation selector
+            "\u{915}\u{94d}\u{200d}\u{937}",
+            "\u{182a}\u{1820}\u{1836}\u{180e}\u{1820}",
+            "\u{1828}\u{180b}\u{180e}\u{1820}",
+            // Korean needs no fillers
+            "\u{d55c}\u{ae00}",
         ] {
             assert!(
                 matches!(printable(text, true), Cow::Borrowed(_)),

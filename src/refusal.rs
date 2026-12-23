@@ -254,9 +254,8 @@ pub fn one_line(text: &str) -> String {
         if !line.is_empty() {
             line.push(' ');
         }
-        let word: String = word
-            .chars()
-            .map(|c| if crate::text::acts_on(c) { '?' } else { c })
+        let word: String = crate::text::marked(word)
+            .map(|(c, acted_on)| if acted_on { '?' } else { c })
             .collect();
         line.push_str(&without_secrets(&word));
     }

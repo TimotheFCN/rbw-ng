@@ -39,9 +39,9 @@
   `network`. A login said `wrong_server` and other commands `server`, and it
   ended a device approval that was waiting.
 * On a terminal, rbw shows more invisible characters of an entry's text as
-  `?`, so that two names that look the same are the same: soft hyphens,
-  Hangul fillers and others, and variation selectors and zero width joiners
-  that change nothing, such as those between Latin letters. Emoji and scripts
+  `?`, so that fewer names can pass for another: soft hyphens, Hangul
+  fillers and others, and variation selectors and zero width joiners after
+  characters that they don't change, such as Latin letters. Emoji and scripts
   that need them are shown as before. `rbw-fzf` does the same.
 * A long secret without a digit in a server's error message, such as 1 in 200
   API key secrets, is left out of rbw's messages and logs like the others.
