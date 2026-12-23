@@ -2229,11 +2229,17 @@ pub async fn clipboard_store(
     text: &str,
 ) -> anyhow::Result<()> {
     let mut state = state.lock().await;
-    if let Some(clipboard) = &mut state.clipboard {
-        clipboard.set_text(text).map_err(|e| {
-            anyhow::anyhow!("couldn't store value to clipboard: {e}")
-        })?;
-    }
+    let clipboard = state.clipboard.as_mut().ok_or_else(|| {
+        rbw::error::coded(
+            rbw::protocol::ErrorCode::Unsupported,
+            "couldn't copy to the clipboard: rbw-agent found none when it \
+             started, as happens outside a desktop session. Run \
+             `rbw stop-agent` in one, then try again",
+        )
+    })?;
+    clipboard.set_text(text).map_err(|e| {
+        anyhow::anyhow!("couldn't store value to clipboard: {e}")
+    })?;
 
     respond_ack(sock).await?;
 
@@ -3111,6 +3117,24 @@ mod test {
             state.minted.add(fingerprint(value));
         }
         entry
+    }
+
+    // whoever pastes next would get what was on the clipboard before
+    #[tokio::test]
+    async fn an_agent_without_a_clipboard_copies_nothing() {
+        let (_client, agent) = tokio::net::UnixStream::pair().unwrap();
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(state(&[])));
+        assert_eq!(
+            code(
+                clipboard_store(
+                    &mut crate::sock::Sock::new(agent),
+                    state,
+                    "secret"
+                )
+                .await
+            ),
+            rbw::protocol::ErrorCode::Unsupported
+        );
     }
 
     #[tokio::test]

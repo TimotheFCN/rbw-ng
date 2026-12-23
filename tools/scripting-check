@@ -1445,6 +1445,17 @@ def reprompt_get(rbw, quiet, password, protected_id):
           rbw.run("get", "Bank", env=quiet).stdout == "bank-password\n")
     check("and so does rbw code",
           len(rbw.run("code", "Bank", env=quiet).stdout.strip()) == 6)
+    # its agent has no display, and so no clipboard, but for macOS's
+    if sys.platform != "darwin":
+        for args in (["get", "Bank"], ["get", "--field", "username", "Bank"],
+                     ["get", "--full", "Bank"], ["get", "--raw", "Bank"],
+                     ["get", "--list-fields", "Bank"],
+                     ["get", "--list-editable-fields", "Bank"], ["code", "Bank"]):
+            result = rbw.run(*args, "--clipboard", env=scripted, check=False)
+            check(f"rbw {' '.join(args)} --clipboard fails without a clipboard",
+                  result.returncode == 1 and result.stdout == ""
+                  and json.loads(result.stderr)["code"] == "unsupported",
+                  f"{result.stdout!r} {result.stderr!r}")
     rbw.run("lock")
     rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
 
@@ -1663,6 +1674,9 @@ def undecryptable_values(rbw, quiet, seal, create):
         "username": seal("reader"), "password": seal("fine"), "totp": garble("lost")})
     empty = create("Read empty password", login={"password": seal("")})
     missing = create("Read no password", login={"username": seal("reader")})
+    note = create("Read plain note", type=2, secureNote={"type": 0}, notes=seal("x"))
+    bad_code = create("Read bad code", login={
+        "password": seal("fine"), "totp": seal("not base32!")})
     rbw.run("sync", env=quiet)
     json_errors = {**quiet, "RBW_ERROR_FORMAT": "json"}
 
@@ -1696,6 +1710,28 @@ def undecryptable_values(rbw, quiet, seal, create):
     result = rbw.run("get", "Read no password", env=quiet)
     check("and an entry without one still prints nothing and succeeds",
           result.stdout == "" and "had no password" in result.stderr, result.stderr)
+    result = rbw.run("get", "Read no password", "--field", "notes", env=quiet)
+    check("and so does --field", result.stdout == "" and "had no notes" in result.stderr,
+          result.stderr)
+    for args, what in (((), "password"), (("--field", "notes"), "notes"),
+                       (("--field", "Nonsense"), "Nonsense")):
+        status, out, code, message = fails("get", "Read no password", *args, "--clipboard")
+        check(f"but get {' '.join(args)} --clipboard fails, as there is nothing to copy",
+              status == 1 and out == "" and code == "not_found"
+              and f"had no {what}" in message, message)
+    for name, entry in (("a login without a secret", "Read no password"),
+                        ("a note", note)):
+        for args in ((), ("--clipboard",)):
+            got = fails("code", entry, *args)
+            check(f"{' '.join(('code', *args))} of {name} fails, as there is no code",
+                  got[:3] == (1, "", "not_found"), str(got))
+    want = fails("code", "Read bad code")
+    check("code fails when the secret makes no code",
+          want[:3] == (1, "", "other"), str(want))
+    for args in (("get", "--field", "totp"), ("get", "--field", "totp", "--clipboard"),
+                 ("code", "--clipboard")):
+        got = fails(*args, "Read bad code")
+        check(f"and so does {' '.join(args)}", got[:3] == want[:3], str(got))
     listed = rbw.run("list", env=quiet).stdout.splitlines()
     check("list still lists them", "Read broken" in listed)
     result = rbw.run("get", "Read broken", "--field", "pin", env=quiet)
@@ -1715,7 +1751,7 @@ def undecryptable_values(rbw, quiet, seal, create):
     check("get --list-fields fails when a custom field's name doesn't decrypt",
           status == 1 and out == "" and "name of custom field 1" in message, message)
     check("which get NAME doesn't need", get("Read bad name") == "named\n")
-    return [broken, no_code, empty, missing, bad_name]
+    return [broken, no_code, empty, missing, note, bad_code, bad_name]
 
 
 def unreadable_folder(rbw, quiet, call, seal, create):
@@ -1843,11 +1879,13 @@ def faked_lines(rbw, quiet, seal, create):
     check("nor of search", found == line, repr(found))
     check("list --raw has the name as it is",
           name in [entry["name"] for entry in raw], str(raw))
-    fields = out("get", fake, "--list-fields")
-    check("a field's name can't make a line of --list-fields",
-          "pin?password\n" in fields and fields.count("password") == 2, repr(fields))
-    fields = out("get", fake, "--list-editable-fields")
-    check("nor of --list-editable-fields", "pin?password\n" in fields, repr(fields))
+    fields = rbw.run("get", fake, "--list-fields", env=quiet)
+    check("a field's name can't make a line of --list-fields, and a note says so",
+          "pin?password\n" in fields.stdout and fields.stdout.count("password") == 2
+          and "--raw for the exact value" in fields.stderr, str(fields))
+    fields = rbw.run("get", fake, "--list-editable-fields", env=quiet)
+    check("nor of --list-editable-fields", "pin?password\n" in fields.stdout
+          and "--raw for the exact value" in fields.stderr, str(fields))
     uris = rbw.run("get", fake, "--field", "uris", env=quiet)
     check("an address can't make a line among the others, and a note says so",
           uris.stdout == "https://a.example?https://b.example\nhttps://c.example\n"
@@ -1860,6 +1898,22 @@ def faked_lines(rbw, quiet, seal, create):
           out("get", fake) == password + "\n"
           and out("get", fake, "--field", "notes") == "a\n\tb\n"
           and out("get", fake, "--field", "pin") == "12\n\t34\n")
+    # JSON has the name as it is, although a terminal would act on the text
+    primary, secondary = os.openpty()
+    try:
+        subprocess.run(
+            [os.path.join(BIN, "rbw"), "get", name, "--field", "nonsense", "--clipboard"],
+            stderr=secondary, timeout=120,
+            env={**rbw.env, **quiet, "RBW_ERROR_FORMAT": "json"})
+        shown = os.read(primary, 65536).decode()
+    finally:
+        os.close(secondary)
+        os.close(primary)
+    # the last line, after any warnings; splitlines would cut the name too
+    error = json.loads(shown.strip().split("\n")[-1])
+    check("an error in JSON has a name as it is, on a terminal too",
+          error["code"] == "not_found" and f"'{name}' had no nonsense" in error["message"],
+          str(error))
     return [fake]
 
 

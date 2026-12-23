@@ -87,7 +87,7 @@ value. Some codes carry more:
 | `missing_revision` | `rbw` has no revision date for the entry, so it can't tell whether the entry changed; run `rbw sync` and try again |
 | `local_state` | the server accepted the change, but the local follow-up failed (refresh, read-back, or output); run `rbw sync` and do not retry the write |
 | `forbidden` | the server refused, for example an entry in a read-only collection |
-| `unsupported` | `rbw` can't do this yet, for example decrypt a value encrypted with an algorithm it doesn't support |
+| `unsupported` | `rbw` can't do this yet, for example decrypt a value encrypted with an algorithm it doesn't support, or can't do it here, such as copy without a clipboard |
 | `invalid_input` | the input or the arguments are wrong, or the file that `ca_cert_path` names can't be used |
 | `network` | the server can't be reached, or the connection failed before its whole answer came |
 | `wrong_server` | the server's address leads to something that isn't a Bitwarden server, such as a web site or a wrong path |
@@ -1042,8 +1042,9 @@ as in the vault in a pipe, and on a terminal, those it would act on are `?`
 too. The same goes for the other output with a line for each thing:
 `--list-fields` and `--list-editable-fields`, `rbw get --field uris` and
 `--field address`, `rbw history`, `rbw attachment list` and `rbw profiles`.
-When that changes an address or an old password, a note on stderr says so. The
-exact values are in the JSON of `--raw` and `rbw item`. Any other value that
+When that changes an address, an old password or a name that `--list-fields`
+or `--list-editable-fields` prints, a note on stderr says so. The exact values
+are in the JSON of `--raw` and `rbw item`. Any other value that
 `rbw get` prints is exact in a pipe, line breaks included. So are the values
 of `rbw get --full`, where a line can then be part of the value before it:
 read `--raw` in a program.
@@ -1069,7 +1070,19 @@ history doesn't decrypt, `rbw edit` when what it edits doesn't (the password
 and notes in the editor, or the field of `--field`), and `rbw remove` only
 warns. A value that the entry doesn't have is no failure: `rbw get` prints
 nothing, says so on stderr and exits 0, and an empty value prints an empty
-line.
+line. `rbw code` fails with `not_found` for an entry without a TOTP secret. A
+secret that makes no code fails both it and `rbw get --field totp`.
+
+With `--clipboard`, `rbw get` and `rbw code` print nothing on stdout. They copy
+all that they would have printed (every line of `--full`, the JSON of `--raw`,
+the names of `--list-fields`), at once and without the line break at its end,
+and every value as it is. When that can't be done, they fail with status 1, so
+that a paste after a success never gives what was copied before: with
+`not_found` when there is nothing to copy, as for a value that the entry
+doesn't have (but a linked field whose value `rbw` doesn't have prints an empty
+line, and so copies an empty text), and with `unsupported` when `rbw-agent` has
+no clipboard, as one that was started outside a desktop session, for example
+over SSH.
 
 `rbw list` and `rbw search` go on past a username, an address, notes or a
 custom field that doesn't decrypt: it is left out, so it matches nothing,

@@ -40,6 +40,23 @@
 * A relative `client_cert_path` is saved as an absolute one. The agent runs in
   another folder and couldn't find the file. Set yours again if it is
   relative.
+* `rbw get --clipboard` and `rbw code --clipboard` fail when nothing could be
+  copied. They exited with status 0, so that pasting gave what was copied
+  before. In JSON, the error is `unsupported` when `rbw-agent` has no
+  clipboard, as over SSH, and `not_found` when the entry doesn't have the
+  value.
+* `rbw get --full --clipboard` copies all of the entry. It copied line after
+  line, which left only the last one, and printed the notes.
+* `rbw get --clipboard` with `--raw`, `--list-fields` or
+  `--list-editable-fields` copies what these show. It printed it, for `--raw`
+  with every secret of the entry.
+* `rbw get --field totp` fails when the secret makes no code, as `rbw code`
+  does. It printed a warning and exited with status 0. For a value that the
+  entry doesn't have, `rbw get --field` now says so on stderr.
+* In JSON, the error of `rbw code` for an entry without a TOTP secret is
+  `not_found`. It was `other`.
+* `rbw get --list-fields` and `--list-editable-fields` say on stderr when a
+  line break or a tab in a field's name was shown as `?`.
 * rbw-ng builds with Rust 1.88 again, as its README says. A dependency of
   1.24.0 needed 1.89.
 
