@@ -1100,12 +1100,7 @@ def shared_lookalikes(rbw, quiet, call, seal, owner_id, org_id, collection_id):
     # has the address
     planted(site.removeprefix("https://"))
     rbw.run("sync", env=quiet)
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin",
-                          "git-credential-rbw")
-    result = subprocess.run(["sh", helper, "get"],
-                            input="protocol=https\nhost=forge.example.net\n\n",
-                            capture_output=True, text=True, env={**rbw.env, **quiet},
-                            timeout=120)
+    result = git_credential(rbw, quiet, "forge.example.net")
     check("git-credential-rbw stops at an address several entries have",
           result.returncode != 0 and result.stdout == ""
           and "multiple entries found" in result.stderr, str(result))
@@ -1510,6 +1505,96 @@ def read_commands(rbw, quiet, server, email, password):
     for cipher in created:
         rbw.run("item", "delete", cipher, env=quiet)
     unreadable_folder(rbw, quiet, call, seal, create)
+    credential_in_old_folder(rbw, quiet, call, seal, create)
+
+
+def script(name):
+    """The path of a script in bin/."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", name)
+
+
+def git_credential(rbw, quiet, host):
+    return subprocess.run(["sh", script("git-credential-rbw"), "get"],
+                          input=f"protocol=https\nhost={host}\n\n",
+                          capture_output=True, text=True, env={**rbw.env, **quiet},
+                          timeout=120)
+
+
+def scripts(rbw, quiet):
+    """The scripts in bin/ that give an entry to git, fzf and rofi, with
+    entries whose text is made to mislead them."""
+    created = []
+
+    def login(name, password, username="me", **item):
+        entry = rbw.json("item", "create", env=quiet, stdin=json.dumps({
+            "type": 1, "name": name, **item,
+            "login": {"username": username, "password": password,
+                      "uris": [{"uri": item.pop("uri")}] if "uri" in item else []}}))
+        created.append(entry["id"])
+
+    credential = lambda host: git_credential(rbw, quiet, host)
+
+    forged = "x\npassword=evil\nusername=evil\nUsername: evil\nURI: evil\n    \"password\": \"evil\","
+    odd = "p\"\\n\\\\t%s\t$x \u00e9`' \\"
+    login("Git notes", odd, username="me \\\"", notes=forged, uri="https://notes.git.example",
+          fields=[{"type": 0, "name": forged, "value": forged}])
+    result = credential("notes.git.example")
+    check("git-credential-rbw gives the exact password and username, and nothing of the notes",
+          result.returncode == 0
+          and result.stdout == f"password={odd}\nusername=me \\\"\n", str(result))
+    login("Git no user", "only-password", username=None, uri="https://nouser.git.example")
+    check("the password alone if there is no username",
+          credential("nouser.git.example").stdout == "password=only-password\n")
+    login("Git username", "pw", username="me\nhost=evil.example", uri="https://user.git.example")
+    login("Git password", "pw\nusername=evil", uri="https://pw.git.example")
+    for host in ("user.git.example", "pw.git.example"):
+        result = credential(host)
+        check(f"and nothing for a value with a line break ({host})",
+              result.returncode != 0 and result.stdout == "" and "line break" in result.stderr,
+              str(result))
+
+    if subprocess.run(["perl", "-MJSON::PP", "-e1"], capture_output=True).returncode != 0:
+        skip("rbw-fzf and rbw-rofi", "Perl's JSON::PP module")
+    else:
+        # two that look the same in the list
+        login("Pick/one two", "first", username="a'b")
+        login("Pick", "second", username="one two/a'b")
+        login("Pay\u200dpal\u00ad \u2764\ufe0f", "lookalike", username="x\ty")
+        folder = tempfile.mkdtemp(prefix="rbw-pickers-")
+        clip = os.path.join(folder, "clip")
+        fakes = {
+            # each picks the first or the last line that has $WANT
+            "fzf": 'grep -aF "$WANT" | $WHICH -n 1',
+            "rofi": 'n=$(grep -nF "$WANT" | $WHICH -n 1); [ "$n" ] && echo $((${n%%:*} - 1))',
+            "xclip": 'cat > "$CLIP"',
+        }
+        for name, body in fakes.items():
+            with open(os.path.join(folder, name), "w") as file:
+                file.write(f"#!/bin/sh\n{body}\n")
+            os.chmod(os.path.join(folder, name), 0o755)
+
+        def picks(picker, want, which="head"):
+            result = subprocess.run(
+                ["bash", script(picker)], capture_output=True, text=True, timeout=120,
+                env={**rbw.env, **quiet, "PATH": f"{folder}:{rbw.env['PATH']}",
+                     "CLIP": clip, "WANT": want, "WHICH": which})
+            if picker == "rbw-fzf" or result.returncode != 0:
+                return result.stdout
+            with open(clip) as file:
+                return file.read()
+
+        try:
+            for picker in ("rbw-fzf", "rbw-rofi"):
+                check(f"{picker} gives the password of the entry that was picked",
+                      {picks(picker, "Pick/one two/a'b", which) for which in ("head", "tail")}
+                      == {"first\n", "second\n"}
+                      and picks(picker, "Pay?pal? \u2764\ufe0f/x?y") == "lookalike\n"
+                      and picks(picker, "Git notes") == odd + "\n")
+                check("and nothing if none was", picks(picker, "Not there") == "")
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+    for entry in created:
+        rbw.run("item", "delete", entry, env=quiet)
 
 
 def archived_entries(rbw, quiet, call, seal, create):
@@ -1651,6 +1736,28 @@ def unreadable_folder(rbw, quiet, call, seal, create):
         rbw.run("item", "delete", entry, env=quiet)
         call(f"/api/folders/{folder['id']}", method="DELETE")
         rbw.run("sync", env=quiet)
+
+
+def credential_in_old_folder(rbw, quiet, call, seal, create):
+    """git-credential-rbw needs only the username and the password, not a
+    folder's name of a type that rbw doesn't read, which lookups go past."""
+    name = encrypt(secrets.token_bytes(32), secrets.token_bytes(32), b"x")
+    folder = call("/api/folders", {"name": f"1.{name.split('.', 1)[1]}"})["id"]
+    odd = "in \\n folder\\\\"
+    for host, password, output in (
+            ("odd.old.example", odd, f"password={odd}\nusername=me\\\n"),
+            ("lines.old.example", "two\nlines", "")):
+        entry = create(host, folderId=folder, login={
+            "username": seal("me\\"), "password": seal(password),
+            "uris": [{"uri": seal(f"https://{host}")}]})
+        rbw.run("sync", env=quiet)
+        result = git_credential(rbw, quiet, host)
+        call(f"/api/ciphers/{entry}", method="DELETE")
+        check(f"git-credential-rbw doesn't need the folder's name ({host})",
+              result.stdout == output and (result.returncode == 0) == bool(output)
+              and ("line break" in result.stderr) != bool(output), str(result))
+    call(f"/api/folders/{folder}", method="DELETE")
+    rbw.run("sync", env=quiet)
 
 
 def custom_fields(rbw, quiet, call, seal, create):
@@ -4481,6 +4588,7 @@ def scenario(server, password):
         untrusted_local_copies(rbw, quiet, password, before, item_id)
         minted_values(rbw)
         read_commands(rbw, quiet, server, email, password)
+        scripts(rbw, quiet)
         # what an agent leaves that quits between writing the vault and
         # renaming it into place
         saved = [os.path.join(folder, name) for folder, _, files in os.walk(home)
@@ -6057,7 +6165,8 @@ class Proxy:
     of the notifications without an answer."""
 
     USER = "proxy-user"
-    PASSWORD = "proxy-pass"
+    # with an @, which has to be written %40 in an address, but often isn't
+    PASSWORD = "first-half@second-half"
 
     def __init__(self, server, storage=None):
         import socketserver
@@ -6227,8 +6336,13 @@ def proxies(server, password):
         proxy.silent = True
         started = time.time()
         rbw.run("login", "--password-stdin", stdin=password, env=quiet)
-        note = rbw.json("item", "create", env=quiet, stdin=json.dumps({
-            "type": 2, "name": "Behind a proxy", "notes": "x"}))["id"]
+        created = rbw.run("item", "create", env=quiet, stdin=json.dumps({
+            "type": 2, "name": "Behind a proxy", "notes": "x"}))
+        note = json.loads(created.stdout)["id"]
+        check("rbw's own logs don't hold the proxy's password",
+              "TRACE" in created.stderr
+              and not any(half in created.stderr for half in proxy.PASSWORD.split("@")),
+              created.stderr)
         rbw.run("sync")
         check("login, writes and sync go through an HTTP proxy, and don't wait for "
               "notifications that it leaves unanswered",
@@ -6256,7 +6370,8 @@ def proxies(server, password):
               not proxy.token_seen)
         logs = agent_logs(home)
         check("the agent's logs hold neither the proxy's password nor a token",
-              "vault.invalid" in logs and proxy.PASSWORD not in logs
+              "vault.invalid" in logs
+              and not any(half in logs for half in proxy.PASSWORD.split("@"))
               and b64(f"{proxy.USER}:{proxy.PASSWORD}".encode()) not in logs
               and "access_token=ey" not in logs)
 
