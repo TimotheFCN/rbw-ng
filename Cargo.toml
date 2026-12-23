@@ -4,6 +4,8 @@ version = "1.24.0"
 authors = ["Jesse Luehrs <doy@tozt.net>", "rbw-ng contributors"]
 edition = "2021"
 rust-version = "1.88.0"
+# cargo update keeps to versions that build with that
+resolver = "3"
 
 description = "Unofficial Bitwarden CLI, a maintained continuation of rbw"
 repository = "https://github.com/TimotheFCN/rbw-ng"

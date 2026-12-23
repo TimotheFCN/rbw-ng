@@ -40,6 +40,8 @@
 * A relative `client_cert_path` is saved as an absolute one. The agent runs in
   another folder and couldn't find the file. Set yours again if it is
   relative.
+* rbw-ng builds with Rust 1.88 again, as its README says. A dependency of
+  1.24.0 needed 1.89.
 
 ## [1.24.0] - 2026-12-23
 
