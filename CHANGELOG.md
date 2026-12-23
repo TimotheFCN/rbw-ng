@@ -2,13 +2,39 @@
 
 ## [Unreleased]
 
+### Added
+
+* `rbw config set ca_cert_path PATH` names a PEM file with certificates to
+  trust besides the system's: that of a private certificate authority, or a
+  server's own. It works the same on Linux and macOS, for the server, its
+  notifications, the hosts of attachments and `https` proxies. Before, this
+  took `SSL_CERT_FILE` in the environment of the agent.
+
 ### Changed
 
+* On macOS, macOS itself now checks the servers' certificates, as it does for
+  Safari. A certificate that the Keychain trusts works, and one that was
+  revoked doesn't. One that Safari refuses now fails in rbw too: a server's
+  certificate has to be made for servers (`serverAuth`), also when it comes from
+  a private authority, and to last for 825 days at most.
+* On macOS, rbw no longer reads `SSL_CERT_FILE` and `SSL_CERT_DIR`. Use
+  `ca_cert_path`, or add the certificate to the Keychain.
+* On a system without any certificates, such as a small container, the error
+  of an `https` request says so. It said `UnknownIssuer`.
 * rbw-ng is no longer built or tested for Android, as nobody is known to use
   it there. It can come back if people ask for it.
 * The `clipboard` Cargo feature is gone, since only Android builds turned it
   off. `--clipboard` is always there; leave `clipboard` out of `--features`
   when you build rbw-ng yourself.
+
+### Fixed
+
+* An `https` proxy that asks for a client certificate now also gets it
+  (`client_cert_path`) for the notifications of an `http` server, as it did
+  for other requests. The agent couldn't listen to them there.
+* A relative `client_cert_path` is saved as an absolute one. The agent runs in
+  another folder and couldn't find the file. Set yours again if it is
+  relative.
 
 ## [1.24.0] - 2026-12-23
 

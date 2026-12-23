@@ -80,8 +80,10 @@ async fn open_hub(access_token: &str) -> anyhow::Result<Websocket> {
 // proxy, with the same headers and certificates.
 pub struct Connector {
     http: reqwest::Client,
+    // for the request that `http` can't make, as it has them (see
+    // tunnel_for)
     headers: axum::http::HeaderMap,
-    // those that `http` uses
+    tls: rbw::tls::Tls,
     proxies: rbw::proxy::Proxies,
 }
 
@@ -90,6 +92,7 @@ impl Connector {
         Ok(Self {
             http: client.notifications_client()?,
             headers: client.notifications_headers(),
+            tls: client.notifications_tls(),
             proxies: rbw::proxy::Proxies::from_env(),
         })
     }
@@ -99,6 +102,7 @@ impl Connector {
         Self {
             http,
             headers: axum::http::HeaderMap::new(),
+            tls: rbw::tls::Tls::default(),
             proxies: rbw::proxy::Proxies::none(),
         }
     }
@@ -133,7 +137,9 @@ impl Connector {
             // the address holds the access token
             .map_err(reqwest::Error::without_url)?;
         let response = if let Some(proxy) = self.tunnel_for(request.url())? {
-            send_through_tunnel(&proxy, request).await?
+            // loads the system's certificates, so not before it is needed
+            send_through_tunnel(&proxy, self.tls.client_config()?, request)
+                .await?
         } else {
             self.http
                 .execute(request)
@@ -173,6 +179,7 @@ impl Connector {
 
 async fn send_through_tunnel(
     proxy: &matcher::Intercept,
+    tls: rustls::ClientConfig,
     request: reqwest::Request,
 ) -> anyhow::Result<reqwest::Response> {
     // with its port, as the tunnel's would be 443 otherwise
@@ -199,7 +206,7 @@ async fn send_through_tunnel(
     #[cfg(target_os = "linux")]
     tcp.set_tcp_user_timeout(Some(keepalive * 2));
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()?
+        .with_tls_config(tls)
         .https_or_http()
         .enable_http1()
         .wrap_connector(tcp);

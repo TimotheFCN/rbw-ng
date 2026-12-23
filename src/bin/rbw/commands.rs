@@ -1780,8 +1780,12 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
             config.notifications_url = Some(value.to_string());
         }
         "client_cert_path" => {
-            config.client_cert_path =
-                Some(std::path::PathBuf::from(value.to_string()));
+            config.client_cert_path = Some(absolute(value)?);
+        }
+        "ca_cert_path" => {
+            config.ca_cert_path = Some(absolute(value)?);
+            // a file that doesn't work would fail every request
+            config.tls().without_client_cert().client_config()?;
         }
         "lock_timeout" => {
             let timeout = value
@@ -1900,6 +1904,7 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         "ui_url" => config.ui_url = None,
         "notifications_url" => config.notifications_url = None,
         "client_cert_path" => config.client_cert_path = None,
+        "ca_cert_path" => config.ca_cert_path = None,
         "lock_timeout" => {
             config.lock_timeout = rbw::config::default_lock_timeout();
         }
@@ -1925,6 +1930,16 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
     }
     config.save()?;
     apply_config(key)
+}
+
+// The agent runs in another folder than the one that a path is relative to.
+fn absolute(path: &str) -> anyhow::Result<std::path::PathBuf> {
+    std::path::absolute(path).map_err(|e| {
+        rbw::error::coded(
+            rbw::protocol::ErrorCode::InvalidInput,
+            format!("invalid path: {e}"),
+        )
+    })
 }
 
 // `rbw config set extra_headers.NAME VALUE` sets one header.

@@ -1129,8 +1129,13 @@ fn main() {
         e.exit()
     });
 
+    // The verifier of certificates logs each one that it refuses, which the
+    // error says too, and a program that reads the error as JSON expects
+    // nothing before it. The agent logs to a file, and leaves it on: only the
+    // log says why it couldn't read the system's certificates.
     env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info"),
+        env_logger::Env::default()
+            .default_filter_or("info,rustls_platform_verifier=off"),
     )
     .format(|buf, record| {
         let out = format!("{}: {}", record.level(), record.args());

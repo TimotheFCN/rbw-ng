@@ -88,7 +88,7 @@ value. Some codes carry more:
 | `local_state` | the server accepted the change, but the local follow-up failed (refresh, read-back, or output); run `rbw sync` and do not retry the write |
 | `forbidden` | the server refused, for example an entry in a read-only collection |
 | `unsupported` | `rbw` can't do this yet, for example decrypt a value encrypted with an algorithm it doesn't support |
-| `invalid_input` | the input or the arguments are wrong |
+| `invalid_input` | the input or the arguments are wrong, or the file that `ca_cert_path` names can't be used |
 | `network` | the server can't be reached, or the connection failed before its whole answer came |
 | `wrong_server` | the server's address leads to something that isn't a Bitwarden server, such as a web site or a wrong path |
 | `server` | the server answered with an error; `status` is its HTTP status, if any |
@@ -426,6 +426,57 @@ followed only within its scheme, host and port, or from `http` to `https` on
 the same host at the usual ports, so that the certificate and the headers go
 to no other server. Any other redirect is an error that says so.
 
+### Certificates
+
+The operating system says which servers' certificates `rbw` and the agent
+trust:
+
+* On macOS, macOS checks them itself. rbw takes those that Safari takes: what
+  the Keychain trusts, unless it was revoked. `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` count for nothing.
+* On Linux, rbw checks them against the system's certificates
+  (`ca-certificates`), or against those that `SSL_CERT_FILE` or
+  `SSL_CERT_DIR` names instead. Without any, only `http` servers can be
+  reached.
+
+For a server whose certificate comes from a private certificate authority,
+name the authority's certificate:
+
+```sh
+rbw config set ca_cert_path ~/my-authority.pem
+```
+
+The file is in PEM format and can hold several certificates. rbw trusts them
+besides the system's, for all of its connections: to the server, for its
+notifications, to the hosts that attachments are on, and to `https://`
+proxies. That is all they change: a server's certificate must still be valid
+and name the server. A file that can't be read or has no certificate
+fails `rbw config set`, and later every request, with `invalid_input`.
+`rbw config unset ca_cert_path` goes back to the system's certificates alone.
+The agent reads the file when it first needs it. After changing what the file
+holds, run `rbw stop-agent`.
+
+`ca_cert_path` can also name the server's own certificate, if it signed it
+itself. One that works on both systems names the server as a DNS name or
+address (`subjectAltName`), is for servers, lasts for 825 days at most, as macOS
+asks for, and isn't marked as an authority's, which rbw refuses on Linux with
+`CaUsedAsEndEntity`:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
+  -days 825 -subj "/CN=vault.example.com" \
+  -addext "subjectAltName=DNS:vault.example.com" \
+  -addext "extendedKeyUsage=serverAuth" \
+  -addext "basicConstraints=critical,CA:FALSE"
+```
+
+On macOS, a server's certificate from a private authority has to meet the first
+three of these conditions too.
+
+`client_cert_path` names a PEM file with the certificate that rbw shows to a
+server that asks for one, and its key. An `https://` proxy that asks gets it
+too (see [Proxies](#proxies)).
+
 ### Proxies
 
 `rbw` and the agent send their requests through the proxy that
@@ -461,7 +512,9 @@ errors and logs leave them out.
 An `https://` proxy that asks for a client certificate gets the one that
 `client_cert_path` sets for the server, as rbw can't keep one for each. With
 that setting, only use such a proxy if it may see the certificate, or reach
-it with one of the other schemes.
+it with one of the other schemes. Requests to other hosts than the server, such
+as the storage of attachments, don't offer the certificate, not to the proxy
+either: one that requires it refuses them.
 
 `HTTPS_PROXY` and `HTTP_PROXY` go before `ALL_PROXY`, and a name in upper case
 goes before the same one in lower case. A value that rbw can't use, such as

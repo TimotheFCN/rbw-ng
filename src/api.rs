@@ -12,6 +12,7 @@ use crate::json::{
 };
 use crate::proxy::{Proxies, UseProxies as _};
 use crate::refusal::{one_line, Body, Refused as _, RefusedAsync as _};
+use crate::tls::Tls;
 
 #[derive(
     serde_repr::Serialize_repr,
@@ -2022,22 +2023,16 @@ fn lock_clients() -> std::sync::MutexGuard<'static, ClientCache> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// The shared client, with what it was made from: the client certificate's
-// path and the extra headers, which decide its headers and redirects.
-struct ClientCache(
-    Option<(
-        Option<std::path::PathBuf>,
-        axum::http::HeaderMap,
-        reqwest::Client,
-    )>,
-);
+// The shared client, with what it was made from: whom it trusts, its client
+// certificate, and the extra headers. The last two decide its redirects too.
+struct ClientCache(Option<(Tls, axum::http::HeaderMap, reqwest::Client)>);
 
 impl ClientCache {
     fn get(&self, for_client: &Client) -> Option<reqwest::Client> {
         self.0
             .as_ref()
-            .filter(|(client_cert_path, extra_headers, _)| {
-                *client_cert_path == for_client.client_cert_path
+            .filter(|(tls, extra_headers, _)| {
+                *tls == for_client.tls
                     && *extra_headers == for_client.extra_headers
             })
             .map(|(_, _, client)| client.clone())
@@ -2045,7 +2040,7 @@ impl ClientCache {
 
     fn put(&mut self, for_client: &Client, client: reqwest::Client) {
         self.0 = Some((
-            for_client.client_cert_path.clone(),
+            for_client.tls.clone(),
             for_client.extra_headers.clone(),
             client,
         ));
@@ -2069,27 +2064,21 @@ fn build_blocking(
         .map_err(|source| Error::CreateReqwestClient { source })
 }
 
-// What every HTTP client of rbw's starts from. It has nothing that is for the
-// server alone, and follows no redirect unless told how.
-fn client_builder(proxies: &Proxies) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+// What every HTTP client of rbw's starts from. It follows no redirect unless
+// told how.
+fn client_builder(
+    proxies: &Proxies,
+    tls: &Tls,
+) -> Result<reqwest::ClientBuilder> {
+    let mut tls = tls.client_config()?;
+    // the one that rbw's reqwest speaks, which it would name by itself
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(reqwest::Client::builder()
         .proxies(proxies)
+        .use_preconfigured_tls(tls)
         .user_agent(user_agent())
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-}
-
-// For the contents of an attachment at another host than the server.
-fn storage_client_builder(
-    proxies: &Proxies,
-    server: &url::Url,
-    url: &url::Url,
-) -> reqwest::ClientBuilder {
-    client_builder(proxies).dns_resolver(std::sync::Arc::new(StorageLookup {
-        server: server.clone(),
-        url: url.clone(),
-        ipv4_first: proxies.want_ipv4(),
-    }))
+        .connect_timeout(CONNECT_TIMEOUT))
 }
 
 fn user_agent() -> String {
@@ -2328,7 +2317,7 @@ pub struct Client {
     base_url: String,
     identity_url: String,
     ui_url: String,
-    client_cert_path: Option<std::path::PathBuf>,
+    tls: Tls,
     // already checked by Config::extra_headers
     extra_headers: axum::http::HeaderMap,
 }
@@ -2352,15 +2341,14 @@ impl Client {
         base_url: &str,
         identity_url: &str,
         ui_url: &str,
-        client_cert_path: Option<&std::path::Path>,
+        tls: Tls,
         extra_headers: axum::http::HeaderMap,
     ) -> Self {
         Self {
             base_url: base_url.to_string(),
             identity_url: identity_url.to_string(),
             ui_url: ui_url.to_string(),
-            client_cert_path: client_cert_path
-                .map(std::path::Path::to_path_buf),
+            tls,
             extra_headers,
         }
     }
@@ -2395,7 +2383,7 @@ impl Client {
     fn redirect_policy(&self) -> reqwest::redirect::Policy {
         let receives = match (
             self.extra_headers.is_empty(),
-            self.client_cert_path.is_none(),
+            self.tls.client_cert_path.is_none(),
         ) {
             (true, true) => None,
             (false, true) => Some("the extra_headers"),
@@ -2449,22 +2437,17 @@ impl Client {
         &self,
         headers: axum::http::HeaderMap,
     ) -> Result<reqwest::ClientBuilder> {
-        let mut builder =
-            client_builder(&self.proxies()?).default_headers(headers);
-        if let Some(file) = &self.client_cert_path {
-            let identity = std::fs::read(file).map_err(|source| {
-                Error::LoadClientCert {
-                    source,
-                    file: file.clone(),
-                }
-            })?;
-            builder = builder.identity(
-                reqwest::Identity::from_pem(&identity).map_err(|source| {
-                    Error::CreateReqwestClient { source }
-                })?,
-            );
-        }
-        Ok(builder)
+        Ok(client_builder(&self.proxies()?, &self.tls)?
+            .default_headers(headers))
+    }
+
+    // For requests to another host, such as the storage of attachments, which
+    // gets nothing that is for the server.
+    fn other_host_client_builder(
+        &self,
+        proxies: &Proxies,
+    ) -> Result<reqwest::ClientBuilder> {
+        client_builder(proxies, &self.tls.without_client_cert())
     }
 
     fn async_client_builder(&self) -> Result<reqwest::ClientBuilder> {
@@ -2508,8 +2491,13 @@ impl Client {
         )
     }
 
-    // The headers that client sends, for the one request it can't make (see
+    // The TLS settings of that client, for the one request it can't make (see
     // rbw-agent's notifications.rs).
+    pub fn notifications_tls(&self) -> Tls {
+        self.tls.clone()
+    }
+
+    // The headers that client sends, for the same request.
     pub fn notifications_headers(&self) -> axum::http::HeaderMap {
         let mut headers = self.default_headers();
         headers.insert(
@@ -3314,7 +3302,9 @@ impl Client {
             } else if let Some(elsewhere) = &elsewhere {
                 elsewhere
             } else {
-                elsewhere.insert(build_blocking(client_builder(&proxies))?)
+                elsewhere.insert(build_blocking(
+                    self.other_host_client_builder(&proxies)?,
+                )?)
             };
             let res = client
                 .get(url.clone())
@@ -3438,7 +3428,7 @@ impl Client {
             let builder = if at_server {
                 self.server_client_builder(self.extra_headers.clone())?
             } else {
-                storage_client_builder(&proxies, &server, &url)
+                self.storage_client_builder(&proxies, &server, &url)?
             };
             // the file as it is, which the sizes are of
             let client = build_blocking(builder.no_gzip())?;
@@ -3717,7 +3707,7 @@ impl Client {
                 let builder = if server.origin() == url.origin() {
                     self.server_client_builder(self.extra_headers.clone())?
                 } else {
-                    storage_client_builder(&proxies, &server, &url)
+                    self.storage_client_builder(&proxies, &server, &url)?
                 };
                 build(upload_client_builder(builder))?
                     .put(url)
@@ -3799,6 +3789,22 @@ impl Client {
         storage_allowed(&server, &url, resolve)
             .map_err(|reason| Error::UploadAddress { reason })?;
         Ok(url)
+    }
+
+    // For the contents of an attachment at another host than the server.
+    fn storage_client_builder(
+        &self,
+        proxies: &Proxies,
+        server: &url::Url,
+        url: &url::Url,
+    ) -> Result<reqwest::ClientBuilder> {
+        Ok(self.other_host_client_builder(proxies)?.dns_resolver(
+            std::sync::Arc::new(StorageLookup {
+                server: server.clone(),
+                url: url.clone(),
+                ipv4_first: proxies.want_ipv4(),
+            }),
+        ))
     }
 
     // The attachments of a cipher as the server has them now: their ids and
@@ -4872,7 +4878,7 @@ mod tests {
 
     #[test]
     fn a_shared_http_client_is_for_the_same_settings_only() {
-        let client = |cert: Option<&str>, header: Option<&'static str>| {
+        let client = |tls: Tls, header: Option<&'static str>| {
             let mut headers = axum::http::HeaderMap::new();
             if let Some(value) = header {
                 headers.insert(
@@ -4884,23 +4890,34 @@ mod tests {
                 "https://example.com/api",
                 "https://example.com/identity",
                 "https://example.com",
-                cert.map(std::path::Path::new),
+                tls,
                 headers,
             )
         };
         let mut cache = ClientCache(None);
-        let plain = client(None, None);
+        let plain = client(Tls::default(), None);
         assert!(cache.get(&plain).is_none());
         cache.put(&plain, reqwest::Client::new());
         assert!(cache.get(&plain).is_some());
-        assert!(cache.get(&client(None, None)).is_some());
-        assert!(cache.get(&client(Some("/cert.pem"), None)).is_none());
-        assert!(cache.get(&client(None, Some("a"))).is_none());
+        assert!(cache.get(&client(Tls::default(), None)).is_some());
+        assert!(cache.get(&client(Tls::default(), Some("a"))).is_none());
+        for tls in [
+            Tls {
+                client_cert_path: Some("/cert.pem".into()),
+                ..Tls::default()
+            },
+            Tls {
+                ca_cert_path: Some("/cert.pem".into()),
+                ..Tls::default()
+            },
+        ] {
+            assert!(cache.get(&client(tls, None)).is_none());
+        }
 
-        let with_header = client(None, Some("a"));
+        let with_header = client(Tls::default(), Some("a"));
         cache.put(&with_header, reqwest::Client::new());
         assert!(cache.get(&with_header).is_some());
-        assert!(cache.get(&client(None, Some("b"))).is_none());
+        assert!(cache.get(&client(Tls::default(), Some("b"))).is_none());
         assert!(cache.get(&plain).is_none());
     }
 
@@ -4949,7 +4966,10 @@ mod tests {
             stream.write_all(response.as_bytes()).unwrap();
         });
         let url = format!("http://{addr}");
-        (Client::new(&url, &url, &url, None, extra_headers), head_rx)
+        (
+            Client::new(&url, &url, &url, Tls::default(), extra_headers),
+            head_rx,
+        )
     }
 
     fn cloudflare_headers() -> axum::http::HeaderMap {
@@ -5027,8 +5047,13 @@ mod tests {
             ("/icons/a.example/icon.png", 302, "/cache/a.png".into(), b""),
             ("/cache/a.png", 200, String::new(), b"\x89PNG"),
         ]);
-        let client =
-            Client::new(&url, &url, &url, None, cloudflare_headers());
+        let client = Client::new(
+            &url,
+            &url,
+            &url,
+            Tls::default(),
+            cloudflare_headers(),
+        );
         assert_eq!(
             client.icon(&format!("{url}/icons"), "a.example").unwrap(),
             Some(b"\x89PNG".to_vec())
@@ -5049,8 +5074,13 @@ mod tests {
             format!("{elsewhere}/a.png"),
             b"",
         )]);
-        let client =
-            Client::new(&url, &url, &url, None, axum::http::HeaderMap::new());
+        let client = Client::new(
+            &url,
+            &url,
+            &url,
+            Tls::default(),
+            axum::http::HeaderMap::new(),
+        );
         assert_eq!(
             client.icon(&format!("{url}/icons"), "a.example").unwrap(),
             None
@@ -5068,23 +5098,22 @@ mod tests {
             // the same host, at another port
             ("/away", 302, format!("{elsewhere}/end"), b""),
         ]);
-        let cert = std::path::Path::new("/cert.pem");
+        let cert = || Tls {
+            client_cert_path: Some("/cert.pem".into()),
+            ..Tls::default()
+        };
         let none = axum::http::HeaderMap::new;
-        for (cert, headers, receives) in [
-            (None, none(), None),
-            (None, cloudflare_headers(), Some("the extra_headers")),
+        for (tls, headers, receives) in [
+            (Tls::default(), none(), None),
             (
-                Some(cert),
-                none(),
-                Some("the certificate of client_cert_path"),
-            ),
-            (
-                Some(cert),
+                Tls::default(),
                 cloudflare_headers(),
-                Some("the extra_headers and"),
+                Some("the extra_headers"),
             ),
+            (cert(), none(), Some("the certificate of client_cert_path")),
+            (cert(), cloudflare_headers(), Some("the extra_headers and")),
         ] {
-            let client = Client::new(&url, &url, &url, cert, headers);
+            let client = Client::new(&url, &url, &url, tls, headers);
             let http = reqwest::blocking::Client::builder()
                 .redirect(client.redirect_policy())
                 .no_proxy()
@@ -5310,8 +5339,13 @@ mod tests {
             ("/f?token=secret", 302, "/g?token=secret".into(), b""),
             ("/g?token=secret", 200, String::new(), b"contents"),
         ]);
-        let client =
-            Client::new(&url, &url, &url, None, cloudflare_headers());
+        let client = Client::new(
+            &url,
+            &url,
+            &url,
+            Tls::default(),
+            cloudflare_headers(),
+        );
         assert_eq!(
             file(&client, &format!("{url}/f?token=secret"), 8).unwrap(),
             b"contents"
@@ -5330,8 +5364,13 @@ mod tests {
             mock_icons(vec![("/f?sig=s", 200, String::new(), b"contents")]);
         let there = format!("{elsewhere}/f?sig=s");
         let (url, _) = mock_icons(vec![("/r", 307, there.clone(), b"")]);
-        let client =
-            Client::new(&url, &url, &url, None, cloudflare_headers());
+        let client = Client::new(
+            &url,
+            &url,
+            &url,
+            Tls::default(),
+            cloudflare_headers(),
+        );
         // at once, and after a redirect from the server
         for link in [there, format!("{url}/r")] {
             assert_eq!(file(&client, &link, 8).unwrap(), b"contents");
@@ -5370,7 +5409,7 @@ mod tests {
                     &url,
                     &url,
                     &url,
-                    None,
+                    Tls::default(),
                     axum::http::HeaderMap::new(),
                 );
                 let result = file(&client, &url, 10);
@@ -5427,7 +5466,7 @@ mod tests {
                     &url,
                     &url,
                     &url,
-                    None,
+                    Tls::default(),
                     axum::http::HeaderMap::new(),
                 )
             };
@@ -5601,7 +5640,7 @@ mod tests {
             "http://127.0.0.1:1",
             "",
             "",
-            None,
+            Tls::default(),
             axum::http::HeaderMap::new(),
         );
         assert!(matches!(
@@ -5689,8 +5728,13 @@ mod tests {
         for contents in [vec![], b"contents".to_vec(), large()] {
             let (url, received) =
                 takes_a_file("HTTP/1.1 200 X\r\nContent-Length: 0\r\n\r\n");
-            let client =
-                Client::new(&url, &url, &url, None, cloudflare_headers());
+            let client = Client::new(
+                &url,
+                &url,
+                &url,
+                Tls::default(),
+                cloudflare_headers(),
+            );
             upload(&client, &direct(), &contents).unwrap();
             let (head, body) = received.recv().unwrap();
             assert!(
@@ -5730,8 +5774,13 @@ mod tests {
                 takes_a_file("HTTP/1.1 201 X\r\nContent-Length: 0\r\n\r\n");
             // the server is elsewhere
             let url = "http://localhost:1";
-            let client =
-                Client::new(url, url, url, None, cloudflare_headers());
+            let client = Client::new(
+                url,
+                url,
+                url,
+                Tls::default(),
+                cloudflare_headers(),
+            );
             let to = azure(&format!("{storage}/blob?sv=2024-08-04&sig=s"));
             upload(&client, &to, &contents).unwrap();
             let (head, body) = received.recv().unwrap();
@@ -5815,8 +5864,13 @@ mod tests {
         use crate::protocol::ErrorCode;
 
         let url = "https://vault.example.com";
-        let client =
-            Client::new(url, url, url, None, axum::http::HeaderMap::new());
+        let client = Client::new(
+            url,
+            url,
+            url,
+            Tls::default(),
+            axum::http::HeaderMap::new(),
+        );
         for address in [
             "http://storage.example.com/?sig=secret",
             "https://169.254.169.254/?sig=secret",
@@ -6046,7 +6100,7 @@ mod tests {
                 &refuses,
                 &refuses,
                 &refuses,
-                None,
+                Tls::default(),
                 axum::http::HeaderMap::new(),
             );
             let error =
@@ -6317,8 +6371,13 @@ mod tests {
             ("/404", 404, String::new(), b""),
             ("/away", 302, format!("{elsewhere}/403"), b""),
         ]);
-        let client =
-            Client::new(&url, &url, &url, None, axum::http::HeaderMap::new());
+        let client = Client::new(
+            &url,
+            &url,
+            &url,
+            Tls::default(),
+            axum::http::HeaderMap::new(),
+        );
         for (at, refused) in [
             (format!("{url}/404"), true),
             (format!("{elsewhere}/403"), true),
@@ -6488,7 +6547,7 @@ mod tests {
                 "http://127.0.0.1:1",
                 "http://127.0.0.1:1",
                 "http://127.0.0.1:1",
-                None,
+                Tls::default(),
                 axum::http::HeaderMap::new(),
             );
             let change = CollectionChange {
@@ -6600,7 +6659,13 @@ mod tests {
                 stream.write_all(answer.as_bytes()).unwrap();
             }
         });
-        Client::new(&url, &url, &url, None, axum::http::HeaderMap::new())
+        Client::new(
+            &url,
+            &url,
+            &url,
+            Tls::default(),
+            axum::http::HeaderMap::new(),
+        )
     }
 
     fn code_of(error: Error) -> crate::protocol::ErrorCode {
@@ -7019,8 +7084,13 @@ mod tests {
             String::new(),
             br#"{"message":"Not today."}"#,
         )]);
-        let client =
-            Client::new(&url, &url, &url, None, axum::http::HeaderMap::new());
+        let client = Client::new(
+            &url,
+            &url,
+            &url,
+            Tls::default(),
+            axum::http::HeaderMap::new(),
+        );
         let error = client
             .icon(&format!("{url}/icons"), "a.example")
             .unwrap_err();

@@ -271,10 +271,15 @@ async fn wire_format_and_poll_outcomes() {
         tokio::spawn(
             async move { axum::serve(listener, router).await.unwrap() },
         );
-    let client =
-        crate::api::Client::new(&url, "", "", None, HeaderMap::new())
-            .device_approval_client("rbw-device")
-            .unwrap();
+    let client = crate::api::Client::new(
+        &url,
+        "",
+        "",
+        crate::tls::Tls::default(),
+        HeaderMap::new(),
+    )
+    .device_approval_client("rbw-device")
+    .unwrap();
     client
         .check_session("cached-access", "user-id", "me@example.com")
         .await

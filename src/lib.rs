@@ -23,6 +23,7 @@ pub mod pwgen;
 pub mod refusal;
 pub mod ssh;
 pub mod text;
+pub mod tls;
 pub mod totp;
 mod unsent;
 pub mod uri_match;

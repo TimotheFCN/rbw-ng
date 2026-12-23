@@ -198,9 +198,15 @@ pub enum Error {
         file: std::path::PathBuf,
     },
 
+    #[error("failed to load ca_cert_path from {}", .file.display())]
+    LoadCaCert {
+        source: std::io::Error,
+        file: std::path::PathBuf,
+    },
+
     #[error("failed to load client cert from {}", .file.display())]
     LoadClientCert {
-        source: tokio::io::Error,
+        source: std::io::Error,
         file: std::path::PathBuf,
     },
 
@@ -505,6 +511,7 @@ impl Error {
             | Self::AttachmentsUnclear { .. } => ErrorCode::LocalState,
             Self::InvalidProfile { .. }
             | Self::InvalidGeneratorOptions { .. }
+            | Self::LoadCaCert { .. }
             | Self::FileTooLarge { .. } => ErrorCode::InvalidInput,
             Self::WrongServer => ErrorCode::WrongServer,
             Self::AnswerTooLarge { .. }

@@ -24,6 +24,8 @@ mod ssh_agent;
 mod ssh_socket;
 mod state;
 mod timeout;
+#[cfg(test)]
+mod tls_tests;
 mod views;
 #[cfg(feature = "fido2")]
 mod webauthn;
