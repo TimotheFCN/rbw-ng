@@ -13,17 +13,16 @@ pub async fn register(
     Ok(())
 }
 
-// What a login gets: the access and refresh tokens, the KDF with its
-// iterations, memory and parallelism, and the protected key.
-pub type LoginTokens = (
-    String,
-    String,
-    crate::api::KdfType,
-    u32,
-    Option<u32>,
-    Option<u32>,
-    String,
-);
+// What a login gets.
+pub struct LoginTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub kdf: crate::api::KdfType,
+    pub iterations: u32,
+    pub memory: Option<u32>,
+    pub parallelism: Option<u32>,
+    pub protected_key: String,
+}
 
 // An account with an sso_id logs in through its organization's SSO in a
 // browser, which `sso` tells the person about.
@@ -56,7 +55,7 @@ pub async fn login(
         )
         .await?;
 
-    Ok((
+    Ok(LoginTokens {
         access_token,
         refresh_token,
         kdf,
@@ -64,7 +63,7 @@ pub async fn login(
         memory,
         parallelism,
         protected_key,
-    ))
+    })
 }
 
 // Has the server email a two-step login code, after a login that failed

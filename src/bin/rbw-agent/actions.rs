@@ -116,41 +116,13 @@ pub async fn login(
             .await
             .context("failed to read password from pinentry")?;
             match server_login(sock, &email, password.clone(), None).await {
-                Ok((
-                    access_token,
-                    refresh_token,
-                    kdf,
-                    iterations,
-                    memory,
-                    parallelism,
-                    protected_key,
-                )) => {
-                    login_success(
-                        state.clone(),
-                        access_token,
-                        refresh_token,
-                        kdf,
-                        iterations,
-                        memory,
-                        parallelism,
-                        protected_key,
-                        password,
-                        db,
-                        email,
-                    )
-                    .await?;
+                Ok(login) => {
+                    login_success(state.clone(), login, password, db, email)
+                        .await?;
                     break 'attempts;
                 }
                 Err(rbw::error::Error::NewDeviceVerificationRequired) => {
-                    let (
-                        access_token,
-                        refresh_token,
-                        kdf,
-                        iterations,
-                        memory,
-                        parallelism,
-                        protected_key,
-                    ) = login_with_code(
+                    let login = login_with_code(
                         sock,
                         environment,
                         &email,
@@ -158,20 +130,8 @@ pub async fn login(
                         CodePrompt::NewDevice,
                     )
                     .await?;
-                    login_success(
-                        state.clone(),
-                        access_token,
-                        refresh_token,
-                        kdf,
-                        iterations,
-                        memory,
-                        parallelism,
-                        protected_key,
-                        password,
-                        db,
-                        email,
-                    )
-                    .await?;
+                    login_success(state.clone(), login, password, db, email)
+                        .await?;
                     break 'attempts;
                 }
                 Err(rbw::error::Error::TwoFactorRequired {
@@ -202,7 +162,7 @@ pub async fn login(
                             )
                             .await?;
                         }
-                        let tokens = if provider
+                        let login = if provider
                             == rbw::api::TwoFactorProviderType::WebAuthn
                         {
                             match crate::security_key::login(
@@ -217,7 +177,7 @@ pub async fn login(
                             )
                             .await
                             {
-                                Ok(tokens) => tokens,
+                                Ok(login) => login,
                                 Err(e)
                                     if offered.peek().is_some()
                                         && crate::security_key::skippable(
@@ -240,24 +200,9 @@ pub async fn login(
                             )
                             .await?
                         };
-                        let (
-                            access_token,
-                            refresh_token,
-                            kdf,
-                            iterations,
-                            memory,
-                            parallelism,
-                            protected_key,
-                        ) = tokens;
                         login_success(
                             state.clone(),
-                            access_token,
-                            refresh_token,
-                            kdf,
-                            iterations,
-                            memory,
-                            parallelism,
-                            protected_key,
+                            login,
                             password,
                             db,
                             email,
@@ -480,19 +425,22 @@ async fn for_client<T>(
 
 pub async fn login_success(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    access_token: String,
-    refresh_token: String,
-    kdf: rbw::api::KdfType,
-    iterations: u32,
-    memory: Option<u32>,
-    parallelism: Option<u32>,
-    protected_key: String,
+    login: rbw::actions::LoginTokens,
     password: rbw::locked::Password,
     mut db: rbw::db::Db,
     email: String,
 ) -> anyhow::Result<()> {
-    db.access_token = Some(access_token.clone());
-    db.refresh_token = Some(refresh_token.clone());
+    let rbw::actions::LoginTokens {
+        access_token,
+        refresh_token,
+        kdf,
+        iterations,
+        memory,
+        parallelism,
+        protected_key,
+    } = login;
+    db.access_token = Some(access_token);
+    db.refresh_token = Some(refresh_token);
     db.kdf = Some(kdf);
     db.iterations = Some(iterations);
     db.memory = memory;
