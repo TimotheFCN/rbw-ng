@@ -389,6 +389,7 @@ mod test {
             &state,
             chosen,
             std::time::Duration::from_secs(60),
+            true,
         );
         let listed = locked.yolo.identities(false).unwrap();
         assert!(listed
@@ -468,6 +469,7 @@ mod test {
             &state,
             chosen,
             std::time::Duration::from_secs(3600),
+            true,
         );
         locked.timed_out();
         entries[0].folder = Some("after".into());

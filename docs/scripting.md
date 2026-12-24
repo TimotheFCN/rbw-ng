@@ -372,6 +372,7 @@ eligible.
 rbw ssh-agent yolo       # choose keys and time (8 hours by default)
 rbw ssh-agent yolo 30m   # choose keys for half an hour
 rbw ssh-agent yolo 8h --sync  # refresh the vault before choosing keys
+rbw ssh-agent yolo 8h --allow-forwarded  # also sign one forwarding hop away
 rbw ssh-agent yolo status
 rbw ssh-agent yolo off
 ```
@@ -402,9 +403,18 @@ extends the vault's idle timer to wait for a decision.
 
 **Any program that can reach your SSH agent socket can use these keys to
 sign, including to log in to any host that accepts them.** Use separate
-keys for separate environments. OpenSSH connections bound as forwarded
-and invalid session bindings don't get automatic signing. A relay of the
-socket itself can look local. Don't expose the socket to untrusted clients.
+keys for separate environments. By default YOLO doesn't sign through
+OpenSSH agent forwarding. `--allow-forwarded` extends this authorization
+only to the first forwarding hop, on **any** host you forward to. You can
+pull or push over SSH on a jump host, or log in from there to another
+server. The login itself isn't another forwarding hop. If you forward the
+agent again, requests on that server follow the ordinary unlock and
+confirmation policy, as do requests with invalid session bindings.
+
+The limit counts forwarding binds reported by cooperating OpenSSH clients,
+not physical machines or network hops. A socket relay can look local or
+hide further hops. Only forward to hosts you trust. This option doesn't
+turn on forwarding in SSH or restrict the destinations a key can access.
 
 A new authorization replaces the previous selection. The selected SSH
 private keys stay in agent memory until the authorization ends. Changing
@@ -413,8 +423,8 @@ explicit YOLO authorization; use `off` to end it. The vault still locks
 on its idle timer. Listing keys and signing with YOLO extend neither timer.
 While locked, the agent lists only the selected keys. Other signing
 requests follow the ordinary unlock and confirmation policy. `status`
-shows the selected keys and time left; `off` ends the authorization without
-locking the vault. Neither needs an unlock. `rbw lock`, logout, stopping
+shows the scope, selected keys and time left; `off` ends the authorization
+without locking the vault. Neither needs an unlock. `rbw lock`, logout, stopping
 the agent or reaching the deadline (including sleep) also ends it.
 Changing an SSH item, including unchecking its checkbox, ends the whole
 authorization when the agent syncs the change. Use `off` for immediate

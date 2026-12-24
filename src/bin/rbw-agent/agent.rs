@@ -353,6 +353,7 @@ async fn handle_request(
         rbw::protocol::Action::YoloStart {
             fingerprints,
             seconds,
+            allow_forwarded,
         } => {
             let status = crate::state::yolo::start(
                 &state,
@@ -360,6 +361,7 @@ async fn handle_request(
                 sock,
                 fingerprints,
                 *seconds,
+                *allow_forwarded,
             )
             .await?;
             return sock.send(&status).await;

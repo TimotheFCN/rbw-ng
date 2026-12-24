@@ -62,8 +62,25 @@ pub fn off() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn scope(allow_forwarded: bool) -> &'static str {
+    if allow_forwarded {
+        "Local and one OpenSSH forwarding hop (any host)"
+    } else {
+        "Local only"
+    }
+}
+
 fn show_status(action: Action) -> anyhow::Result<()> {
-    let (keys, expires_at) = actions::yolo_status(action)?;
+    let requested_forwarding = matches!(
+        action,
+        Action::YoloStart {
+            allow_forwarded: true,
+            ..
+        }
+    );
+    let (keys, expires_at, allow_forwarded) = actions::yolo_status(action)?;
+    ensure!(!requested_forwarding || allow_forwarded,
+        "SSH YOLO started locally only; restart the older rbw-agent before using --allow-forwarded");
     if let Some(expiry) = expires_at {
         let expires = Timestamp::from_second(expiry.try_into()?)?;
         let remaining =
@@ -74,6 +91,7 @@ fn show_status(action: Action) -> anyhow::Result<()> {
             remaining / 60 % 60,
             remaining % 60
         );
+        println!("Scope: {}", scope(allow_forwarded));
         for row in rows(&keys) {
             println!("  {row}");
         }
@@ -192,7 +210,11 @@ fn interactive_keys(sync: bool) -> anyhow::Result<Vec<YoloKey>> {
     }
 }
 
-pub fn start(seconds: Option<u64>, sync: bool) -> anyhow::Result<()> {
+pub fn start(
+    seconds: Option<u64>,
+    sync: bool,
+    allow_forwarded: bool,
+) -> anyhow::Result<()> {
     let mut keys = interactive_keys(sync)?;
     if keys.is_empty() {
         if sync {
@@ -224,11 +246,12 @@ pub fn start(seconds: Option<u64>, sync: bool) -> anyhow::Result<()> {
             None => choose_time(&mut out)?,
         }
     };
-    confirm(&keys, seconds)?;
+    confirm(&keys, seconds, allow_forwarded)?;
     let fingerprints = keys.into_iter().map(|key| key.fingerprint).collect();
     show_status(Action::YoloStart {
         fingerprints,
         seconds,
+        allow_forwarded,
     })
 }
 
@@ -338,7 +361,11 @@ fn add_checkbox(key: &YoloKey, checked: bool) -> anyhow::Result<()> {
     commands::after_server_write(written, |_| Ok(()))
 }
 
-fn confirm(keys: &[YoloKey], seconds: u64) -> anyhow::Result<()> {
+fn confirm(
+    keys: &[YoloKey],
+    seconds: u64,
+    allow_forwarded: bool,
+) -> anyhow::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(
         out,
@@ -350,6 +377,13 @@ fn confirm(keys: &[YoloKey], seconds: u64) -> anyhow::Result<()> {
     }
     let expires =
         Timestamp::now().checked_add(Duration::from_secs(seconds))?;
+    writeln!(out, "Scope: {}", scope(allow_forwarded))?;
+    if allow_forwarded {
+        writeln!(
+            out,
+            "Trust every host you forward to. A relay can hide further hops."
+        )?;
+    }
     writeln!(out, "Any program with access to the SSH agent can use these keys, even after the vault locks automatically.")?;
     writeln!(
         out,

@@ -24,6 +24,7 @@ pub struct Yolo {
 }
 
 struct Grant {
+    allow_forwarded: bool,
     keys: Vec<(YoloKey, PrivateKey)>,
     identities: Vec<Identity>,
     until: Deadline,
@@ -54,6 +55,12 @@ impl Yolo {
         self.grant.as_ref()
     }
 
+    pub fn allows_forwarded(&self) -> bool {
+        self.grant
+            .as_ref()
+            .is_some_and(|grant| grant.allow_forwarded)
+    }
+
     pub fn signer(&mut self, key: &KeyData) -> Option<&PrivateKey> {
         self.current()?.keys.iter().find_map(|(_, private)| {
             (private.public_key().key_data() == key).then_some(private)
@@ -82,11 +89,13 @@ impl Yolo {
             return Response::YoloStatus {
                 keys: vec![],
                 expires_at: None,
+                allow_forwarded: false,
             };
         };
         let expiry = grant.until.time + grant.until.length;
         Response::YoloStatus {
             keys: grant.keys.iter().map(|(info, _)| info.clone()).collect(),
+            allow_forwarded: grant.allow_forwarded,
             expires_at: Some(
                 expiry
                     .duration_since(UNIX_EPOCH)
@@ -101,6 +110,7 @@ impl Yolo {
         state: &Arc<Mutex<State>>,
         candidates: Vec<Candidate>,
         duration: Duration,
+        allow_forwarded: bool,
     ) {
         let mut selected = Vec::new();
         let mut identities = Vec::with_capacity(candidates.len());
@@ -121,6 +131,7 @@ impl Yolo {
             }
         });
         self.grant = Some(Grant {
+            allow_forwarded,
             keys: selected,
             identities,
             until,
@@ -194,6 +205,7 @@ fn reason(
     fingerprints: &[String],
     seconds: u64,
     legacy: bool,
+    allow_forwarded: bool,
 ) -> anyhow::Result<String> {
     ensure!(
         (1..=YOLO_MAX_SECONDS).contains(&seconds),
@@ -210,7 +222,12 @@ fn reason(
     } else {
         format!("{seconds}s")
     };
-    let mut text = format!("allow unattended SSH signing for {duration} even while the vault is locked (YOLO). Selected keys: {}", fingerprints.len());
+    let scope = if allow_forwarded {
+        "locally and through one OpenSSH forwarding hop (any host)"
+    } else {
+        "locally only"
+    };
+    let mut text = format!("allow unattended SSH signing {scope} for {duration} even while the vault is locked (YOLO). Selected keys: {}", fingerprints.len());
     if legacy {
         text.push_str(". Older local copy: check each key fingerprint before approving.");
     }
@@ -243,6 +260,7 @@ pub async fn start(
     client: &crate::sock::Sock,
     fingerprints: &[String],
     seconds: u64,
+    allow_forwarded: bool,
 ) -> anyhow::Result<Response> {
     ensure!(
         !environment.is_noninteractive(),
@@ -257,7 +275,13 @@ pub async fn start(
             locked.known.as_ref().is_some_and(|known| known.legacy_ssh);
         let yolo = unlocked(&mut locked)?;
         (
-            reason(&yolo.offered, fingerprints, seconds, legacy)?,
+            reason(
+                &yolo.offered,
+                fingerprints,
+                seconds,
+                legacy,
+                allow_forwarded,
+            )?,
             yolo.generation,
         )
     };
@@ -282,7 +306,7 @@ pub async fn start(
             let mut locked = state.lock().await;
             let yolo = unlocked(&mut locked)?;
             ensure!(generation == yolo.generation, changed());
-            yolo.install(state, candidates, Duration::from_secs(seconds));
+            yolo.install(state, candidates, Duration::from_secs(seconds), allow_forwarded);
             Ok(yolo.status())
         } => result,
     }
@@ -315,22 +339,24 @@ mod tests {
         let mut offered = [candidate().info];
         let fp = offered[0].fingerprint.clone();
         let selected = std::slice::from_ref(&fp);
-        let text = reason(&offered, selected, 28800, false).unwrap();
+        let text = reason(&offered, selected, 28800, false, false).unwrap();
+        assert!(text.contains("locally only"));
         assert!(text.contains("8h"));
         assert!(text.contains(&fp));
         assert_eq!(text.lines().count(), 2);
-        let legacy = reason(&offered, selected, 28800, true).unwrap();
+        let legacy = reason(&offered, selected, 28800, true, true).unwrap();
+        assert!(legacy.contains("one OpenSSH forwarding hop (any host)"));
         assert!(legacy.contains("check each key fingerprint"));
         assert!(legacy.contains(&fp));
-        assert!(reason(&offered, &[], 1, false).is_err());
-        assert!(reason(&offered, &["bogus".into()], 1, false).is_err());
-        assert!(reason(&offered, selected, 0, false).is_err());
-        assert!(reason(&offered, selected, 86401, false).is_err());
-        assert!(reason(&offered, selected, 86400, false)
+        assert!(reason(&offered, &[], 1, false, true).is_err());
+        assert!(reason(&offered, &["bogus".into()], 1, false, true).is_err());
+        assert!(reason(&offered, selected, 0, false, true).is_err());
+        assert!(reason(&offered, selected, 86401, false, true).is_err());
+        assert!(reason(&offered, selected, 86400, false, true)
             .unwrap()
             .contains("24h"));
         offered[0].policy = YoloPolicy::Disabled;
-        assert!(reason(&offered, selected, 1, true).is_err());
+        assert!(reason(&offered, selected, 1, true, true).is_err());
     }
 
     #[tokio::test]
@@ -343,7 +369,7 @@ mod tests {
         let pubkey = candidate().identity.pubkey;
         let lifetime = Duration::from_secs(60);
         for wall in [true, false] {
-            yolo.install(&state, vec![candidate()], lifetime);
+            yolo.install(&state, vec![candidate()], lifetime, true);
             let deadline = &mut yolo.grant.as_mut().unwrap().until;
             if wall {
                 deadline.time -= lifetime;
@@ -359,7 +385,16 @@ mod tests {
                 }
             ));
         }
-        yolo.install(&state, vec![candidate()], lifetime);
+        yolo.install(&state, vec![candidate()], lifetime, true);
+        assert!(matches!(
+            yolo.status(),
+            Response::YoloStatus {
+                allow_forwarded: true,
+                ..
+            }
+        ));
+        yolo.install(&state, vec![candidate()], lifetime, false);
+        assert!(!yolo.allows_forwarded());
         let before = yolo.generation;
         yolo.off();
         assert_ne!(before, yolo.generation);

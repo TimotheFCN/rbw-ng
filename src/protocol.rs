@@ -356,6 +356,8 @@ pub enum Action {
     YoloStart {
         fingerprints: Vec<String>,
         seconds: u64,
+        #[serde(default)]
+        allow_forwarded: bool,
     },
     YoloStatus,
     YoloOff,
@@ -501,6 +503,8 @@ pub enum Response {
     YoloStatus {
         keys: Vec<YoloKey>,
         expires_at: Option<u64>,
+        #[serde(default)]
+        allow_forwarded: bool,
     },
     // a device approval that an SSH agent request waits for: its
     // fingerprint, and who asked, for the person approving

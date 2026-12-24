@@ -12,8 +12,10 @@
   always syncs and adds missing checkboxes without changing existing
   ones. Both show elapsed time during sync, including the first login.
   If no key is eligible, rbw explains why for each key.
-  `rbw ssh-agent yolo status` shows the keys and
-  time left; `rbw ssh-agent yolo off` and `rbw lock` end the authorization.
+  `--allow-forwarded` also lets the selected keys sign one OpenSSH agent
+  forwarding hop away for this authorization. `rbw ssh-agent yolo status`
+  shows the scope, keys and time left; `rbw ssh-agent yolo off` and
+  `rbw lock` end the authorization.
 
 ## [1.24.0] - 2026-12-23
 

@@ -1029,6 +1029,11 @@ enum SshAgent {
         #[arg(long, help = "Sync the vault before choosing SSH keys")]
         sync: bool,
         #[arg(
+            long,
+            help = "Also allow signing from any host one OpenSSH agent forwarding hop away"
+        )]
+        allow_forwarded: bool,
+        #[arg(
             help = "Signing time, e.g. 30m or 8h (maximum 24h); omit to choose interactively",
             value_parser = yolo::duration
         )]
@@ -1565,12 +1570,13 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             SshAgent::Yolo {
                 duration,
                 sync,
+                allow_forwarded,
                 cmd,
             } => match cmd {
                 Some(YoloCommand::Init) => yolo::init(),
                 Some(YoloCommand::Status) => yolo::status(),
                 Some(YoloCommand::Off) => yolo::off(),
-                None => yolo::start(duration, sync),
+                None => yolo::start(duration, sync, allow_forwarded),
             },
             SshAgent::Socket => {
                 service::socket();
@@ -1682,6 +1688,7 @@ mod test {
                 cmd: SshAgent::Yolo {
                     duration: Some(28_800),
                     sync: false,
+                    allow_forwarded: false,
                     cmd: None
                 }
             })
@@ -1702,10 +1709,30 @@ mod test {
                     cmd: SshAgent::Yolo {
                         sync: true,
                         duration: Some(28_800),
+                        allow_forwarded: false,
                         cmd: None
                     }
                 })
             ));
+        }
+        for args in [
+            &["--allow-forwarded"][..],
+            &["8h", "--allow-forwarded", "--sync"],
+        ] {
+            assert!(matches!(
+                parse(args),
+                Ok(Opt::SshAgent {
+                    cmd: SshAgent::Yolo {
+                        allow_forwarded: true,
+                        cmd: None,
+                        ..
+                    }
+                })
+            ));
+        }
+        for cmd in ["init", "status", "off"] {
+            assert!(parse(&["--allow-forwarded", cmd]).is_err());
+            assert!(parse(&[cmd, "--allow-forwarded"]).is_err());
         }
         assert!(parse(&["--sync"]).is_ok());
         assert!(parse(&["--sync", "off"]).is_err());

@@ -105,15 +105,40 @@ enum SessionBinding {
     Unbound,
     // Bound for logging in to this server.
     LocalAuth(BoundServer),
-    // Bound for forwarding the agent to another host: every request on the
-    // connection comes from there.
-    Forwarded,
+    // Keep the first session ID until the next bind, to reject a repeat.
+    Forwarded(Vec<u8>),
+    ForwardedAuth,
+    MultiHop,
+    InvalidForwarded,
     Invalid,
 }
 
 impl SessionBinding {
     fn is_forwarded(&self) -> bool {
-        *self == Self::Forwarded
+        matches!(
+            self,
+            Self::Forwarded(_)
+                | Self::ForwardedAuth
+                | Self::MultiHop
+                | Self::InvalidForwarded
+        )
+    }
+
+    fn invalidate(&mut self) {
+        // Keep the forwarding warning on the ordinary confirmation prompt.
+        *self = if self.is_forwarded() {
+            Self::InvalidForwarded
+        } else {
+            Self::Invalid
+        };
+    }
+
+    fn allows_yolo(&self, allow_forwarded: bool) -> bool {
+        match self {
+            Self::Unbound | Self::LocalAuth(_) => true,
+            Self::Forwarded(_) | Self::ForwardedAuth => allow_forwarded,
+            Self::MultiHop | Self::InvalidForwarded | Self::Invalid => false,
+        }
     }
 }
 
@@ -221,52 +246,56 @@ impl SshSession {
     ) -> ssh_agent_lib::proto::Response {
         use ssh_agent_lib::proto::extension::SessionBind;
         use ssh_agent_lib::proto::Response;
+        use ssh_agent_lib::ssh_encoding::Decode as _;
 
-        let Ok(Some(bind)) = extension.parse_message::<SessionBind>() else {
-            log::warn!("ignoring malformed session-bind@openssh.com");
-            if self.binding != SessionBinding::Forwarded {
-                self.binding = SessionBinding::Invalid;
-            }
+        // parse_message accepts a prefix. A binding must consume the whole
+        // message before it can qualify a connection for unattended use.
+        let mut bytes = extension.details.as_ref();
+        let Ok(bind) = SessionBind::decode(&mut bytes) else {
+            self.binding.invalidate();
             return Response::Failure;
         };
-        if let Err(e) = bind.verify_signature() {
-            log::warn!(
-                "session-bind@openssh.com signature check failed: {e}"
-            );
-            if self.binding != SessionBinding::Forwarded {
-                self.binding = SessionBinding::Invalid;
-            }
+        if !bytes.is_empty()
+            || bind.session_id.is_empty()
+            || bind.verify_signature().is_err()
+        {
+            log::warn!("invalid session-bind@openssh.com");
+            self.binding.invalidate();
             return Response::Failure;
         }
-        match self.binding {
+        self.binding = match &self.binding {
+            SessionBinding::Unbound if bind.is_forwarding => {
+                SessionBinding::Forwarded(bind.session_id)
+            }
             SessionBinding::Unbound => {
+                SessionBinding::LocalAuth(BoundServer {
+                    session_id: bind.session_id,
+                    host_key: bind
+                        .host_key
+                        .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+                        .to_string(),
+                })
+            }
+            // Only forwarding binds count. The ssh on the first host can
+            // bind again to authenticate to the Git server, not to forward.
+            SessionBinding::Forwarded(first) if first != &bind.session_id => {
                 if bind.is_forwarding {
-                    self.binding = SessionBinding::Forwarded;
+                    SessionBinding::MultiHop
                 } else {
-                    self.binding = SessionBinding::LocalAuth(BoundServer {
-                        session_id: bind.session_id,
-                        host_key: bind
-                            .host_key
-                            .fingerprint(
-                                ssh_agent_lib::ssh_key::HashAlg::Sha256,
-                            )
-                            .to_string(),
-                    });
+                    SessionBinding::ForwardedAuth
                 }
-                Response::Success
             }
-            SessionBinding::Forwarded => {
-                // Multi-hop forwarding sends another session-bind on the
-                // same forwarded connection; it stays forwarded.
-                Response::Success
+            // Further hops always use ordinary confirmation. No need to
+            // retain an unbounded chain of session IDs for that decision.
+            SessionBinding::MultiHop => SessionBinding::MultiHop,
+            _ => {
+                // Duplicate session, rebinding after authentication, or a
+                // previous invalid bind: never return to an eligible state.
+                self.binding.invalidate();
+                return Response::Failure;
             }
-            SessionBinding::LocalAuth(_) | SessionBinding::Invalid => {
-                // OpenSSH PROTOCOL.agent forbids rebinding a connection
-                // already bound for user authentication.
-                self.binding = SessionBinding::Invalid;
-                Response::Failure
-            }
-        }
+        };
+        Response::Success
     }
 
     // What a signature with `data` is for, for the prompt, and whether an
@@ -927,21 +956,19 @@ impl ssh_agent_lib::agent::Session for SshSession {
         ssh_agent_lib::ssh_key::Signature,
         ssh_agent_lib::error::AgentError,
     > {
-        // As with an ordinary cached approval, a forwarded or malformed
-        // binding never gets unattended signatures. Keep the state lock
-        // through the signature so revocation cannot race key use.
-        if matches!(
-            self.binding,
-            SessionBinding::Unbound | SessionBinding::LocalAuth(_)
-        ) {
+        // Check the scope and sign under the same lock: a replacement
+        // grant may not allow forwarding even for the same key.
+        {
             let mut state = self.state.lock().await;
-            if let Some(key) = state.yolo.signer(&request.pubkey) {
-                return signature(
-                    key,
-                    "SSH YOLO",
-                    &request.data,
-                    request.flags,
-                );
+            if self.binding.allows_yolo(state.yolo.allows_forwarded()) {
+                if let Some(key) = state.yolo.signer(&request.pubkey) {
+                    return signature(
+                        key,
+                        "SSH YOLO",
+                        &request.data,
+                        request.flags,
+                    );
+                }
             }
         }
         let pubkey =
@@ -1084,8 +1111,16 @@ mod tests {
         is_forwarding: bool,
         corrupt_sig: bool,
     ) -> ssh_agent_lib::proto::Extension {
+        session_bind(SESSION_ID, is_forwarding, corrupt_sig)
+    }
+
+    fn session_bind(
+        id: &[u8],
+        is_forwarding: bool,
+        corrupt_sig: bool,
+    ) -> ssh_agent_lib::proto::Extension {
         let keypair = host_keypair();
-        let session_id = SESSION_ID.to_vec();
+        let session_id = id.to_vec();
         let mut sig = keypair.try_sign(&session_id).unwrap();
         if corrupt_sig {
             let mut bytes = sig.as_bytes().to_vec();
@@ -1192,6 +1227,7 @@ mod tests {
                 &session.state,
                 vec![candidate],
                 std::time::Duration::from_secs(8 * 3600),
+                true,
             );
             assert!(state.yolo.signer(&other).is_none());
             state.timed_out();
@@ -1210,6 +1246,12 @@ mod tests {
             let signature = session.sign(sign()).await.unwrap();
             pubkey.verify(data, &signature).unwrap();
         }
+        session.handle_session_bind(&session_bind(b"jump", true, false));
+        let signature = session.sign(sign()).await.unwrap();
+        pubkey.verify(data, &signature).unwrap();
+        session.handle_session_bind(&session_bind(b"git", false, false));
+        let signature = session.sign(sign()).await.unwrap();
+        pubkey.verify(data, &signature).unwrap();
         let mut state = session.state.lock().await;
         assert!(state.needs_unlock());
         state.clear();
@@ -1224,6 +1266,7 @@ mod tests {
         // Valid local user authentication
         let mut session = dummy_session();
         assert_eq!(session.binding, SessionBinding::Unbound);
+        assert!(session.binding.allows_yolo(false));
         let resp = session
             .handle_session_bind(&make_session_bind_extension(false, false));
         assert!(matches!(resp, Response::Success));
@@ -1235,6 +1278,7 @@ mod tests {
             })
         );
         assert!(!session.binding.is_forwarded());
+        assert!(session.binding.allows_yolo(false));
 
         // Rebinding a LocalAuth session is rejected and becomes Invalid
         let resp = session
@@ -1242,17 +1286,18 @@ mod tests {
         assert!(matches!(resp, Response::Failure));
         assert_eq!(session.binding, SessionBinding::Invalid);
 
-        // Valid forwarded session stays Forwarded even across multi-hop binds
         let mut session = dummy_session();
-        let resp = session
-            .handle_session_bind(&make_session_bind_extension(true, false));
-        assert!(matches!(resp, Response::Success));
-        assert_eq!(session.binding, SessionBinding::Forwarded);
+        session.handle_session_bind(&session_bind(b"jump", true, false));
         assert!(session.binding.is_forwarded());
-        let resp = session
-            .handle_session_bind(&make_session_bind_extension(false, false));
-        assert!(matches!(resp, Response::Success));
-        assert_eq!(session.binding, SessionBinding::Forwarded);
+        assert!(!session.binding.allows_yolo(false));
+        assert!(session.binding.allows_yolo(true));
+        session.handle_session_bind(&session_bind(b"git", false, false));
+        assert!(session.binding.is_forwarded());
+        assert!(!session.binding.allows_yolo(false));
+        assert!(session.binding.allows_yolo(true));
+        assert!(!session.may_ask_for_device_approval());
+        session.handle_session_bind(&session_bind(b"rebind", true, false));
+        assert!(!session.binding.allows_yolo(true));
 
         // Invalid signature fails closed
         let mut session = dummy_session();
@@ -1260,6 +1305,42 @@ mod tests {
             .handle_session_bind(&make_session_bind_extension(false, true));
         assert!(matches!(resp, Response::Failure));
         assert_eq!(session.binding, SessionBinding::Invalid);
+        assert!(!session.binding.allows_yolo(true));
+    }
+
+    #[tokio::test]
+    async fn a_second_forward_or_bad_bind_cannot_use_yolo() {
+        use ssh_agent_lib::proto::Response;
+        let mut session = dummy_session();
+        for id in [b"jump", b"next", b"last"] {
+            session.handle_session_bind(&session_bind(id, true, false));
+            assert_eq!(session.binding.allows_yolo(true), id == b"jump");
+        }
+        session.handle_session_bind(&session_bind(b"git", false, false));
+        assert!(!session.binding.allows_yolo(true));
+        assert!(session.binding.is_forwarded());
+        assert!(!session.may_ask_for_device_approval());
+
+        let mut malformed = session_bind(b"other", false, false);
+        let mut bytes = malformed.details.into_bytes();
+        bytes.push(0);
+        malformed.details = bytes.into();
+        for bad in [
+            malformed,
+            session_bind(b"jump", false, false),
+            session_bind(b"other", true, true),
+        ] {
+            let mut session = dummy_session();
+            session.handle_session_bind(&session_bind(b"jump", true, false));
+            assert!(matches!(
+                session.handle_session_bind(&bad),
+                Response::Failure
+            ));
+            session.handle_session_bind(&session_bind(b"git", false, false));
+            assert!(!session.binding.allows_yolo(true));
+            assert!(session.binding.is_forwarded());
+            assert!(!session.may_ask_for_device_approval());
+        }
     }
 
     #[tokio::test]

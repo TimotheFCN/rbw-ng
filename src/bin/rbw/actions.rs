@@ -57,11 +57,13 @@ pub fn yolo_keys(sync: bool) -> anyhow::Result<Vec<rbw::protocol::YoloKey>> {
 
 pub fn yolo_status(
     action: rbw::protocol::Action,
-) -> anyhow::Result<(Vec<rbw::protocol::YoloKey>, Option<u64>)> {
+) -> anyhow::Result<(Vec<rbw::protocol::YoloKey>, Option<u64>, bool)> {
     match yolo_request(action)? {
-        rbw::protocol::Response::YoloStatus { keys, expires_at } => {
-            Ok((keys, expires_at))
-        }
+        rbw::protocol::Response::YoloStatus {
+            keys,
+            expires_at,
+            allow_forwarded,
+        } => Ok((keys, expires_at, allow_forwarded)),
         _ => anyhow::bail!("unexpected response to YOLO request"),
     }
 }
