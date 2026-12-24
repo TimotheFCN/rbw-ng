@@ -1,3 +1,5 @@
+pub mod yolo;
+
 // How long an entry with master password reprompt stays open after it was
 // unlocked or last read. The official clients ask again each time such an
 // entry is opened and keep it open while it is shown; a program that shows
@@ -330,6 +332,7 @@ pub struct State {
     pub opened_entries: std::collections::HashSet<String>,
     // signatures the person approved, for the programs that asked
     pub ssh_approvals: SshApprovals,
+    pub yolo: yolo::Yolo,
     pub unlock_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     // the device approval in flight, which unlock requests share
     pub device_approval: crate::device_approval::Slot,
@@ -416,11 +419,18 @@ impl State {
         if self.needs_unlock() {
             self.timeout.clear();
         } else {
-            self.clear();
+            // Only an idle lock leaves an explicitly authorized signer alive.
+            self.yolo.cancel_pending();
+            self.clear_vault();
         }
     }
 
     pub fn clear(&mut self) {
+        self.yolo.off();
+        self.clear_vault();
+    }
+
+    fn clear_vault(&mut self) {
         self.device_approval.cancel();
         self.priv_key = None;
         self.org_keys = None;
@@ -486,6 +496,15 @@ impl State {
     // Learns the vault (see reprompt.rs) from what the agent synced from
     // the server.
     pub fn set_known(&mut self, known: crate::reprompt::Known) {
+        // An edit can remove an opt-in or introduce a duplicate key. This
+        // comparison works even while the vault is locked.
+        if self
+            .known
+            .as_ref()
+            .is_some_and(|old| old.ssh_entries != known.ssh_entries)
+        {
+            self.yolo.off();
+        }
         self.minted.forget_known(&known);
         self.known = Some(known);
     }
@@ -577,6 +596,7 @@ impl State {
             unlocked_entries: std::collections::HashMap::new(),
             opened_entries: std::collections::HashSet::new(),
             ssh_approvals: SshApprovals::default(),
+            yolo: yolo::Yolo::default(),
             unlock_lock: std::sync::Arc::default(),
             device_approval: crate::device_approval::Slot::default(),
             sync_flight: std::sync::Arc::default(),

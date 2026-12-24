@@ -80,6 +80,7 @@ async fn tokio_main(
             unlocked_entries: std::collections::HashMap::new(),
             opened_entries: std::collections::HashSet::new(),
             ssh_approvals: crate::state::SshApprovals::default(),
+            yolo: crate::state::yolo::Yolo::default(),
             unlock_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             device_approval: crate::device_approval::Slot::default(),
             sync_flight: std::sync::Arc::default(),

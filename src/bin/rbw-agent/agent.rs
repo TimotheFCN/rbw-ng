@@ -343,6 +343,37 @@ async fn handle_request(
             crate::device_approval::unlock(sock, &state).await?;
             false
         }
+        rbw::protocol::Action::YoloList { sync } => {
+            let keys =
+                crate::state::yolo::list(&state, &environment, *sync).await?;
+            return sock
+                .send(&rbw::protocol::Response::YoloKeys { keys })
+                .await;
+        }
+        rbw::protocol::Action::YoloStart {
+            fingerprints,
+            seconds,
+            allow_forwarded,
+        } => {
+            let status = crate::state::yolo::start(
+                &state,
+                &environment,
+                sock,
+                fingerprints,
+                *seconds,
+                *allow_forwarded,
+            )
+            .await?;
+            return sock.send(&status).await;
+        }
+        rbw::protocol::Action::YoloStatus => {
+            let status = state.lock().await.yolo.status();
+            return sock.send(&status).await;
+        }
+        rbw::protocol::Action::YoloOff => {
+            state.lock().await.yolo.off();
+            return sock.send(&rbw::protocol::Response::Ack).await;
+        }
         rbw::protocol::Action::SshApproval => {
             crate::device_approval::show_ssh_approval(sock, &state).await?;
             return Ok(());

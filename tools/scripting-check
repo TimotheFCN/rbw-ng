@@ -3239,6 +3239,76 @@ def renewals_at_once(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def ssh_yolo(server):
+    """Count actual sync requests across login, restart and explicit refresh.
+    No key is eligible, so no selection or signing approval is needed."""
+    if not plain_http(server, "SSH YOLO"):
+        return
+    if not shutil.which("script"):
+        skip("SSH YOLO", "script")
+        return
+    email = f"scripting-yolo-{secrets.token_hex(4)}@example.com"
+    password = secrets.token_hex(16)
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    proxy = Middleman(server)
+    rbw = Rbw(home, proxy.url, email)
+
+    def run(args, expected, syncs, *, success=False):
+        proxy.asked.clear()
+        result = subprocess.run(
+            ["script", "-qfec", f"rbw ssh-agent yolo {args}", "/dev/null"],
+            env=rbw.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        check(f"yolo {args} makes {syncs} sync request(s)",
+              sum(path.startswith("/api/sync") for path, _ in proxy.asked) == syncs)
+        check(f"yolo {args} reports {expected}",
+              expected in result.stdout and (result.returncode == 0) == success)
+        return result.stdout
+
+    try:
+        pinentry = editor_script(home, "pinentry", f'''echo OK
+while read -r command; do
+    case "$command" in GETPIN) sleep 1.1; echo 'D {password}';; esac
+    echo OK
+done''')
+        rbw.run("config", "set", "pinentry", pinentry)
+        rbw.run("config", "set", "sync_interval", "0")
+        run("8h", "rbw login", 0)
+        proxy.before = lambda method, path, body: (
+            (500, b"") if path.startswith("/api/sync") else None)
+        output = run("init", "Logging in and syncing vault...", 1)
+        check("the first login leaves the terminal to pinentry",
+              output.count("Logging in and syncing vault...") == 1
+              and "Login and sync failed (" in output)
+        run("8h", "rbw login", 0)
+        proxy.before = lambda method, path, body: None
+        output = run("--sync", "no SSH keys found after syncing", 1)
+        check("finishing an interrupted login shows progress", "Syncing vault... done" in output)
+        rbw.run("purge")
+        output = run("init", "Nothing changed", 1, success=True)
+        check("a new login reports the time after pinentry", "Login and sync done (" in output)
+        rbw.run("item", "create", stdin=json.dumps({
+            "type": 5, "name": "Laptop", "sshKey": {"privateKey": SSH_PRIVATE_KEY},
+            "fields": [{"name": "rbw.ssh.yolo", "type": 2, "value": "false"}]}))
+        rbw.stop()
+        path, db = local_vault(rbw)
+        del db["ssh_entries_mac"]
+        save_local_vault(path, db)
+        proxy.before = lambda method, path, body: (500, b"")
+        output = run("8h", "(unchecked)", 0)
+        check("an unchecked key needs editing, not initialization",
+              "check rbw.ssh.yolo in Bitwarden" in output and "yolo init" not in output)
+        run("8h --sync", "Syncing vault... failed", 1)
+        proxy.before = lambda method, path, body: None
+        run("init", "1 already configured", 1, success=True)
+        rbw.stop()
+        run("8h", "(unchecked)", 0)
+    finally:
+        rbw.stop()
+        proxy.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def attachment_failures(server, password):
     """What a server, or whoever is between, can do to a download: nothing
     but the attachment ends up at the destination."""
@@ -6731,6 +6801,7 @@ def main():
         scenario(args.server, args.password)
         interrupted_login(args.server, args.password)
         renewals_at_once(args.server, args.password)
+        ssh_yolo(args.server)
         attachment_failures(args.server, args.password)
         upload_failures(args.server, args.password)
         upload_races(args.server, args.password)

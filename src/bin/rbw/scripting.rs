@@ -421,6 +421,7 @@ mod test {
             kdf: Some(rbw::api::KdfType::Pbkdf2),
             iterations: Some(600_000),
             protected_key: Some("2.key".to_string()),
+            protected_private_key: Some(serde::de::IgnoredAny),
             last_sync: Some(last_sync.to_string()),
             sync_error,
         }

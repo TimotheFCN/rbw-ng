@@ -69,6 +69,11 @@ pub struct Known {
     // whether item_keys is what a sync said. A local copy from an agent
     // that had no MAC for it can say anything there.
     item_keys_vouched: bool,
+    // Only a sync or a whole-entry MAC vouches for the association
+    // between an SSH key and its checkbox. Older copies authenticate
+    // the individual values, so the person must review the fingerprints.
+    pub ssh_entries: Option<Vec<rbw::db::Entry>>,
+    pub legacy_ssh: bool,
     // the entries with reprompt
     reprompt: std::collections::BTreeSet<String>,
 }
@@ -88,7 +93,18 @@ impl Known {
             item_keys_vouched: true,
             ..Self::default()
         };
+        let mut ssh = Vec::new();
         for entry in entries {
+            if matches!(entry.data, rbw::db::EntryData::SshKey { .. }) {
+                let mut item = entry.clone();
+                // The folder's display name is joined in by sync. A rename
+                // isn't an edit of any SSH item in it.
+                item.folder = None;
+                if item.attachments().is_empty() {
+                    item.attachments = None;
+                }
+                ssh.push(item);
+            }
             let reprompt = entry.master_password_reprompt();
             let closing = reprompt.then(|| entry.id.clone());
             if let Some(key) = &entry.key {
@@ -142,6 +158,8 @@ impl Known {
                 }
             }
         }
+        ssh.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        known.ssh_entries = Some(ssh);
         for folder in folders {
             known.add(&folder.name, None);
         }
@@ -303,6 +321,7 @@ pub struct Macs {
     pub reprompt: String,
     // of the items' keys, if they are vouched for
     pub item_keys: Option<String>,
+    pub ssh_entries: Option<String>,
 }
 
 pub fn macs(keys: &rbw::locked::Keys, known: &Known) -> Macs {
@@ -313,6 +332,17 @@ pub fn macs(keys: &rbw::locked::Keys, known: &Known) -> Macs {
         reprompt: rbw::base64::encode(
             reprompt_digest(keys, known).finalize().into_bytes(),
         ),
+        // Never promote a legacy candidate list to a synced snapshot
+        // just because the vault was unlocked again.
+        ssh_entries: known
+            .ssh_entries
+            .as_deref()
+            .filter(|_| !known.legacy_ssh)
+            .map(|entries| {
+                rbw::base64::encode(
+                    ssh_digest(keys, entries).finalize().into_bytes(),
+                )
+            }),
         item_keys: known.item_keys_vouched.then(|| {
             rbw::base64::encode(
                 item_keys_digest(keys, known).finalize().into_bytes(),
@@ -340,7 +370,35 @@ pub fn trusted(keys: &rbw::locked::Keys, db: &rbw::db::Db) -> Option<Known> {
         .item_keys_mac
         .as_deref()
         .is_some_and(|mac| verify(item_keys_digest(keys, &known), mac));
-    verify(known_digest(keys, &known), mac).then_some(known)
+    if !verify(known_digest(keys, &known), mac) {
+        return None;
+    }
+    match db.ssh_entries_mac.as_deref() {
+        Some(mac) => {
+            known.ssh_entries = known
+                .ssh_entries
+                .filter(|entries| verify(ssh_digest(keys, entries), mac));
+        }
+        // The pre-YOLO cache has no separate SSH list. Require its vault
+        // MAC (above) and the item-key MAC when the writer supplied one.
+        None if known.item_keys_vouched || db.item_keys_mac.is_none() => {
+            known.legacy_ssh = true;
+        }
+        None => known.ssh_entries = None,
+    }
+    Some(known)
+}
+
+// Serialize the sorted encrypted items just as the local db does. If the
+// format changes a later sync refreshes this MAC, not the ordinary ones.
+fn ssh_digest(
+    keys: &rbw::locked::Keys,
+    entries: &[rbw::db::Entry],
+) -> hmac::Hmac<sha2::Sha256> {
+    let mut digest = hmac(keys, b"rbw-ng SSH entries");
+    serde_json::to_writer(&mut digest, entries)
+        .expect("SSH entries serialize into an HMAC");
+    digest
 }
 
 // A key of its own for each MAC, so that no other MAC the vault key makes,
@@ -689,7 +747,35 @@ mod test {
         let macs = macs(keys, &known_of(&db));
         db.known_mac = Some(macs.known);
         db.item_keys_mac = macs.item_keys;
+        db.ssh_entries_mac = macs.ssh_entries;
         db
+    }
+
+    #[test]
+    fn legacy_ssh_values_remain_available_but_only_sync_can_vouch_for_the_list(
+    ) {
+        let keys = keys(37);
+        let mut db = db(&keys);
+        let original = db.ssh_entries_mac.take();
+        let item_keys = db.item_keys_mac.clone();
+        for old_mac in [item_keys.clone(), None] {
+            db.item_keys_mac = old_mac;
+            let old = trusted(&keys, &db).unwrap();
+            assert!(old.legacy_ssh);
+            assert_eq!(old.ssh_entries.as_ref().unwrap()[0].id, "ssh");
+            assert!(macs(&keys, &old).ssh_entries.is_none());
+        }
+        db.item_keys_mac = Some("invalid".into());
+        assert!(trusted(&keys, &db).unwrap().ssh_entries.is_none());
+        db.item_keys_mac = item_keys;
+        db.ssh_entries_mac = original;
+        db.entries.reverse();
+        let restored = trusted(&keys, &db).unwrap();
+        assert!(!restored.legacy_ssh);
+        assert_eq!(restored.ssh_entries.unwrap()[0].id, "ssh");
+        // Changing only a field type leaves every ciphertext untouched.
+        db.entries[0].fields[0].ty = Some(rbw::api::FieldType::Boolean);
+        assert!(trusted(&keys, &db).unwrap().ssh_entries.is_none());
     }
 
     #[test]
@@ -1130,7 +1216,10 @@ mod test {
         // one that doesn't know the keys vouches for none
         assert_eq!(macs(&keys, &old).item_keys, None);
 
-        db.item_keys_mac = macs(&keys, &known_of(&db)).item_keys;
+        let refreshed = macs(&keys, &known_of(&db));
+        db.item_keys_mac = refreshed.item_keys;
+        // Rewrapping the SSH item's key changes its snapshot too.
+        db.ssh_entries_mac = refreshed.ssh_entries;
         let known = trusted(&keys, &db).unwrap();
         assert!(known.item_keys_vouched());
         assert_eq!(known, known_of(&db));

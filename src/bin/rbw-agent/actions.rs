@@ -1,5 +1,7 @@
 use anyhow::Context as _;
 
+pub mod yolo;
+
 pub async fn register(
     sock: &mut crate::sock::Sock,
     environment: &rbw::protocol::Environment,
@@ -986,10 +988,18 @@ fn note_unlock(
             || db.reprompt_mac.as_deref() != Some(macs.reprompt.as_str())
             || (macs.item_keys.is_some()
                 && db.item_keys_mac != macs.item_keys)
+            || (macs.ssh_entries.is_some()
+                && db.ssh_entries_mac != macs.ssh_entries)
         {
             db.known_mac = Some(macs.known);
             db.reprompt_mac = Some(macs.reprompt);
-            db.item_keys_mac = macs.item_keys;
+            // Don't turn a failed verification into a missing legacy MAC.
+            if macs.item_keys.is_some() {
+                db.item_keys_mac = macs.item_keys;
+            }
+            if macs.ssh_entries.is_some() {
+                db.ssh_entries_mac = macs.ssh_entries;
+            }
             changed = true;
         }
     }
@@ -1101,8 +1111,13 @@ pub async fn sync_in_background(
 async fn sync_and_keep_error(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
 ) -> anyhow::Result<()> {
-    let res = sync_once(state).await;
+    let res = sync_once(&state).await;
     if let Err(e) = &res {
+        // Revoke even if recording the error fails. Release the state
+        // before waiting for the file lock in keep_sync_error.
+        if rbw::error::code(e) == rbw::protocol::ErrorCode::NotLoggedIn {
+            state.lock().await.yolo.off();
+        }
         if let Err(e) = keep_sync_error(e).await {
             log::warn!("failed to keep why the sync failed: {e:#}");
         }
@@ -1111,7 +1126,7 @@ async fn sync_and_keep_error(
 }
 
 async fn sync_once(
-    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    state: &tokio::sync::Mutex<crate::state::State>,
 ) -> anyhow::Result<()> {
     let db = load_db().await?;
 
@@ -1140,7 +1155,7 @@ async fn sync_once(
     // finds the values the agent knows when it reads the local copy again,
     // and a local copy that fails to be written leaves the agent with the
     // vault it knew.
-    let (mut locked, held) = lock_with_db(&state, db_file().await?).await?;
+    let (mut locked, held) = lock_with_db(state, db_file().await?).await?;
     // the rbw command line can write the db while the sync is in flight, for
     // example to store tokens it refreshed, so apply the results to what is
     // on disk now rather than to the copy read before the request
@@ -1210,6 +1225,7 @@ fn note_sync_error(
 #[must_use]
 struct Learned {
     keys: KeysAfterSync,
+    revoke_yolo: bool,
     #[cfg(target_os = "macos")]
     protected_key_changed: bool,
 }
@@ -1227,6 +1243,9 @@ enum KeysAfterSync {
 
 impl Learned {
     fn apply(self, state: &mut crate::state::State) {
+        if self.revoke_yolo {
+            state.yolo.off();
+        }
         match self.keys {
             KeysAfterSync::Same => {}
             KeysAfterSync::Refreshed(unlocked) => {
@@ -1279,6 +1298,8 @@ fn learn_sync(
         != Some(synced.protected_private_key.as_str())
         || db.protected_org_keys != synced.protected_org_keys
         || db.account_keys != synced.account_keys;
+    let revoke_yolo = keys_changed
+        || db.protected_key.as_deref() != Some(synced.protected_key.as_str());
     let keys = match &state.priv_key {
         Some(key) if !state.needs_unlock() && keys_changed => {
             match rbw::actions::unlock_with_key(
@@ -1326,6 +1347,7 @@ fn learn_sync(
             db.known_mac = Some(macs.known);
             db.reprompt_mac = Some(macs.reprompt);
             db.item_keys_mac = macs.item_keys;
+            db.ssh_entries_mac = macs.ssh_entries;
         }
     }
     db.last_sync =
@@ -1333,6 +1355,7 @@ fn learn_sync(
     db.sync_error = None;
     Ok(Learned {
         keys,
+        revoke_yolo,
         #[cfg(target_os = "macos")]
         protected_key_changed,
     })
@@ -1788,6 +1811,29 @@ pub async fn unlock_entry(
     state.unlock_entry(id);
     drop(state);
     respond_ack(sock).await
+}
+
+// As for an entry reprompt, a password must open this very vault. The
+// caller cannot supply one over the control socket.
+#[cfg(not(target_os = "macos"))]
+pub async fn approve_yolo(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    client: &crate::sock::Sock,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let password = rbw::pinentry::getpin_until(
+        &config_pinentry().await?,
+        "Master Password",
+        reason,
+        None,
+        environment,
+        true,
+        client.closed(),
+    )
+    .await?;
+    let account = PasswordCheck::load(&*state.lock().await).await?;
+    account.check(&password).await
 }
 
 // Asks pinentry for the master password, three times at most.
@@ -2771,6 +2817,13 @@ async fn load_ssh_key_entries(
             matches!(entry.data, rbw::db::EntryData::SshKey { .. })
         })
         .collect();
+    open_ssh_key_entries(state, ssh_keys).await
+}
+
+async fn open_ssh_key_entries(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    ssh_keys: Vec<rbw::db::Entry>,
+) -> anyhow::Result<Vec<rbw::db::Entry>> {
     if ssh_keys.iter().all(|entry| entry.blob.is_none()) {
         return Ok(ssh_keys);
     }

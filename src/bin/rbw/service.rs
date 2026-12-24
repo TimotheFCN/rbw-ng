@@ -602,17 +602,34 @@ fn check_pinentry(path: &std::ffi::OsStr) -> anyhow::Result<()> {
 
 // The pid of the agent that holds the pid file lock, if one runs.
 fn running_agent() -> Option<u32> {
-    let pidfile = std::fs::File::open(rbw::dirs::pid_file()).ok()?;
+    if !agent_running().ok()? {
+        return None;
+    }
+    std::fs::read_to_string(rbw::dirs::pid_file())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+// Connecting to the control socket can itself start a systemd service.
+// Don't mistake an unreadable pid file for a successful revocation.
+pub fn agent_running() -> std::io::Result<bool> {
+    let pidfile = match std::fs::File::open(rbw::dirs::pid_file()) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false)
+        }
+        Err(e) => return Err(e),
+    };
     match rustix::fs::flock(
         &pidfile,
         rustix::fs::FlockOperation::NonBlockingLockShared,
     ) {
-        Err(rustix::io::Errno::WOULDBLOCK) => {
-            let pid = std::fs::read_to_string(rbw::dirs::pid_file()).ok()?;
-            pid.trim().parse().ok()
-        }
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
         // no agent holds it; the lock goes with the file
-        _ => None,
+        Ok(()) => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
