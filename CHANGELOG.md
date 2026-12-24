@@ -17,11 +17,11 @@
 
 ### Changed
 
-* On macOS, macOS itself now checks the servers' certificates, as it does for
-  Safari. A certificate that the Keychain trusts works, and one that was
-  revoked doesn't. One that Safari refuses now fails in rbw too: a server's
-  certificate has to be made for servers (`serverAuth`), also when it comes from
-  a private authority, and to last for 825 days at most.
+* On macOS, macOS itself now checks the servers' certificates. A certificate
+  that the Keychain trusts works, and one that macOS knows was revoked doesn't.
+  A server's certificate has to be made for servers (`serverAuth`), also when
+  it comes from a private authority, and to last for 825 days at most, as for
+  Safari.
 * On macOS, rbw no longer reads `SSL_CERT_FILE` and `SSL_CERT_DIR`. Use
   `ca_cert_path`, or add the certificate to the Keychain.
 * On a system without any certificates, such as a small container, the error

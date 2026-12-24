@@ -3,9 +3,13 @@
 // hosts it names, such as an attachment's storage, and to https proxies.
 //
 // The operating system decides which certificates are good. macOS checks
-// them itself, so it takes those that Safari takes: the ones the Keychain
-// trusts, unless revoked. Elsewhere, webpki checks them against the system's
-// certificates, or those that SSL_CERT_FILE and SSL_CERT_DIR name.
+// them itself: it takes the ones the Keychain trusts, unless it knows that
+// they were revoked. Elsewhere, webpki checks them against the system's
+// certificates, or those that SSL_CERT_FILE and SSL_CERT_DIR name. Neither
+// uses the network for it.
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 use crate::prelude::*;
 
@@ -16,8 +20,12 @@ use rustls::{
     crypto::CryptoProvider,
     pki_types::{pem::PemObject as _, CertificateDer, PrivateKeyDer},
 };
-use rustls_platform_verifier::Verifier;
 use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+use macos::Verifier;
+#[cfg(not(target_os = "macos"))]
+use rustls_platform_verifier::Verifier;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tls {
@@ -76,7 +84,9 @@ impl Tls {
     ) -> Result<Arc<dyn ServerCertVerifier>> {
         let Some(file) = &self.ca_cert_path else {
             // it fails only when the system has no certificates
-            return Ok(match Verifier::new(provider.clone()) {
+            let verifier =
+                Verifier::new_with_extra_roots([], provider.clone());
+            return Ok(match verifier {
                 Ok(verifier) => Arc::new(verifier),
                 Err(_) => Arc::new(NoCertificates(provider)),
             });

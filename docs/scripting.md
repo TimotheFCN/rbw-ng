@@ -431,13 +431,17 @@ to no other server. Any other redirect is an error that says so.
 The operating system says which servers' certificates `rbw` and the agent
 trust:
 
-* On macOS, macOS checks them itself. rbw takes those that Safari takes: what
-  the Keychain trusts, unless it was revoked. `SSL_CERT_FILE` and
-  `SSL_CERT_DIR` count for nothing.
+* On macOS, macOS checks them itself: rbw takes what the Keychain trusts,
+  unless macOS knows that it was revoked. `SSL_CERT_FILE` and `SSL_CERT_DIR`
+  count for nothing.
 * On Linux, rbw checks them against the system's certificates
   (`ca-certificates`), or against those that `SSL_CERT_FILE` or
   `SSL_CERT_DIR` names instead. Without any, only `http` servers can be
   reached.
+
+Neither uses the network for it, which would go past the [proxy](#proxies). So
+a server has to send the intermediate certificates of its chain along with its
+own: browsers fetch those that are missing, rbw refuses the server.
 
 For a server whose certificate comes from a private certificate authority,
 name the authority's certificate:
