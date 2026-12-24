@@ -774,6 +774,10 @@ pub struct Db {
     // before it encrypts anything with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_keys_mac: Option<String>,
+    // Covers whole encrypted SSH entries, including which entry owns a
+    // Boolean field. An older cache still works for ordinary vault reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_entries_mac: Option<String>,
 }
 
 // What a V2 account signs with its ML-DSA key, which its account key
@@ -800,6 +804,9 @@ pub struct DbMeta {
     pub kdf: Option<crate::api::KdfType>,
     pub iterations: Option<u32>,
     pub protected_key: Option<String>,
+    // A login interrupted before its first sync still has its tokens.
+    // Only the presence of the private key matters here, not its contents.
+    pub protected_private_key: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub last_sync: Option<String>,
     #[serde(default, deserialize_with = "SyncError::lenient")]

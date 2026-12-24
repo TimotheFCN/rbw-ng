@@ -82,7 +82,7 @@ impl ssh_agent_lib::agent::Agent<crate::ssh_socket::Listener> for SshAgent {
 
 // One prompt at a time: concurrent requests queue up instead of stacking
 // dialogs the person cannot tell apart.
-static PROMPT_LOCK: tokio::sync::Mutex<()> =
+pub static PROMPT_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
 // Entry names come from the vault, which can be shared with others.
@@ -880,6 +880,16 @@ impl ssh_agent_lib::agent::Session for SshSession {
         Vec<ssh_agent_lib::proto::Identity>,
         ssh_agent_lib::error::AgentError,
     > {
+        // OpenSSH lists identities before signing. Don't unlock the vault
+        // or keep it awake just to discover an authorized key.
+        {
+            let mut state = self.state.lock().await;
+            state.lock_if_expired();
+            let locked = state.needs_unlock();
+            if let Some(identities) = state.yolo.identities(locked) {
+                return Ok(identities);
+            }
+        }
         let result = async {
             let environment = self.unlock_if_needed().await?;
             crate::actions::get_ssh_public_keys(
@@ -917,6 +927,23 @@ impl ssh_agent_lib::agent::Session for SshSession {
         ssh_agent_lib::ssh_key::Signature,
         ssh_agent_lib::error::AgentError,
     > {
+        // As with an ordinary cached approval, a forwarded or malformed
+        // binding never gets unattended signatures. Keep the state lock
+        // through the signature so revocation cannot race key use.
+        if matches!(
+            self.binding,
+            SessionBinding::Unbound | SessionBinding::LocalAuth(_)
+        ) {
+            let mut state = self.state.lock().await;
+            if let Some(key) = state.yolo.signer(&request.pubkey) {
+                return signature(
+                    key,
+                    "SSH YOLO",
+                    &request.data,
+                    request.flags,
+                );
+            }
+        }
         let pubkey =
             ssh_agent_lib::ssh_key::PublicKey::new(request.pubkey, "");
 
@@ -1099,6 +1126,7 @@ mod tests {
                 unlocked_entries: std::collections::HashMap::new(),
                 opened_entries: std::collections::HashSet::new(),
                 ssh_approvals: crate::state::SshApprovals::default(),
+                yolo: crate::state::yolo::Yolo::default(),
                 unlock_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 device_approval: crate::device_approval::Slot::default(),
                 sync_flight: std::sync::Arc::default(),
@@ -1123,6 +1151,70 @@ mod tests {
             binding: SessionBinding::Unbound,
             socket: Err(std::io::Error::other("no socket")),
         }
+    }
+
+    #[tokio::test]
+    async fn yolo_signs_after_idle_lock_but_not_after_explicit_lock() {
+        use signature::Verifier as _;
+        use ssh_agent_lib::agent::Session as _;
+        use ssh_agent_lib::proto::SignRequest;
+        use ssh_agent_lib::ssh_key::{HashAlg, PrivateKey};
+
+        let mut session = dummy_session();
+        let private = PrivateKey::from(host_keypair());
+        let pubkey = private.public_key().key_data().clone();
+        let other =
+            ssh_agent_lib::ssh_key::private::Ed25519Keypair::from_seed(
+                &[43; 32],
+            );
+        let other =
+            ssh_agent_lib::ssh_key::public::KeyData::Ed25519(other.public);
+        let candidate = crate::actions::yolo::Candidate {
+            info: rbw::protocol::YoloKey {
+                name: "staging".into(),
+                fingerprint: private.fingerprint(HashAlg::Sha256).to_string(),
+                algorithm: "ssh-ed25519".into(),
+                policy: rbw::protocol::YoloPolicy::Enabled,
+            },
+            identity: ssh_agent_lib::proto::Identity {
+                pubkey: pubkey.clone(),
+                comment: "staging".into(),
+            },
+            private: Some(private),
+        };
+        {
+            let mut state = session.state.lock().await;
+            state.priv_key = Some(rbw::locked::Keys::generate(
+                rbw::locked::KeyKind::AesCbcHmac,
+            ));
+            state.org_keys = Some(std::collections::HashMap::new());
+            state.yolo.install(
+                &session.state,
+                vec![candidate],
+                std::time::Duration::from_secs(8 * 3600),
+            );
+            assert!(state.yolo.signer(&other).is_none());
+            state.timed_out();
+            assert!(state.needs_unlock());
+        }
+        let listed = session.request_identities().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pubkey, pubkey);
+        let data = b"a commit";
+        let sign = || SignRequest {
+            pubkey: pubkey.clone(),
+            data: data.to_vec(),
+            flags: 0,
+        };
+        for _ in 0..2 {
+            let signature = session.sign(sign()).await.unwrap();
+            pubkey.verify(data, &signature).unwrap();
+        }
+        let mut state = session.state.lock().await;
+        assert!(state.needs_unlock());
+        state.clear();
+        assert!(state.yolo.signer(&pubkey).is_none());
+        assert!(state.yolo.identities(true).is_none());
     }
 
     #[tokio::test]

@@ -93,7 +93,7 @@ impl Timeout {
     }
 }
 
-async fn expiry(
+pub async fn expiry(
     dur: std::time::Duration,
     deadline: Option<std::time::SystemTime>,
 ) {

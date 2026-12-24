@@ -48,6 +48,41 @@ pub fn sync() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::Sync)
 }
 
+pub fn yolo_keys(sync: bool) -> anyhow::Result<Vec<rbw::protocol::YoloKey>> {
+    match yolo_request(rbw::protocol::Action::YoloList { sync })? {
+        rbw::protocol::Response::YoloKeys { keys } => Ok(keys),
+        _ => anyhow::bail!("unexpected response to YOLO key list"),
+    }
+}
+
+pub fn yolo_status(
+    action: rbw::protocol::Action,
+) -> anyhow::Result<(Vec<rbw::protocol::YoloKey>, Option<u64>)> {
+    match yolo_request(action)? {
+        rbw::protocol::Response::YoloStatus { keys, expires_at } => {
+            Ok((keys, expires_at))
+        }
+        _ => anyhow::bail!("unexpected response to YOLO request"),
+    }
+}
+
+pub fn yolo_off() -> anyhow::Result<()> {
+    simple_action(rbw::protocol::Action::YoloOff)
+}
+
+fn yolo_request(
+    action: rbw::protocol::Action,
+) -> anyhow::Result<rbw::protocol::Response> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(get_environment(), action))?;
+    match sock.recv()? {
+        rbw::protocol::Response::Error { error, code } => {
+            Err(agent_error(error, code))
+        }
+        response => Ok(response),
+    }
+}
+
 pub fn lock() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::Lock)
 }

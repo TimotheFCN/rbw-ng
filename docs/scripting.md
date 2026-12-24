@@ -287,7 +287,8 @@ Enable device approval for the SSH agent of the current profile:
 rbw config set ssh_unlock_with_device true
 ```
 
-While the vault is locked, listing keys or asking the agent to sign starts a
+Unless [SSH YOLO](#ssh-yolo) answers the request without unlocking the
+vault, listing keys or asking the agent to sign on a locked vault starts a
 device approval request and waits for it, or waits for the one in flight:
 SSH requests and `rbw unlock --device` that wait at once share one request.
 On Linux the agent writes the fingerprint, and the programs that asked, to
@@ -347,6 +348,77 @@ onto the socket, a container's socket service) arrives unbound too, so
 whoever can reach a relayed socket can start a request: only enable this
 on an agent socket you trust. Run `rbw config unset ssh_unlock_with_device`
 to restore the default unlock prompt.
+
+### SSH YOLO
+
+Run `rbw ssh-agent yolo init` in a terminal to set up keys for unattended
+work such as signing Git commits. It always syncs first and offers only SSH keys
+missing the `rbw.ssh.yolo` **Checkbox** (Boolean) custom field. Nothing
+starts checked. Space checks a key to make it eligible. Enter reviews all
+changes, including any organization items. Only after confirmation does
+rbw add the field in Bitwarden: checked on selected keys, unchecked on
+the rest. This does not authorize signing. The next run leaves existing
+choices alone and offers new keys. Writes are per item, not atomic. If one
+fails, run `init` again to see what remains.
+
+To change an existing choice, edit the checkbox in Bitwarden. Read-only
+items and conflicting fields are left alone. A text field with the value `true`
+doesn't count. Leave it unchecked or absent on other keys. The checkbox
+allows selection, not signing. Archived keys, keys with a master password
+re-prompt, duplicate checkboxes and keys listed more than once aren't
+eligible.
+
+```sh
+rbw ssh-agent yolo       # choose keys and time (8 hours by default)
+rbw ssh-agent yolo 30m   # choose keys for half an hour
+rbw ssh-agent yolo 8h --sync  # refresh the vault before choosing keys
+rbw ssh-agent yolo status
+rbw ssh-agent yolo off
+```
+
+Starting requires an interactive terminal and an unlocked vault. By default
+YOLO lists SSH keys from the local vault without requesting a sync, even
+on the first run after upgrading. Older copies authenticate individual
+values but not which checkbox belongs to which key. Check the fingerprints
+in the approval prompt. A failed integrity check stops selection.
+
+If a key is missing or you changed a checkbox elsewhere, use `--sync`
+to refresh the list. `init` and `--sync` show elapsed time while syncing
+and stop if the sync fails. If you need to log in first, the login's own
+sync counts as the refresh. To leave the terminal to the password prompt,
+rbw shows the elapsed time for a new login only when it finishes. The
+agent's regular background sync is unchanged.
+
+Type to filter the list, move with the arrow keys and toggle with
+Space. All eligible keys start selected. Filtering doesn't deselect hidden
+keys. Enter reviews the selection; Escape cancels. Give a positive whole
+number of seconds (`s`), minutes (`m`) or hours (`h`), at most 24 hours.
+Check the keys and time before approving. Even with an unlocked vault the
+agent asks for a fresh approval on macOS (Touch ID, Apple Watch or login
+password), or for the master password through pinentry elsewhere.
+`RBW_NONINTERACTIVE` can't start YOLO. Until approval finishes, an idle
+lock cancels the selection: unlock and choose again. The agent never
+extends the vault's idle timer to wait for a decision.
+
+**Any program that can reach your SSH agent socket can use these keys to
+sign, including to log in to any host that accepts them.** Use separate
+keys for separate environments. OpenSSH connections bound as forwarded
+and invalid session bindings don't get automatic signing. A relay of the
+socket itself can look local. Don't expose the socket to untrusted clients.
+
+A new authorization replaces the previous selection. The selected SSH
+private keys stay in agent memory until the authorization ends. Changing
+`ssh_confirm` or `ssh_confirm_ttl` affects ordinary requests, not an
+explicit YOLO authorization; use `off` to end it. The vault still locks
+on its idle timer. Listing keys and signing with YOLO extend neither timer.
+While locked, the agent lists only the selected keys. Other signing
+requests follow the ordinary unlock and confirmation policy. `status`
+shows the selected keys and time left; `off` ends the authorization without
+locking the vault. Neither needs an unlock. `rbw lock`, logout, stopping
+the agent or reaching the deadline (including sleep) also ends it.
+Changing an SSH item, including unchecking its checkbox, ends the whole
+authorization when the agent syncs the change. Use `off` for immediate
+revocation, including while offline.
 
 ### Unlocking any command with device approval
 

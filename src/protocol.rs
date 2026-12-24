@@ -216,6 +216,40 @@ impl Environment {
 // for long.
 pub type Secret = zeroize::Zeroizing<String>;
 
+// A policy limit on unattended signing, not a limit of the timer.
+pub const YOLO_MAX_SECONDS: u64 = 24 * 60 * 60;
+
+// Only public information crosses the control socket, never a signing key.
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq,
+)]
+pub struct YoloKey {
+    pub name: String,
+    pub fingerprint: String,
+    pub algorithm: String,
+    pub policy: YoloPolicy,
+}
+
+pub const YOLO_FIELD: &str = "rbw.ssh.yolo";
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq,
+)]
+pub enum YoloPolicy {
+    Enabled,
+    Disabled,
+    Missing {
+        id: String,
+        revision: String,
+        shared: bool,
+    },
+    DuplicateKey,
+    Reprompt,
+    ReadOnly,
+    InvalidField,
+    Unavailable,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Action {
@@ -316,6 +350,15 @@ pub enum Action {
     UnlockTouchId,
     UnlockDevice,
     SshApproval,
+    YoloList {
+        sync: bool,
+    },
+    YoloStart {
+        fingerprints: Vec<String>,
+        seconds: u64,
+    },
+    YoloStatus,
+    YoloOff,
     // Let the protected values of an entry with master password reprompt
     // be decrypted for a while, once the master password checks out: the
     // one given, or the one pinentry asks for without it
@@ -452,6 +495,13 @@ pub enum ErrorCode {
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Response {
+    YoloKeys {
+        keys: Vec<YoloKey>,
+    },
+    YoloStatus {
+        keys: Vec<YoloKey>,
+        expires_at: Option<u64>,
+    },
     // a device approval that an SSH agent request waits for: its
     // fingerprint, and who asked, for the person approving
     SshApproval {

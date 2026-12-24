@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+* `rbw ssh-agent yolo` lets selected SSH keys sign without asking for up to
+  24 hours, even after the vault locks on its idle timer. Only keys with a
+  checked `rbw.ssh.yolo` checkbox and no master password re-prompt can be
+  selected. YOLO uses the local vault by default, including after an
+  upgrade; `--sync` refreshes it first. `rbw ssh-agent yolo init`
+  always syncs and adds missing checkboxes without changing existing
+  ones. Both show elapsed time during sync, including the first login.
+  If no key is eligible, rbw explains why for each key.
+  `rbw ssh-agent yolo status` shows the keys and
+  time left; `rbw ssh-agent yolo off` and `rbw lock` end the authorization.
+
 ## [1.24.0] - 2026-12-23
 
 ### Added

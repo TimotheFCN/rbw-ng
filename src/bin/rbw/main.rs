@@ -15,6 +15,7 @@ mod service;
 mod signals;
 mod sock;
 mod text;
+mod yolo;
 
 #[derive(Debug, Clone, clap::Args)]
 struct FindArgs {
@@ -1014,6 +1015,28 @@ enum SshAgent {
     #[command(about = "Print the path of the agent's SSH socket")]
     Socket,
     #[command(
+        about = "Temporarily allow selected SSH keys to sign without confirmation",
+        long_about = "Temporarily allow selected SSH keys to sign without confirmation.\n\n\
+            Only keys with the rbw.ssh.yolo checkbox checked and no master \
+            password re-prompt can be selected. Starting YOLO requires an \
+            interactive terminal and personal verification. Use the local \
+            vault by default, or --sync to refresh it first. \
+            The vault can still lock automatically; `rbw lock` also revokes YOLO.",
+        args_conflicts_with_subcommands = true,
+        subcommand_precedence_over_arg = true
+    )]
+    Yolo {
+        #[arg(long, help = "Sync the vault before choosing SSH keys")]
+        sync: bool,
+        #[arg(
+            help = "Signing time, e.g. 30m or 8h (maximum 24h); omit to choose interactively",
+            value_parser = yolo::duration
+        )]
+        duration: Option<u64>,
+        #[command(subcommand)]
+        cmd: Option<YoloCommand>,
+    },
+    #[command(
         about = "Print the fingerprint of the device approval an SSH agent \
             request waits for",
         long_about = "Print the fingerprint of the device approval an SSH \
@@ -1030,6 +1053,18 @@ enum SshAgent {
     },
 }
 
+#[derive(Debug, Clone, clap::Subcommand)]
+enum YoloCommand {
+    #[command(
+        about = "Add missing rbw.ssh.yolo checkboxes to SSH keys in Bitwarden"
+    )]
+    Init,
+    #[command(about = "Show authorized SSH keys and time remaining")]
+    Status,
+    #[command(about = "Revoke YOLO signing immediately")]
+    Off,
+}
+
 impl SshAgent {
     fn subcommand_name(&self) -> String {
         match self {
@@ -1037,6 +1072,12 @@ impl SshAgent {
             Self::Uninstall => "uninstall",
             Self::Status { .. } => "status",
             Self::Socket => "socket",
+            Self::Yolo { cmd, .. } => match cmd {
+                None => "yolo",
+                Some(YoloCommand::Init) => "yolo init",
+                Some(YoloCommand::Status) => "yolo status",
+                Some(YoloCommand::Off) => "yolo off",
+            },
             Self::Approval { .. } => "approval",
         }
         .to_string()
@@ -1521,6 +1562,16 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             SshAgent::Install => commands::ssh_agent_install(),
             SshAgent::Uninstall => service::uninstall(),
             SshAgent::Status { json } => service::status(json),
+            SshAgent::Yolo {
+                duration,
+                sync,
+                cmd,
+            } => match cmd {
+                Some(YoloCommand::Init) => yolo::init(),
+                Some(YoloCommand::Status) => yolo::status(),
+                Some(YoloCommand::Off) => yolo::off(),
+                None => yolo::start(duration, sync),
+            },
             SshAgent::Socket => {
                 service::socket();
                 Ok(())
@@ -1616,6 +1667,52 @@ mod test {
     #[test]
     fn test_cli_definition() {
         Opt::command().debug_assert();
+    }
+
+    #[test]
+    fn yolo_duration_is_only_for_activation() {
+        let parse = |args: &[&str]| {
+            Opt::try_parse_from(
+                ["rbw", "ssh-agent", "yolo"].iter().chain(args),
+            )
+        };
+        assert!(matches!(
+            parse(&["8h"]),
+            Ok(Opt::SshAgent {
+                cmd: SshAgent::Yolo {
+                    duration: Some(28_800),
+                    sync: false,
+                    cmd: None
+                }
+            })
+        ));
+        assert!(matches!(
+            parse(&["status"]),
+            Ok(Opt::SshAgent {
+                cmd: SshAgent::Yolo {
+                    cmd: Some(YoloCommand::Status),
+                    ..
+                }
+            })
+        ));
+        for args in [["8h", "--sync"], ["--sync", "8h"]] {
+            assert!(matches!(
+                parse(&args),
+                Ok(Opt::SshAgent {
+                    cmd: SshAgent::Yolo {
+                        sync: true,
+                        duration: Some(28_800),
+                        cmd: None
+                    }
+                })
+            ));
+        }
+        assert!(parse(&["--sync"]).is_ok());
+        assert!(parse(&["--sync", "off"]).is_err());
+        assert!(parse(&["status", "--sync"]).is_err());
+        assert!(parse(&["off", "8h"]).is_err());
+        assert!(parse(&["8h", "status"]).is_err());
+        assert!(parse(&["--default"]).is_err());
     }
 
     #[test]

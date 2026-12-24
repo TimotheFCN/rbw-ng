@@ -38,6 +38,8 @@ separate install of rbw-ng.
   or remember an approval for a while (`ssh_confirm_ttl`). On a locked
   vault, it can wait for an approval from another Bitwarden device
   (`ssh_unlock_with_device`).
+  For unattended work, [SSH YOLO](docs/scripting.md#ssh-yolo) lets
+  selected keys sign for a fixed time without keeping the vault unlocked.
 * Touch ID unlock on macOS, backed by a Secure Enclave key that never leaves
   the chip.
 * Self-hosted servers and Vaultwarden, SSO login, email, authenticator app,
