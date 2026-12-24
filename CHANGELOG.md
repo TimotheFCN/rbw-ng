@@ -11,7 +11,7 @@
   doy/rbw#404).
 * `rbw config set ca_cert_path PATH` names a PEM file with certificates to
   trust besides the system's: that of a private certificate authority, or a
-  server's own. It works the same on Linux and macOS, for the server, its
+  server's own. rbw uses it on Linux and macOS, for the server, its
   notifications, the hosts of attachments and `https` proxies. Before, this
   took `SSL_CERT_FILE` in the environment of the agent.
 
@@ -23,7 +23,9 @@
   it comes from a private authority, and to last for 825 days at most, as for
   Safari.
 * On macOS, rbw no longer reads `SSL_CERT_FILE` and `SSL_CERT_DIR`. Use
-  `ca_cert_path`, or add the certificate to the Keychain.
+  `ca_cert_path`, or add the certificate to the Keychain. If they made rbw
+  trust your own authority alone, that limit is gone: `ca_cert_path` adds to
+  the certificates that macOS trusts, and doesn't replace them.
 * On a system without any certificates, such as a small container, the error
   of an `https` request says so. It said `UnknownIssuer`.
 * `rbw config set client_cert_path` checks the file: it has to hold a

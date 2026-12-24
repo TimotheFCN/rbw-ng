@@ -433,7 +433,7 @@ trust:
 
 * On macOS, macOS checks them itself: rbw takes what the Keychain trusts,
   unless macOS knows that it was revoked. `SSL_CERT_FILE` and `SSL_CERT_DIR`
-  count for nothing.
+  count for nothing, so they can't limit whom rbw trusts either.
 * On Linux, rbw checks them against the system's certificates
   (`ca-certificates`), or against those that `SSL_CERT_FILE` or
   `SSL_CERT_DIR` names instead. Without any, only `http` servers can be
@@ -453,12 +453,16 @@ rbw config set ca_cert_path ~/my-authority.pem
 The file is in PEM format and can hold several certificates. rbw trusts them
 besides the system's, for all of its connections: to the server, for its
 notifications, to the hosts that attachments are on, and to `https://`
-proxies. That is all they change: a server's certificate must still be valid
-and name the server. A file that can't be read or has no certificate
-fails `rbw config set`, and later every request, with `invalid_input`.
-`rbw config unset ca_cert_path` goes back to the system's certificates alone.
-The agent reads the file when it first needs it. After changing what the file
-holds, run `rbw stop-agent`.
+proxies. A server's certificate must still be valid and name the server. A file
+that can't be read or has no certificate fails `rbw config set`, and later
+every request, with `invalid_input`. `rbw config unset ca_cert_path` goes back
+to the system's certificates alone. The agent reads the file when it first
+needs it. After changing what the file holds, run `rbw stop-agent`.
+
+Only name certificates whose keys are kept safe: whoever has the key of one can
+make certificates for any host that rbw then trusts. On Linux, that goes for a
+server's own certificate too; on macOS, only for one that is marked as an
+authority's (`CA:TRUE`), as `openssl req -x509` makes them by default.
 
 `ca_cert_path` can also name the server's own certificate, if it signed it
 itself. One that works on both systems names the server as a DNS name or
