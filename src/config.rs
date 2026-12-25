@@ -44,6 +44,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "is_false")]
     pub touch_id_ssh: bool,
     pub client_cert_path: Option<std::path::PathBuf>,
+    // Certificates to trust besides the system's.
+    pub ca_cert_path: Option<std::path::PathBuf>,
     // backcompat, no longer generated in new configs
     #[serde(skip_serializing)]
     pub device_id: Option<String>,
@@ -76,6 +78,7 @@ impl Default for Config {
             ssh_unlock_with_device: false,
             touch_id_ssh: false,
             client_cert_path: None,
+            ca_cert_path: None,
             device_id: None,
             extra_headers: std::collections::BTreeMap::new(),
         }
@@ -323,8 +326,11 @@ impl Config {
         self.touch_id_ssh = enabled;
     }
 
-    pub fn client_cert_path(&self) -> Option<&std::path::Path> {
-        self.client_cert_path.as_deref()
+    pub fn tls(&self) -> crate::tls::Tls {
+        crate::tls::Tls {
+            client_cert_path: self.client_cert_path.clone(),
+            ca_cert_path: self.ca_cert_path.clone(),
+        }
     }
 
     pub fn server_name(&self) -> String {

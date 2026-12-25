@@ -87,8 +87,8 @@ value. Some codes carry more:
 | `missing_revision` | `rbw` has no revision date for the entry, so it can't tell whether the entry changed; run `rbw sync` and try again |
 | `local_state` | the server accepted the change, but the local follow-up failed (refresh, read-back, or output); run `rbw sync` and do not retry the write |
 | `forbidden` | the server refused, for example an entry in a read-only collection |
-| `unsupported` | `rbw` can't do this yet, for example decrypt a value encrypted with an algorithm it doesn't support |
-| `invalid_input` | the input or the arguments are wrong |
+| `unsupported` | `rbw` can't do this yet, for example decrypt a value encrypted with an algorithm it doesn't support, or can't do it here, such as copy without a clipboard |
+| `invalid_input` | the input or the arguments are wrong, or a file that `ca_cert_path` or `client_cert_path` names can't be used |
 | `network` | the server can't be reached, or the connection failed before its whole answer came |
 | `wrong_server` | the server's address leads to something that isn't a Bitwarden server, such as a web site or a wrong path |
 | `server` | the server answered with an error; `status` is its HTTP status, if any |
@@ -426,6 +426,67 @@ followed only within its scheme, host and port, or from `http` to `https` on
 the same host at the usual ports, so that the certificate and the headers go
 to no other server. Any other redirect is an error that says so.
 
+### Certificates
+
+The operating system says which servers' certificates `rbw` and the agent
+trust:
+
+* On macOS, macOS checks them itself: rbw takes what the Keychain trusts,
+  unless macOS knows that it was revoked. `SSL_CERT_FILE` and `SSL_CERT_DIR`
+  count for nothing, so they can't limit whom rbw trusts either.
+* On Linux, rbw checks them against the system's certificates
+  (`ca-certificates`), or against those that `SSL_CERT_FILE` or
+  `SSL_CERT_DIR` names instead. Without any, only `http` servers can be
+  reached.
+
+Neither uses the network for it, which would go past the [proxy](#proxies). So
+a server has to send the intermediate certificates of its chain along with its
+own: browsers fetch those that are missing, rbw refuses the server.
+
+For a server whose certificate comes from a private certificate authority,
+name the authority's certificate:
+
+```sh
+rbw config set ca_cert_path ~/my-authority.pem
+```
+
+The file is in PEM format and can hold several certificates. rbw trusts them
+besides the system's, for all of its connections: to the server, for its
+notifications, to the hosts that attachments are on, and to `https://`
+proxies. A server's certificate must still be valid and name the server. A file
+that can't be read or has no certificate fails `rbw config set`, and later
+every request, with `invalid_input`. `rbw config unset ca_cert_path` goes back
+to the system's certificates alone. The agent reads the file when it first
+needs it. After changing what the file holds, run `rbw stop-agent`.
+
+Only name certificates whose keys are kept safe: whoever has the key of one can
+make certificates for any host that rbw then trusts. On Linux, that goes for a
+server's own certificate too; on macOS, only for one that is marked as an
+authority's (`CA:TRUE`), as `openssl req -x509` makes them by default.
+
+`ca_cert_path` can also name the server's own certificate, if it signed it
+itself. One that works on both systems names the server as a DNS name or
+address (`subjectAltName`), is for servers, lasts for 825 days at most, as macOS
+asks for, and isn't marked as an authority's, which rbw refuses on Linux with
+`CaUsedAsEndEntity`:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
+  -days 825 -subj "/CN=vault.example.com" \
+  -addext "subjectAltName=DNS:vault.example.com" \
+  -addext "extendedKeyUsage=serverAuth" \
+  -addext "basicConstraints=critical,CA:FALSE"
+```
+
+On macOS, a server's certificate from a private authority has to meet the first
+three of these conditions too.
+
+`client_cert_path` names a PEM file with the certificate that rbw shows to a
+server that asks for one, and its key, not encrypted. An `https://` proxy that
+asks gets it too (see [Proxies](#proxies)). As with `ca_cert_path`, a file that
+can't be used fails `rbw config set`, and later every request to the server,
+with `invalid_input`, and `rbw stop-agent` makes the agent read it again.
+
 ### Proxies
 
 `rbw` and the agent send their requests through the proxy that
@@ -461,7 +522,9 @@ errors and logs leave them out.
 An `https://` proxy that asks for a client certificate gets the one that
 `client_cert_path` sets for the server, as rbw can't keep one for each. With
 that setting, only use such a proxy if it may see the certificate, or reach
-it with one of the other schemes.
+it with one of the other schemes. Requests to other hosts than the server, such
+as the storage of attachments, don't offer the certificate, not to the proxy
+either: one that requires it refuses them.
 
 `HTTPS_PROXY` and `HTTP_PROXY` go before `ALL_PROXY`, and a name in upper case
 goes before the same one in lower case. A value that rbw can't use, such as
@@ -989,8 +1052,9 @@ as in the vault in a pipe, and on a terminal, those it would act on are `?`
 too. The same goes for the other output with a line for each thing:
 `--list-fields` and `--list-editable-fields`, `rbw get --field uris` and
 `--field address`, `rbw history`, `rbw attachment list` and `rbw profiles`.
-When that changes an address or an old password, a note on stderr says so. The
-exact values are in the JSON of `--raw` and `rbw item`. Any other value that
+When that changes an address, an old password or a name that `--list-fields`
+or `--list-editable-fields` prints, a note on stderr says so. The exact values
+are in the JSON of `--raw` and `rbw item`. Any other value that
 `rbw get` prints is exact in a pipe, line breaks included. So are the values
 of `rbw get --full`, where a line can then be part of the value before it:
 read `--raw` in a program.
@@ -1016,7 +1080,19 @@ history doesn't decrypt, `rbw edit` when what it edits doesn't (the password
 and notes in the editor, or the field of `--field`), and `rbw remove` only
 warns. A value that the entry doesn't have is no failure: `rbw get` prints
 nothing, says so on stderr and exits 0, and an empty value prints an empty
-line.
+line. `rbw code` fails with `not_found` for an entry without a TOTP secret. A
+secret that makes no code fails both it and `rbw get --field totp`.
+
+With `--clipboard`, `rbw get` and `rbw code` print nothing on stdout. They copy
+all that they would have printed (every line of `--full`, the JSON of `--raw`,
+the names of `--list-fields`), at once and without the line break at its end,
+and every value as it is. When that can't be done, they fail with status 1, so
+that a paste after a success never gives what was copied before: with
+`not_found` when there is nothing to copy, as for a value that the entry
+doesn't have (but a linked field whose value `rbw` doesn't have prints an empty
+line, and so copies an empty text), and with `unsupported` when `rbw-agent` has
+no clipboard, as one that was started outside a desktop session, for example
+over SSH.
 
 `rbw list` and `rbw search` go on past a username, an address, notes or a
 custom field that doesn't decrypt: it is left out, so it matches nothing,

@@ -24,6 +24,8 @@ mod ssh_agent;
 mod ssh_socket;
 mod state;
 mod timeout;
+#[cfg(test)]
+mod tls_tests;
 mod views;
 #[cfg(feature = "fido2")]
 mod webauthn;
@@ -95,7 +97,6 @@ async fn tokio_main(
             #[cfg(target_os = "macos")]
             biometric_unlock: None,
             last_environment: rbw::protocol::Environment::from_process(),
-            #[cfg(feature = "clipboard")]
             clipboard: arboard::Clipboard::new()
                 .inspect_err(|e| {
                     log::warn!("couldn't create clipboard context: {e}");

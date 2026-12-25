@@ -5,9 +5,9 @@
 #
 #     tools/check-macos [TARGET] [-- MORE CLIPPY ARGS]
 #
-# TARGET defaults to aarch64-apple-darwin. ring compiles C with cc-rs, which
-# needs Apple's compiler and SDK; clippy never links, so a stand-in compiler
-# that only writes empty object files is enough. The build goes to
+# TARGET defaults to aarch64-apple-darwin. aws-lc-sys compiles C with cc-rs,
+# which needs Apple's compiler and SDK; clippy never links, so a stand-in
+# compiler that only writes empty object files is enough. The build goes to
 # target/check-macos so that it doesn't mix with real builds.
 set -euo pipefail
 

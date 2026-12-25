@@ -2,6 +2,70 @@
 
 ## [Unreleased]
 
+### Added
+
+* Connections to servers now prefer a post-quantum key exchange,
+  X25519MLKEM768: what someone records of them today can't be decrypted by a
+  quantum computer later. Servers that accept nothing else now work, and those
+  that don't know it work as before (original idea: Adrien le Maire,
+  doy/rbw#404).
+* `rbw config set ca_cert_path PATH` names a PEM file with certificates to
+  trust besides the system's: that of a private certificate authority, or a
+  server's own. rbw uses it on Linux and macOS, for the server, its
+  notifications, the hosts of attachments and `https` proxies. Before, this
+  took `SSL_CERT_FILE` in the environment of the agent.
+
+### Changed
+
+* On macOS, macOS itself now checks the servers' certificates. A certificate
+  that the Keychain trusts works, and one that macOS knows was revoked doesn't.
+  A server's certificate has to be made for servers (`serverAuth`), also when
+  it comes from a private authority, and to last for 825 days at most, as for
+  Safari.
+* On macOS, rbw no longer reads `SSL_CERT_FILE` and `SSL_CERT_DIR`. Use
+  `ca_cert_path`, or add the certificate to the Keychain. If they made rbw
+  trust your own authority alone, that limit is gone: `ca_cert_path` adds to
+  the certificates that macOS trusts, and doesn't replace them.
+* On a system without any certificates, such as a small container, the error
+  of an `https` request says so. It said `UnknownIssuer`.
+* `rbw config set client_cert_path` checks the file: it has to hold a
+  certificate and its key, not encrypted. A wrong one was saved, and failed
+  each request later. In JSON, the error of a file that can't be used is now
+  `invalid_input`, also for a request. It was `other`.
+* rbw-ng is no longer built or tested for Android, as nobody is known to use
+  it there. It can come back if people ask for it.
+* The `clipboard` Cargo feature is gone, since only Android builds turned it
+  off. `--clipboard` is always there; leave `clipboard` out of `--features`
+  when you build rbw-ng yourself.
+
+### Fixed
+
+* An `https` proxy that asks for a client certificate now also gets it
+  (`client_cert_path`) for the notifications of an `http` server, as it did
+  for other requests. The agent couldn't listen to them there.
+* A relative `client_cert_path` is saved as an absolute one. The agent runs in
+  another folder and couldn't find the file. Set yours again if it is
+  relative.
+* `rbw get --clipboard` and `rbw code --clipboard` fail when nothing could be
+  copied. They exited with status 0, so that pasting gave what was copied
+  before. In JSON, the error is `unsupported` when `rbw-agent` has no
+  clipboard, as over SSH, and `not_found` when the entry doesn't have the
+  value.
+* `rbw get --full --clipboard` copies all of the entry. It copied line after
+  line, which left only the last one, and printed the notes.
+* `rbw get --clipboard` with `--raw`, `--list-fields` or
+  `--list-editable-fields` copies what these show. It printed it, for `--raw`
+  with every secret of the entry.
+* `rbw get --field totp` fails when the secret makes no code, as `rbw code`
+  does. It printed a warning and exited with status 0. For a value that the
+  entry doesn't have, `rbw get --field` now says so on stderr.
+* In JSON, the error of `rbw code` for an entry without a TOTP secret is
+  `not_found`. It was `other`.
+* `rbw get --list-fields` and `--list-editable-fields` say on stderr when a
+  line break or a tab in a field's name was shown as `?`.
+* rbw-ng builds with Rust 1.88 again, as its README says. A dependency of
+  1.24.0 needed 1.89.
+
 ## [1.24.0] - 2026-12-23
 
 ### Added

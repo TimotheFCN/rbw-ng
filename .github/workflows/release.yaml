@@ -138,14 +138,13 @@ jobs:
     timeout-minutes: 45
     env:
       TARGET: ${{ matrix.target }}
-      TARGET_CC: clang-18
-      TARGET_AR: llvm-ar-18
+      TARGET_CC: musl-gcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - run: sudo apt-get update -q && sudo apt-get install -y -q clang-18 llvm-18
+      - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
       - uses: ./.github/actions/rust
         with:
           targets: ${{ matrix.target }}

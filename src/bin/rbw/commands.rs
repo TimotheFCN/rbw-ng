@@ -674,28 +674,16 @@ impl DecryptedCipher {
         })
     }
 
+    // Shows the value that `rbw get NAME` prints. Returns whether the entry
+    // has it.
     fn display_short(&self, desc: &str, out: &mut Output) -> bool {
-        // desc names the entry the person asked for, which may have come
-        // back from a list in a pipe, so it can hold control characters
-        let desc = printable(desc, stderr_is_terminal());
-        match &self.data {
+        // what it is, its value, and whether that is one line
+        let (what, value, one_line) = match &self.data {
             DecryptedData::Login { password, .. } => {
-                password.as_ref().map_or_else(
-                    || {
-                        eprintln!("entry for '{desc}' had no password");
-                        false
-                    },
-                    |password| out.value(password),
-                )
+                ("password", password.as_deref().map(Cow::from), false)
             }
             DecryptedData::Card { number, .. } => {
-                number.as_ref().map_or_else(
-                    || {
-                        eprintln!("entry for '{desc}' had no card number");
-                        false
-                    },
-                    |number| out.line(number),
-                )
+                ("card number", number.as_deref().map(Cow::from), true)
             }
             DecryptedData::Identity {
                 title,
@@ -706,38 +694,42 @@ impl DecryptedCipher {
             } => {
                 let names: Vec<_> =
                     [title, first_name, middle_name, last_name]
-                        .iter()
-                        .copied()
+                        .into_iter()
                         .flatten()
-                        .cloned()
+                        .map(String::as_str)
                         .collect();
-                if names.is_empty() {
-                    eprintln!("entry for '{desc}' had no name");
-                    false
-                } else {
-                    out.line(&names.join(" "))
-                }
+                let name =
+                    (!names.is_empty()).then(|| Cow::from(names.join(" ")));
+                ("name", name, true)
             }
-            DecryptedData::SecureNote => self.notes.as_ref().map_or_else(
-                || {
-                    eprintln!("entry for '{desc}' had no notes");
-                    false
-                },
-                |notes| out.value(notes),
-            ),
+            DecryptedData::SecureNote => {
+                ("notes", self.notes.as_deref().map(Cow::from), false)
+            }
             DecryptedData::SshKey { public_key, .. } => {
-                public_key.as_ref().map_or_else(
-                    || {
-                        eprintln!("entry for '{desc}' had no public key");
-                        false
-                    },
-                    |public_key| out.line(public_key),
-                )
+                ("public key", public_key.as_deref().map(Cow::from), true)
             }
+        };
+        let Some(value) = value else {
+            out.missing(desc, what);
+            return false;
+        };
+        if one_line {
+            out.line(&value);
+        } else {
+            out.value(&value);
         }
+        true
     }
 
-    fn display_field(&self, desc: &str, field: &str, out: &mut Output) {
+    // Shows the value of `rbw get --field`. Fails when it is a TOTP secret
+    // that makes no code, as `rbw code` does.
+    fn display_field(
+        &self,
+        desc: &str,
+        field: &str,
+        out: &mut Output,
+    ) -> anyhow::Result<()> {
+        let asked = field;
         let field = field.to_lowercase();
         let field = field.as_str();
         match &self.data {
@@ -759,21 +751,14 @@ impl DecryptedCipher {
                 }
                 Ok(Field::Totp) => {
                     if let Some(totp) = totp {
-                        match rbw::totp::generate_totp(totp) {
-                            Ok(code) => {
-                                out.line(&code);
-                            }
-                            Err(e) => {
-                                crate::text::warn(e);
-                            }
-                        }
+                        out.line(&rbw::totp::generate_totp(totp)?);
                     }
                 }
                 Ok(Field::Uris) => {
                     if let Some(uris) = uris {
-                        let uri_strs: Vec<_> =
-                            uris.iter().map(|uri| uri.uri.as_str()).collect();
-                        out.lines(&uri_strs);
+                        for uri in uris {
+                            out.list_line(&uri.uri);
+                        }
                     }
                 }
                 Ok(Field::Password) => {
@@ -854,13 +839,10 @@ impl DecryptedCipher {
                     }
                 }
                 Ok(Field::Address) => {
-                    let strs: Vec<_> = [address1, address2, address3]
-                        .into_iter()
-                        .flatten()
-                        .map(String::as_str)
-                        .collect();
-                    if !strs.is_empty() {
-                        out.lines(&strs);
+                    for line in
+                        [address1, address2, address3].into_iter().flatten()
+                    {
+                        out.list_line(line);
                     }
                 }
                 Ok(Field::City) => {
@@ -947,6 +929,10 @@ impl DecryptedCipher {
                 _ => self.display_custom_field(desc, field, out),
             },
         }
+        if out.silent {
+            out.missing(desc, asked);
+        }
+        Ok(())
     }
 
     // The first custom field whose name holds `field`, which is in lower
@@ -1098,7 +1084,7 @@ impl DecryptedCipher {
                     if displayed {
                         out.print("");
                     }
-                    out.print_value(notes);
+                    out.value(notes);
                 }
             }
             DecryptedData::Card {
@@ -1115,11 +1101,10 @@ impl DecryptedCipher {
                 if let (Some(exp_month), Some(exp_year)) =
                     (exp_month, exp_year)
                 {
-                    out.print_field(
+                    displayed |= out.field(
                         "Expiration",
-                        &format!("{exp_month}/{exp_year}"),
+                        Some(&format!("{exp_month}/{exp_year}")),
                     );
-                    displayed = true;
                 }
                 displayed |= out.field("CVV", code.as_deref());
                 displayed |= out.field("Name", cardholder_name.as_deref());
@@ -1130,7 +1115,7 @@ impl DecryptedCipher {
                     if displayed {
                         out.print("");
                     }
-                    out.print_value(notes);
+                    out.value(notes);
                 }
             }
             DecryptedData::Identity {
@@ -1171,7 +1156,7 @@ impl DecryptedCipher {
                     if displayed {
                         out.print("");
                     }
-                    out.print_value(notes);
+                    out.value(notes);
                 }
             }
             DecryptedData::SecureNote => {
@@ -1194,7 +1179,7 @@ impl DecryptedCipher {
                     if displayed {
                         out.print("");
                     }
-                    out.print_value(notes);
+                    out.value(notes);
                 }
             }
         }
@@ -1227,7 +1212,7 @@ impl DecryptedCipher {
     }
 
     /// This implementation mirror the `fn display_fied` method on which field to list
-    fn display_fields_list(&self) {
+    fn display_fields_list(&self, out: &mut Output) {
         match &self.data {
             DecryptedData::Login {
                 username,
@@ -1237,16 +1222,16 @@ impl DecryptedCipher {
                 ..
             } => {
                 if username.is_some() {
-                    println!("{}", Field::Username);
+                    out.print(Field::Username);
                 }
                 if totp.is_some() {
-                    println!("{}", Field::Totp);
+                    out.print(Field::Totp);
                 }
                 if uris.is_some() {
-                    println!("{}", Field::Uris);
+                    out.print(Field::Uris);
                 }
                 if password.is_some() {
-                    println!("{}", Field::Password);
+                    out.print(Field::Password);
                 }
             }
             DecryptedData::Card {
@@ -1259,22 +1244,22 @@ impl DecryptedCipher {
                 ..
             } => {
                 if number.is_some() {
-                    println!("{}", Field::CardNumber);
+                    out.print(Field::CardNumber);
                 }
                 if exp_month.is_some() {
-                    println!("{}", Field::ExpMonth);
+                    out.print(Field::ExpMonth);
                 }
                 if exp_year.is_some() {
-                    println!("{}", Field::ExpYear);
+                    out.print(Field::ExpYear);
                 }
                 if code.is_some() {
-                    println!("{}", Field::Cvv);
+                    out.print(Field::Cvv);
                 }
                 if cardholder_name.is_some() {
-                    println!("{}", Field::Cardholder);
+                    out.print(Field::Cardholder);
                 }
                 if brand.is_some() {
-                    println!("{}", Field::Brand);
+                    out.print(Field::Brand);
                 }
             }
 
@@ -1303,42 +1288,42 @@ impl DecryptedCipher {
                     .any(|f| f.is_some())
                 {
                     // the display_field combines all these fields together.
-                    println!("name");
+                    out.print("name");
                 }
                 if email.is_some() {
-                    println!("{}", Field::Email);
+                    out.print(Field::Email);
                 }
                 if [address1, address2, address3].iter().any(|f| f.is_some())
                 {
                     // the display_field combines all these fields together.
-                    println!("address");
+                    out.print("address");
                 }
                 if city.is_some() {
-                    println!("{}", Field::City);
+                    out.print(Field::City);
                 }
                 if state.is_some() {
-                    println!("{}", Field::State);
+                    out.print(Field::State);
                 }
                 if postal_code.is_some() {
-                    println!("{}", Field::PostalCode);
+                    out.print(Field::PostalCode);
                 }
                 if country.is_some() {
-                    println!("{}", Field::Country);
+                    out.print(Field::Country);
                 }
                 if phone.is_some() {
-                    println!("{}", Field::Phone);
+                    out.print(Field::Phone);
                 }
                 if ssn.is_some() {
-                    println!("{}", Field::Ssn);
+                    out.print(Field::Ssn);
                 }
                 if license_number.is_some() {
-                    println!("{}", Field::License);
+                    out.print(Field::License);
                 }
                 if passport_number.is_some() {
-                    println!("{}", Field::Passport);
+                    out.print(Field::Passport);
                 }
                 if username.is_some() {
-                    println!("{}", Field::Username);
+                    out.print(Field::Username);
                 }
             }
 
@@ -1349,20 +1334,20 @@ impl DecryptedCipher {
                 ..
             } => {
                 if fingerprint.is_some() {
-                    println!("{}", Field::Fingerprint);
+                    out.print(Field::Fingerprint);
                 }
                 if public_key.is_some() {
-                    println!("{}", Field::PublicKey);
+                    out.print(Field::PublicKey);
                 }
             }
         }
 
         if self.notes.is_some() {
-            println!("{}", Field::Notes);
+            out.print(Field::Notes);
         }
         for f in &self.fields {
             if let Some(name) = &f.name {
-                println!("{}", list_field(name, stdout_is_terminal()));
+                out.list_line(name);
             }
         }
     }
@@ -1372,6 +1357,7 @@ impl DecryptedCipher {
         desc: &str,
         org: Option<String>,
         collections: Vec<String>,
+        out: &mut Output,
     ) -> anyhow::Result<()> {
         #[derive(serde::Serialize)]
         struct WithOrg<'a> {
@@ -1381,32 +1367,47 @@ impl DecryptedCipher {
             collections: Vec<String>,
         }
 
-        serde_json::to_writer_pretty(
-            std::io::stdout(),
-            &WithOrg {
-                cipher: self,
-                org,
-                collections,
-            },
-        )
+        serde_json::to_string_pretty(&WithOrg {
+            cipher: self,
+            org,
+            collections,
+        })
+        .map_err(std::io::Error::from)
+        .and_then(|json| out.try_print(&json))
         .with_context(|| {
             format!("failed to write entry '{}' to stdout", in_error(desc))
-        })?;
-        println!();
-
-        Ok(())
+        })
     }
 }
 
+// Says that an entry doesn't have a value. `desc` names the entry the person
+// asked for, which may have come back from a list in a pipe, so it can hold
+// control characters.
+fn had_no(desc: &str, what: &str, to_terminal: bool) -> String {
+    format!(
+        "entry for '{}' had no {}",
+        printable(desc, to_terminal),
+        printable(what, to_terminal)
+    )
+}
+
 // Where `rbw get`, `rbw code` and `rbw history` show what they found: stdout,
-// or the clipboard with --clipboard, which gets the exact value. Text printed
-// to a terminal is made printable, and one of several values with a line each
-// keeps to its line in a pipe too (see text.rs). `replaced` remembers whether
-// a value lost characters that way, for `finish`. Tests print to a buffer.
+// or the clipboard with --clipboard. Text printed to a terminal is made
+// printable, and one of several values with a line each keeps to its line in
+// a pipe too (see text.rs). The clipboard gets every value as it is, all of
+// them in one copy, which `finish` makes. `replaced` remembers whether a
+// value lost characters when it was printed, for `finish`. Tests print to a
+// buffer.
 struct Output<'a> {
     out: &'a mut dyn std::io::Write,
     to_terminal: bool,
-    clipboard: bool,
+    // with --clipboard, the lines to copy
+    copy: Option<String>,
+    // with --clipboard, the entry and the value that `missing` was told of,
+    // which is said once the copy is made
+    missing: Option<(String, String)>,
+    // nothing was shown yet, nor said to be missing
+    silent: bool,
     replaced: bool,
 }
 
@@ -1418,17 +1419,43 @@ impl<'a> Output<'a> {
     ) -> Self {
         Self {
             out,
-            to_terminal,
-            clipboard,
+            to_terminal: to_terminal && !clipboard,
+            copy: clipboard.then(String::new),
+            missing: None,
+            silent: true,
             replaced: false,
         }
     }
 
     // Prints a line the caller already made printable.
-    fn print(&mut self, line: &str) {
+    fn print(&mut self, line: impl std::fmt::Display) {
         // stdout closing early, as a pipe into `head` does, isn't an error
         // worth reporting
-        let _ = writeln!(self.out, "{line}");
+        let _ = self.try_print(line);
+    }
+
+    fn try_print(
+        &mut self,
+        line: impl std::fmt::Display,
+    ) -> std::io::Result<()> {
+        use std::fmt::Write as _;
+
+        self.silent = false;
+        if let Some(copy) = &mut self.copy {
+            return writeln!(copy, "{line}").map_err(std::io::Error::other);
+        }
+        writeln!(self.out, "{line}")
+    }
+
+    // Says that the entry doesn't have what was asked for. That is no
+    // failure, unless it leaves --clipboard with nothing to copy.
+    fn missing(&mut self, desc: &str, what: &str) {
+        self.silent = false;
+        if self.copy.is_some() {
+            self.missing = Some((desc.to_string(), what.to_string()));
+        } else {
+            crate::text::to_stderr(had_no(desc, what, stderr_is_terminal()));
+        }
     }
 
     // A value from the vault as the terminal will show it.
@@ -1444,71 +1471,42 @@ impl<'a> Output<'a> {
 
     // The same for one of several values that each have a line.
     fn shown_in_list<'t>(&mut self, value: &'t str) -> Cow<'t, str> {
+        if self.copy.is_some() {
+            return Cow::Borrowed(value);
+        }
         let shown = list_field(value, self.to_terminal);
         self.replaced |= matches!(shown, Cow::Owned(_));
         shown
     }
 
-    // Copies `value` with --clipboard, or else calls `print`. Returns whether
-    // something was shown or copied.
-    fn store_or(
-        &mut self,
-        value: &str,
-        print: impl FnOnce(&mut Self),
-    ) -> bool {
-        if self.clipboard {
-            match clipboard_store(value) {
-                Ok(()) => true,
-                Err(e) => {
-                    crate::text::warn(e);
-                    false
-                }
-            }
-        } else {
-            print(self);
-            true
-        }
-    }
-
     // A value that may span lines, such as a password or notes.
-    fn value(&mut self, value: &str) -> bool {
-        self.store_or(value, |out| out.print_value(value))
+    fn value(&mut self, value: &str) {
+        let shown = self.shown(value, false);
+        self.print(&shown);
     }
 
     // A field that holds one line, such as a username or a URI.
-    fn line(&mut self, value: &str) -> bool {
-        self.store_or(value, |out| {
-            let shown = out.shown(value, true);
-            out.print(&shown);
-        })
+    fn line(&mut self, value: &str) {
+        let shown = self.shown(value, true);
+        self.print(&shown);
     }
 
-    // Several one-line values, such as a login's URIs, one per line. The
-    // clipboard gets them on separate lines too.
-    fn lines(&mut self, values: &[&str]) -> bool {
-        self.store_or(&values.join("\n"), |out| {
-            for value in values {
-                let shown = out.shown_in_list(value);
-                out.print(&shown);
-            }
-        })
+    // One of several values that each have a line, such as a login's URIs.
+    fn list_line(&mut self, value: &str) {
+        let shown = self.shown_in_list(value);
+        self.print(&shown);
     }
 
     // One "name: value" line of `rbw get --full`, for a field that holds one
-    // line. With --clipboard, the clipboard gets the line as it is.
+    // line. Returns whether the entry has the field.
     fn field(&mut self, name: &str, value: Option<&str>) -> bool {
-        value.is_some_and(|value| {
-            self.store_or(&format!("{name}: {value}"), |out| {
-                out.print_field(name, value);
-            })
-        })
-    }
-
-    // Prints a "name: value" line, even with --clipboard.
-    fn print_field(&mut self, name: &str, value: &str) {
+        let Some(value) = value else {
+            return false;
+        };
         let name = printable(name, self.to_terminal);
         let value = self.shown(value, true);
-        self.print(&format!("{name}: {value}"));
+        self.print(format_args!("{name}: {value}"));
+        true
     }
 
     // One line of `rbw history`. An old password keeps to its line, or the
@@ -1516,21 +1514,47 @@ impl<'a> Output<'a> {
     fn history(&mut self, history: &DecryptedHistoryEntry) {
         let date = list_field(&history.last_used_date, self.to_terminal);
         let password = self.shown_in_list(&history.password);
-        self.print(&format!("{date}: {password}"));
+        self.print(format_args!("{date}: {password}"));
     }
 
-    // Prints a value that may span lines, even with --clipboard.
-    fn print_value(&mut self, value: &str) {
-        let shown = self.shown(value, false);
-        self.print(&shown);
+    // What --clipboard copies: what would be printed, without the last line
+    // break, which a password that is pasted must not end with. Having
+    // nothing to copy is an error: whoever pastes next would get what was on
+    // the clipboard before.
+    fn copied(&self) -> anyhow::Result<&str> {
+        self.copy
+            .as_deref()
+            .and_then(|copy| copy.strip_suffix('\n'))
+            .ok_or_else(|| {
+                let mut message = "there is nothing to copy".to_string();
+                if let Some((desc, what)) = &self.missing {
+                    let to_terminal = crate::text::errors_to_terminal();
+                    message = format!(
+                        "{message}: {}",
+                        had_no(desc, what, to_terminal)
+                    );
+                }
+                rbw::error::coded(rbw::protocol::ErrorCode::NotFound, message)
+            })
     }
 
-    // After the output: when a printed value had characters replaced, this
-    // says on stderr how to get the exact one. `how` names the way.
-    fn finish(self, how: &str) {
-        if self.replaced {
+    // After the output: makes the copy of --clipboard, or when a printed
+    // value had characters replaced, says on stderr how to get the exact
+    // one. `how` names the way.
+    fn finish(self, how: &str) -> anyhow::Result<()> {
+        if self.copy.is_some() {
+            clipboard_store(self.copied()?)?;
+            if let Some((desc, what)) = &self.missing {
+                crate::text::to_stderr(had_no(
+                    desc,
+                    what,
+                    stderr_is_terminal(),
+                ));
+            }
+        } else if self.replaced {
             crate::text::note_replaced(how, self.to_terminal);
         }
+        Ok(())
     }
 }
 
@@ -1780,8 +1804,19 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
             config.notifications_url = Some(value.to_string());
         }
         "client_cert_path" => {
-            config.client_cert_path =
-                Some(std::path::PathBuf::from(value.to_string()));
+            let file = Some(absolute(value)?);
+            // a file that doesn't work would fail every request
+            rbw::tls::Tls {
+                client_cert_path: file.clone(),
+                ..Default::default()
+            }
+            .client_config()?;
+            config.client_cert_path = file;
+        }
+        "ca_cert_path" => {
+            config.ca_cert_path = Some(absolute(value)?);
+            // a file that doesn't work would fail every request
+            config.tls().without_client_cert().client_config()?;
         }
         "lock_timeout" => {
             let timeout = value
@@ -1900,6 +1935,7 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         "ui_url" => config.ui_url = None,
         "notifications_url" => config.notifications_url = None,
         "client_cert_path" => config.client_cert_path = None,
+        "ca_cert_path" => config.ca_cert_path = None,
         "lock_timeout" => {
             config.lock_timeout = rbw::config::default_lock_timeout();
         }
@@ -1925,6 +1961,16 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
     }
     config.save()?;
     apply_config(key)
+}
+
+// The agent runs in another folder than the one that a path is relative to.
+fn absolute(path: &str) -> anyhow::Result<std::path::PathBuf> {
+    std::path::absolute(path).map_err(|e| {
+        rbw::error::coded(
+            rbw::protocol::ErrorCode::InvalidInput,
+            format!("invalid path: {e}"),
+        )
+    })
 }
 
 // `rbw config set extra_headers.NAME VALUE` sets one header.
@@ -2094,14 +2140,19 @@ pub fn get(
     let scope =
         crate::orgs::Scope::new(&db, &names, org, collection, ignore_case)?;
 
+    let mut stdout = std::io::stdout();
+    let mut out = Output::new(&mut stdout, stdout_is_terminal(), clipboard);
+
     if list_editable_fields {
         let entry =
             find_db_entry(&db, needle, user, folder, &scope, ignore_case)
                 .with_context(|| {
                     format!("couldn't find entry for '{}'", in_error(&desc))
                 })?;
-        print_editable_field_names(&entry)?;
-        return Ok(());
+        for name in editable_field_names(&entry)? {
+            out.list_line(&name);
+        }
+        return out.finish("use --clipboard or --raw");
     }
 
     let entry = find_db_entry(&db, needle, user, folder, &scope, ignore_case)
@@ -2134,28 +2185,22 @@ pub fn get(
         decrypted.require_short(&desc)?;
     }
     if list_fields {
-        decrypted.display_fields_list();
+        decrypted.display_fields_list(&mut out);
     } else if raw {
         decrypted.display_json(
             &desc,
             names.org_of(&entry),
             names.collections_of(&entry),
+            &mut out,
         )?;
+    } else if full {
+        decrypted.display_long(&desc, &mut out);
+    } else if let Some(field) = field {
+        decrypted.display_field(&desc, field, &mut out)?;
     } else {
-        let mut stdout = std::io::stdout();
-        let mut out =
-            Output::new(&mut stdout, stdout_is_terminal(), clipboard);
-        if full {
-            decrypted.display_long(&desc, &mut out);
-        } else if let Some(field) = field {
-            decrypted.display_field(&desc, field, &mut out);
-        } else {
-            decrypted.display_short(&desc, &mut out);
-        }
-        out.finish("use --clipboard or --raw");
+        decrypted.display_short(&desc, &mut out);
     }
-
-    Ok(())
+    out.finish("use --clipboard or --raw")
 }
 
 // One line of `rbw list` and the like: the fields, separated by tabs. The
@@ -2322,16 +2367,19 @@ pub fn code(
             let mut out =
                 Output::new(&mut stdout, stdout_is_terminal(), clipboard);
             out.line(&rbw::totp::generate_totp(&totp)?);
+            out.finish("use --clipboard")
         } else {
-            return Err(anyhow::anyhow!(
-                "entry does not contain a totp secret"
-            ));
+            Err(rbw::error::coded(
+                rbw::protocol::ErrorCode::NotFound,
+                "entry does not contain a totp secret",
+            ))
         }
     } else {
-        return Err(anyhow::anyhow!("not a login entry"));
+        Err(rbw::error::coded(
+            rbw::protocol::ErrorCode::NotFound,
+            "not a login entry",
+        ))
     }
-
-    Ok(())
 }
 
 // Runs everything left after the server accepted a write: the sync, and
@@ -3942,9 +3990,7 @@ pub fn history(
     for history in decrypted.history {
         out.history(&history);
     }
-    out.finish("use `rbw get --raw`");
-
-    Ok(())
+    out.finish("use `rbw get --raw`")
 }
 
 pub fn lock() -> anyhow::Result<()> {
@@ -4232,17 +4278,10 @@ fn version_or_quit() -> anyhow::Result<u32> {
     })
 }
 
-// Prints the field names `rbw edit --field` accepts for this entry. Field
+// The field names that `rbw edit --field` accepts for this entry. Field
 // values are deliberately not decrypted. Custom names are asked for in a
 // noninteractive request, so a closed reprompt entry leaves them out instead
 // of prompting; one opened with `rbw item unlock` lists them.
-fn print_editable_field_names(entry: &rbw::db::Entry) -> anyhow::Result<()> {
-    for name in editable_field_names(entry)? {
-        println!("{}", list_field(&name, stdout_is_terminal()));
-    }
-    Ok(())
-}
-
 fn editable_field_names(
     entry: &rbw::db::Entry,
 ) -> anyhow::Result<Vec<String>> {
@@ -6351,7 +6390,9 @@ mod test {
         for to_terminal in [false, true] {
             assert_eq!(
                 printed(to_terminal, |out| {
-                    out.lines(&uris);
+                    for uri in uris {
+                        out.list_line(uri);
+                    }
                 }),
                 (
                     "https://a.example?https://b.example\nhttps://c\n"
@@ -6585,18 +6626,141 @@ mod test {
                 "note",
                 field,
                 &mut Output::new(&mut out, false, false),
-            );
+            )
+            .unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), printed, "{field}");
+        }
+    }
+
+    // What --clipboard would copy of what `show` shows. Nothing is printed,
+    // whether there is something to copy or not.
+    fn copied(show: impl FnOnce(&mut Output)) -> anyhow::Result<String> {
+        let mut printed = vec![];
+        // a terminal changes nothing in what is copied
+        let mut out = Output::new(&mut printed, true, true);
+        show(&mut out);
+        assert!(!out.replaced);
+        let copied = out.copied().map(str::to_string);
+        assert_eq!(printed, b"");
+        copied
+    }
+
+    fn assert_nothing_to_copy(copied: anyhow::Result<String>, why: &str) {
+        let err = copied.unwrap_err();
+        assert_eq!(
+            rbw::error::code(&err),
+            rbw::protocol::ErrorCode::NotFound
+        );
+        assert_eq!(err.to_string(), why);
+    }
+
+    #[test]
+    fn the_clipboard_gets_all_of_the_output_in_one_copy() {
+        let login = shared_login("one\ntwo\r\n");
+        // the values as they are, also those that a terminal wouldn't get
+        assert_eq!(
+            copied(|out| {
+                login.display_long("name", out);
+            })
+            .unwrap(),
+            "one\ntwo\r\n\n\
+             Username: me\nPassword: hunter2\n\
+             URI: https://example.com/\u{202e}lmth.xedni\n\
+             pin\rPassword: 1234\tNotes: none\n\
+             \n\
+             first line\n\tsecond line"
+        );
+        assert_eq!(
+            copied(|out| login.display_fields_list(out)).unwrap(),
+            "username\nuris\npassword\nnotes\npin\rPassword"
+        );
+        let json = copied(|out| {
+            login.display_json("name", None, vec![], out).unwrap();
+        })
+        .unwrap();
+        assert!(json.ends_with('}'), "{json}");
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["data"]["password"], "one\ntwo\r\n");
+        // only the line break that rbw adds is left out
+        assert_eq!(
+            copied(|out| {
+                login.display_short("name", out);
+            })
+            .unwrap(),
+            "one\ntwo\r\n"
+        );
+    }
+
+    #[test]
+    fn copying_a_value_the_entry_does_not_have_fails() {
+        let mut login = shared_login("");
+        let field = |login: &DecryptedCipher, field: &str| {
+            copied(|out| login.display_field("name", field, out).unwrap())
+        };
+        // an empty value is one that it has
+        assert_eq!(field(&login, "password").unwrap(), "");
+        assert_nothing_to_copy(
+            field(&login, "Totp"),
+            "there is nothing to copy: entry for 'name' had no Totp",
+        );
+        assert_nothing_to_copy(
+            field(&login, "nonsense"),
+            "there is nothing to copy: entry for 'name' had no nonsense",
+        );
+
+        let DecryptedData::Login { password, .. } = &mut login.data else {
+            panic!("not a login");
+        };
+        *password = None;
+        assert_nothing_to_copy(
+            copied(|out| {
+                login.display_short("name", out);
+            }),
+            "there is nothing to copy: entry for 'name' had no password",
+        );
+        // --full has the rest
+        assert!(copied(|out| {
+            login.display_long("name", out);
+        })
+        .unwrap()
+        .starts_with("Username: me\n"));
+
+        let bare = DecryptedCipher {
+            data: DecryptedData::SecureNote,
+            fields: vec![],
+            notes: None,
+            ..login
+        };
+        assert_nothing_to_copy(
+            copied(|out| bare.display_fields_list(out)),
+            "there is nothing to copy",
+        );
+    }
+
+    #[test]
+    fn a_totp_secret_that_makes_no_code_fails_get_too() {
+        let mut login = shared_login("password");
+        let DecryptedData::Login { totp, .. } = &mut login.data else {
+            panic!("not a login");
+        };
+        *totp = Some("not base32!".to_string());
+        for clipboard in [false, true] {
+            let mut printed = vec![];
+            let mut out = Output::new(&mut printed, false, clipboard);
+            login.display_field("name", "totp", &mut out).unwrap_err();
+            assert_eq!(printed, b"");
         }
     }
 
     fn field_of(cipher: &DecryptedCipher, field: &str) -> String {
         let mut out = vec![];
-        cipher.display_field(
-            "entry",
-            field,
-            &mut Output::new(&mut out, false, false),
-        );
+        cipher
+            .display_field(
+                "entry",
+                field,
+                &mut Output::new(&mut out, false, false),
+            )
+            .unwrap();
         String::from_utf8(out).unwrap()
     }
 

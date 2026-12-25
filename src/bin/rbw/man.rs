@@ -189,16 +189,6 @@ fn verbatim(roff: &mut Roff, lines: &[&str]) {
 
 // Only what the README and docs/scripting.md say.
 fn examples(roff: &mut Roff) {
-    #[cfg(feature = "clipboard")]
-    let code = (
-        "Copy the current authenticator code of an entry to the clipboard:",
-        "rbw code github --clipboard",
-    );
-    #[cfg(not(feature = "clipboard"))]
-    let code = (
-        "Print the current authenticator code of an entry:",
-        "rbw code github",
-    );
     let examples: [(&str, &[&str]); 5] = [
         (
             "Set up the account and log in. base_url is only for a \
@@ -220,7 +210,11 @@ fn examples(roff: &mut Roff) {
             "Print the password of an entry, then its username:",
             &["rbw get github", "rbw get github --field username"],
         ),
-        (code.0, &[code.1]),
+        (
+            "Copy the current authenticator code of an entry to the \
+             clipboard:",
+            &["rbw code github --clipboard"],
+        ),
         (
             "In a script, read the master password from a file and keep \
              the session key that the last line of output prints. A later \

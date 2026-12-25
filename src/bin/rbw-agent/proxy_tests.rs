@@ -4,14 +4,14 @@
 // so each test runs `requests` below in a process of its own.
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite;
 
-// The certificate, with its key, of the test server at vault.invalid and
-// localhost. rbw also uses it as its client certificate.
-const CERT: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/tls/vault.pem");
 const BASE_URL: &str = "RBW_TEST_BASE_URL";
+// PEM files, for the settings of the same names
+const CA_CERT: &str = "RBW_TEST_CA_CERT";
+const CLIENT_CERT: &str = "RBW_TEST_CLIENT_CERT";
 const USER: &str = "proxy-user";
 // p@ss:word, as it goes into a URL
 const PASSWORD: &str = "p%40ss%3Aword";
@@ -38,31 +38,67 @@ async fn read_head(stream: &mut impl Stream) -> String {
 // A Bitwarden server, as far as `requests` goes. Over TLS, it wants the
 // client certificate, and would rather speak HTTP/2, which has no such
 // websockets.
-struct Server {
-    port: u16,
+pub struct Server {
+    pub port: u16,
     heads: Log,
+    // for each TLS connection, the name that the client asked for, and
+    // whether it showed a certificate
+    greeted: Greeted,
+}
+
+type Greeted = std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+
+// What a server over TLS does about the certificates of clients.
+#[derive(Clone, Copy)]
+pub enum ClientCert {
+    Ignored,
+    Asked,
+    Required,
 }
 
 impl Server {
     async fn start(tls: bool) -> Self {
+        Self::with_tls(tls.then(|| {
+            tls_config(
+                rustls::ServerConfig::builder(),
+                &VAULT,
+                ClientCert::Required,
+            )
+        }))
+        .await
+    }
+
+    pub async fn with_tls(tls: Option<rustls::ServerConfig>) -> Self {
         let listener =
             tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let heads = Log::default();
-        let tls = tls.then(|| tls_acceptor(true));
-        let log = heads.clone();
+        let greeted = Greeted::default();
+        let tls = tls.map(|tls| {
+            tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls))
+        });
+        let (log, greeted_log) = (heads.clone(), greeted.clone());
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let tls = tls.clone();
                 let log = log.clone();
+                let greeted = greeted_log.clone();
                 tokio::spawn(async move {
                     if let Some(tls) = tls {
-                        let stream = tls.accept(stream).await.unwrap();
+                        // unless the client refuses the certificate
+                        let Ok(stream) = tls.accept(stream).await else {
+                            return;
+                        };
+                        let (_, tls) = stream.get_ref();
                         assert_eq!(
-                            stream.get_ref().1.alpn_protocol(),
+                            tls.alpn_protocol(),
                             Some(&b"http/1.1"[..])
                         );
+                        greeted.lock().unwrap().push((
+                            tls.server_name().unwrap_or_default().to_string(),
+                            tls.peer_certificates().is_some(),
+                        ));
                         answer(stream, &log).await;
                     } else {
                         answer(stream, &log).await;
@@ -70,34 +106,132 @@ impl Server {
                 });
             }
         });
-        Self { port, heads }
+        Self {
+            port,
+            heads,
+            greeted,
+        }
     }
 }
 
-fn tls_acceptor(wants_client_cert: bool) -> tokio_rustls::TlsAcceptor {
-    use tokio_rustls::rustls::{
+// The certificates that the tests make for themselves: Apple's checks want a
+// server's to say that it is for one, and to last for 825 days at most.
+pub struct Certificate {
+    pub pem: String,
+    // with its key
+    pub identity: String,
+}
+
+pub static CA: std::sync::LazyLock<
+    rcgen::CertifiedIssuer<'_, rcgen::KeyPair>,
+> = std::sync::LazyLock::new(|| {
+    let mut ca = certificate_params(&[]);
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "rbw test authority");
+    let key = rcgen::KeyPair::generate().unwrap();
+    rcgen::CertifiedIssuer::self_signed(ca, key).unwrap()
+});
+// of the test server at these names, of other hosts that it sends rbw to, and
+// of rbw as its client
+static VAULT: std::sync::LazyLock<Certificate> =
+    std::sync::LazyLock::new(|| {
+        Certificate::new(
+            &[
+                "vault.invalid",
+                "localhost",
+                "storage.invalid",
+                "icons.invalid",
+            ],
+            Some(&CA),
+        )
+    });
+
+impl Certificate {
+    // signed by itself without a CA
+    pub fn new(
+        names: &[&str],
+        ca: Option<&rcgen::Issuer<'_, rcgen::KeyPair>>,
+    ) -> Self {
+        let mut params = certificate_params(names);
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = ca
+            .map_or_else(
+                || params.self_signed(&key),
+                |ca| params.signed_by(&key, ca),
+            )
+            .unwrap()
+            .pem();
+        let identity = format!("{pem}{}", key.serialize_pem());
+        Self { pem, identity }
+    }
+}
+
+fn certificate_params(names: &[&str]) -> rcgen::CertificateParams {
+    let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+    let mut params = rcgen::CertificateParams::new(names).unwrap();
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    params.not_before = (now - day).into();
+    params.not_after = (now + 30 * day).into();
+    params
+}
+
+// The start of the configuration of a server that takes only these groups for
+// the key exchange.
+pub fn tls_with_groups(
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+    rustls::ServerConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+}
+
+pub fn tls_config(
+    builder: rustls::ConfigBuilder<
+        rustls::ServerConfig,
+        rustls::WantsVerifier,
+    >,
+    certificate: &Certificate,
+    client_cert: ClientCert,
+) -> rustls::ServerConfig {
+    use rustls::{
         pki_types::{pem::PemObject as _, CertificateDer, PrivateKeyDer},
         server::WebPkiClientVerifier,
-        RootCertStore, ServerConfig,
     };
 
-    let cert = CertificateDer::from_pem_file(CERT).unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(cert.clone()).unwrap();
-    let client_certs = if wants_client_cert {
-        WebPkiClientVerifier::builder(roots.into()).build().unwrap()
-    } else {
-        WebPkiClientVerifier::no_client_auth()
+    let verifier = || {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CA.der().clone()).unwrap();
+        WebPkiClientVerifier::builder(roots.into())
     };
-    let mut config = ServerConfig::builder()
+    let client_certs = match client_cert {
+        ClientCert::Ignored => WebPkiClientVerifier::no_client_auth(),
+        ClientCert::Asked => {
+            verifier().allow_unauthenticated().build().unwrap()
+        }
+        ClientCert::Required => verifier().build().unwrap(),
+    };
+    let identity = certificate.identity.as_bytes();
+    let mut config = builder
         .with_client_cert_verifier(client_certs)
         .with_single_cert(
-            vec![cert],
-            PrivateKeyDer::from_pem_file(CERT).unwrap(),
+            vec![CertificateDer::from_pem_slice(identity).unwrap()],
+            PrivateKeyDer::from_pem_slice(identity).unwrap(),
         )
         .unwrap();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    std::sync::Arc::new(config).into()
+    config
 }
 
 async fn answer(mut stream: impl Stream, heads: &Log) {
@@ -124,15 +258,24 @@ async fn answer(mut stream: impl Stream, heads: &Log) {
         notify(stream).await;
         return;
     }
-    let body: &[u8] = if head.contains("/accounts/prelogin ") {
-        let length = header("content-length").unwrap().parse().unwrap();
+    if let Some(length) = header("content-length") {
+        let length = length.parse().unwrap();
         stream.read_exact(&mut vec![0; length]).await.unwrap();
-        br#"{"kdf":0,"kdfIterations":600000}"#
+    }
+    let (status, body): (_, &[u8]) = if head.contains("/accounts/prelogin ") {
+        ("200 OK", br#"{"kdf":0,"kdfIterations":600000}"#)
+    } else if head.starts_with("GET /icons/elsewhere.example/") {
+        ("302 Found\r\nLocation: https://icons.invalid/icon.png", b"")
+    } else if head.starts_with("GET /ciphers/") {
+        ("200 OK", br#"{"url":"https://storage.invalid/file"}"#)
+    } else if head.starts_with("PUT ") {
+        ("201 Created", b"")
     } else {
-        b"\x89PNG"
+        ("200 OK", b"\x89PNG")
     };
     let answer = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(answer.as_bytes()).await.unwrap();
@@ -177,8 +320,10 @@ async fn notify(stream: impl Stream) {
     while let Some(Ok(_)) = websocket.next().await {}
 }
 
-// An HTTP (with or without TLS), SOCKS4 and SOCKS5 proxy that asks for USER and PASSWORD if `login`, and
-// leads to the server whatever the address asked for, which it logs.
+// An HTTP, SOCKS4 and SOCKS5 proxy that asks for USER and PASSWORD if
+// `login`, and leads to the server whatever the address asked for, which it
+// logs. As an HTTP proxy, it also speaks TLS, and then wants the client
+// certificate and the post-quantum key exchange.
 struct Proxy {
     port: u16,
     asked: Log,
@@ -204,7 +349,14 @@ impl Proxy {
                         5 => socks5(stream, server, login, &log).await,
                         // the start of a TLS handshake
                         0x16 => {
-                            let tls = tls_acceptor(false);
+                            let tls = tls_config(
+                                tls_with_groups(&[X25519MLKEM768]),
+                                &VAULT,
+                                ClientCert::Required,
+                            );
+                            let tls = tokio_rustls::TlsAcceptor::from(
+                                std::sync::Arc::new(tls),
+                            );
                             let stream = tls.accept(stream).await.unwrap();
                             http(stream, server, login, &log).await;
                         }
@@ -360,19 +512,9 @@ async fn read_short(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
 #[test]
 #[ignore = "the other tests run it, with a proxy in the environment"]
 fn requests() {
-    let Ok(base_url) = std::env::var(BASE_URL) else {
+    let Some((base_url, client)) = client_from_env() else {
         return;
     };
-    let mut headers = axum::http::HeaderMap::new();
-    headers
-        .insert("X-Proxy-Token", axum::http::HeaderValue::from_static("abc"));
-    let client = rbw::api::Client::new(
-        &base_url,
-        &base_url,
-        &base_url,
-        Some(std::path::Path::new(CERT)),
-        headers,
-    );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     // the websocket first: the others show that it leaves them alone
     print_result(
@@ -393,6 +535,72 @@ fn requests() {
     );
 }
 
+// The same for the requests that go on to other hosts: the server at BASE_URL
+// sends them to icons.invalid and storage.invalid.
+#[test]
+#[ignore = "a test below runs it, with a proxy in the environment"]
+fn requests_to_other_hosts() {
+    let Some((base_url, client)) = client_from_env() else {
+        return;
+    };
+    print_result(
+        "icon",
+        client
+            .icon(&format!("{base_url}/icons"), "elsewhere.example")
+            .map_err(anyhow::Error::new),
+    );
+    let link = client.attachment_link("token", "cipher", "file").unwrap();
+    print_result(
+        "download",
+        match client.attachment_file(&link, 4, &mut vec![]) {
+            Ok(rbw::api::AttachmentFile::Written) => Ok(()),
+            Ok(rbw::api::AttachmentFile::LinkRefused(e)) | Err(e) => {
+                Err(e.into())
+            }
+        },
+    );
+    let upload = serde_json::from_value(serde_json::json!({
+        "attachmentId": "file",
+        "url": "https://storage.invalid/file",
+        "fileUploadType": 1,
+    }))
+    .unwrap();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(4).unwrap();
+    print_result(
+        "upload",
+        client
+            .upload_attachment(
+                "token",
+                "cipher",
+                &upload,
+                "2.x",
+                &file,
+                4,
+                &|| false,
+            )
+            .map_err(anyhow::Error::new),
+    );
+}
+
+fn client_from_env() -> Option<(String, rbw::api::Client)> {
+    let base_url = std::env::var(BASE_URL).ok()?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers
+        .insert("X-Proxy-Token", axum::http::HeaderValue::from_static("abc"));
+    let client = rbw::api::Client::new(
+        &base_url,
+        &base_url,
+        &base_url,
+        rbw::tls::Tls {
+            client_cert_path: std::env::var_os(CLIENT_CERT).map(Into::into),
+            ca_cert_path: std::env::var_os(CA_CERT).map(Into::into),
+        },
+        headers,
+    );
+    Some((base_url, client))
+}
+
 fn print_result<T: std::fmt::Debug>(kind: &str, result: anyhow::Result<T>) {
     match result {
         Ok(_) => println!("{kind}: ok"),
@@ -410,8 +618,7 @@ async fn first_notification(
         &format!("{base_url}/notifications"),
         "secret.jwt",
     )?;
-    let websocket = crate::notifications::Connector::new(client)
-        .await?
+    let websocket = crate::notifications::Connector::new(client)?
         .subscribe(url)
         .await?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -428,19 +635,51 @@ async fn first_notification(
 // Runs `requests` with these variables, and returns its output, which must
 // hold no credentials.
 async fn run_requests(base_url: &str, proxies: &[(&str, &str)]) -> String {
+    run_requests_trusting(Some(&CA.pem()), base_url, proxies).await
+}
+
+// The same, with the certificates in ca_cert_path.
+pub async fn run_requests_trusting(
+    ca_cert: Option<&str>,
+    base_url: &str,
+    env: &[(&str, &str)],
+) -> String {
+    run_test("requests", ca_cert, base_url, env).await
+}
+
+async fn run_test(
+    name: &str,
+    ca_cert: Option<&str>,
+    base_url: &str,
+    env: &[(&str, &str)],
+) -> String {
+    let dir = tempfile::tempdir().unwrap();
     let mut command =
         tokio::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", "proxy_tests::requests"])
+        .args(["--exact", &format!("proxy_tests::{name}")])
         .args(["--ignored", "--nocapture"]);
     for name in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"] {
         command.env_remove(name).env_remove(name.to_lowercase());
     }
+    // cargo sets these for what it runs
+    command
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR");
+    for (name, pem) in [
+        (CA_CERT, ca_cert),
+        (CLIENT_CERT, Some(VAULT.identity.as_str())),
+    ] {
+        if let Some(pem) = pem {
+            let file = dir.path().join(name);
+            std::fs::write(&file, pem).unwrap();
+            command.env(name, file);
+        }
+    }
     command
         .env(BASE_URL, base_url)
-        .env("SSL_CERT_FILE", CERT)
         .env("RUST_BACKTRACE", "0")
-        .envs(proxies.iter().copied())
+        .envs(env.iter().copied())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -461,9 +700,22 @@ async fn run_requests(base_url: &str, proxies: &[(&str, &str)]) -> String {
 }
 
 #[track_caller]
-fn assert_all_succeeded(output: &str) {
+pub fn assert_all_succeeded(output: &str) {
     for kind in ["websocket", "prelogin", "icon"] {
         assert!(output.contains(&format!("{kind}: ok\n")), "{output}");
+    }
+}
+
+// Each kind of request failed, for this reason.
+#[track_caller]
+pub fn assert_all_failed(output: &str, why: &str) {
+    for kind in ["websocket: ", "prelogin: ", "icon: "] {
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with(kind) && line.contains(why)),
+            "{output}"
+        );
     }
 }
 
@@ -561,6 +813,52 @@ async fn an_http_proxy_can_speak_tls() {
     }
 }
 
+// The client certificate says who its owner is: only the server gets it, and
+// a proxy on the way there, not the hosts that the server sends rbw to.
+#[tokio::test]
+async fn other_hosts_get_no_client_certificate() {
+    let server = Server::with_tls(Some(tls_config(
+        rustls::ServerConfig::builder(),
+        &VAULT,
+        ClientCert::Asked,
+    )))
+    .await;
+    let greeted = || std::mem::take(&mut *server.greeted.lock().unwrap());
+    let run = |proxy: String| async move {
+        run_test(
+            "requests_to_other_hosts",
+            Some(&CA.pem()),
+            "https://vault.invalid",
+            &[("HTTPS_PROXY", &proxy)],
+        )
+        .await
+    };
+    let proxy = Proxy::start(&server, false).await;
+    let output = run(format!("http://127.0.0.1:{}", proxy.port)).await;
+    for kind in ["icon", "download", "upload"] {
+        assert!(output.contains(&format!("{kind}: ok\n")), "{output}");
+    }
+    assert_eq!(
+        greeted(),
+        [
+            // the icon's redirect, the link and the file, and the upload
+            ("vault.invalid".to_string(), true),
+            ("icons.invalid".to_string(), false),
+            ("vault.invalid".to_string(), true),
+            ("storage.invalid".to_string(), false),
+            ("storage.invalid".to_string(), false),
+        ]
+    );
+
+    // so a proxy that requires one lets nothing through to them
+    let output = run(format!("https://localhost:{}", proxy.port)).await;
+    for kind in ["icon", "download", "upload"] {
+        assert!(!output.contains(&format!("{kind}: ok\n")), "{output}");
+        assert!(output.contains(&format!("{kind}: ")), "{output}");
+    }
+    assert_eq!(greeted(), vec![("vault.invalid".to_string(), true); 2]);
+}
+
 #[tokio::test]
 async fn a_socks5h_proxy_looks_up_the_name() {
     for (scheme, port) in [("https", 443), ("http", 80)] {
@@ -643,14 +941,7 @@ async fn nothing_goes_around_a_proxy_that_cant_be_used() {
     let base_url = format!("http://localhost:{}", server.port);
     let value = format!("socks6://{USER}:{PASSWORD}@127.0.0.1:1080");
     let output = run_requests(&base_url, &[("ALL_PROXY", &value)]).await;
-    for kind in ["websocket", "prelogin", "icon"] {
-        assert!(
-            output.lines().any(|line| {
-                line.starts_with(&format!("{kind}: ALL_PROXY doesn't"))
-            }),
-            "{output}"
-        );
-    }
+    assert_all_failed(&output, ": ALL_PROXY doesn't");
     assert!(server.heads.lock().unwrap().is_empty());
 
     // for a server that it is for
@@ -708,15 +999,7 @@ async fn a_proxy_that_refuses_fails_each_request_without_its_password() {
             )],
         )
         .await;
-        for kind in ["websocket", "prelogin", "icon"] {
-            assert!(
-                output
-                    .lines()
-                    .any(|line| line.starts_with(&format!("{kind}: "))
-                        && line.contains(why)),
-                "{output}"
-            );
-        }
+        assert_all_failed(&output, why);
     }
     assert!(server.heads.lock().unwrap().is_empty());
 

@@ -4,6 +4,8 @@ version = "1.24.0"
 authors = ["Jesse Luehrs <doy@tozt.net>", "rbw-ng contributors"]
 edition = "2021"
 rust-version = "1.88.0"
+# cargo update keeps to versions that build with that
+resolver = "3"
 
 description = "Unofficial Bitwarden CLI, a maintained continuation of rbw"
 repository = "https://github.com/TimotheFCN/rbw-ng"
@@ -23,6 +25,9 @@ name = "rbw"
 aes = "0.8.4"
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 anyhow = "1.0.100"
+arboard = { version = "3.6.1", default-features = false, features = [
+    "wayland-data-control",
+] }
 argon2 = "0.5.3"
 arrayvec = "0.7.6"
 axum = "0.8.8"
@@ -36,6 +41,7 @@ clap_complete = "4.5.62"
 clap = { version = "4.5.53", features = ["wrap_help", "derive"] }
 clap_complete_nushell = "4.5.10"
 clap_complete_fig = "4.5.2"
+clap_mangen = "0.3.4"
 coset = "0.4.2"
 daemonize = "0.5.0"
 directories = "6.0.0"
@@ -53,8 +59,6 @@ http-body = "1.0.1"
 # HTTP proxy (see notifications.rs)
 hyper-rustls = { version = "0.27.7", default-features = false, features = [
     "http1",
-    "native-tokio",
-    "ring",
     "tls12",
 ] }
 hyper-util = { version = "0.1.19", features = [
@@ -75,15 +79,24 @@ rand_8 = { package = "rand", version = "0.8.5" }
 rand = "0.9.2"
 regex = "1.12.2"
 region = "3.0.2"
-reqwest = { version = "0.12.28", default-features = false, features = [
+reqwest = { version = "0.13.5", default-features = false, features = [
     "blocking",
+    "form",
     "gzip",
     "json",
-    "rustls-tls-native-roots",
+    "query",
+    "rustls",
     "socks",
 ] }
 rmpv = "1.3.0"
 rsa = "0.9.9"
+# what reqwest and hyper-rustls connect with; src/tls.rs sets it up for both.
+# prefer-post-quantum offers X25519MLKEM768 first, rather than last
+rustls = { version = "0.23.46", default-features = false, features = [
+    "prefer-post-quantum",
+    "std",
+    "tls12",
+] }
 rustix = { version = "1.1.3", features = [
     "event",
     "fs",
@@ -120,10 +133,9 @@ urlencoding = "2.1.3"
 uuid = { version = "1.19.0", features = ["v4"] }
 zeroize = { version = "1.8.2", features = ["serde"] }
 
-arboard = { version = "3.6.1", default-features = false, features = [
-    "wayland-data-control",
-], optional = true }
-clap_mangen = "0.3.4"
+# on macOS, src/tls/macos.rs asks macOS itself
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rustls-platform-verifier = "0.7.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
@@ -142,20 +154,22 @@ objc2-local-authentication = { version = "0.3.2", default-features = false, feat
 security-framework = { version = "3.5.1", features = ["OSX_10_13"] }
 
 [dev-dependencies]
+# the certificates of the test servers. Apple's checks refuse long-lived
+# ones, so the tests make new ones each time
+rcgen = { version = "0.14.12", default-features = false, features = [
+    "aws_lc_rs",
+    "pem",
+] }
 # the accumulated XAES-256-GCM test vector of C2SP
 sha3 = "0.10.9"
 # the server of the tests with proxies; reqwest already uses it
-tokio-rustls = { version = "0.26.4", default-features = false, features = [
-    "ring",
-] }
+tokio-rustls = { version = "0.26.4", default-features = false }
 
 [features]
-default = ["clipboard"]
 # Security keys as the second step of a login. On Linux it links the
 # system's libudev, which the static release builds can't, so it is off by
 # default.
 fido2 = ["dep:authenticator"]
-clipboard = ["arboard"]
 
 [lints.clippy]
 cargo = { level = "warn", priority = -1 }

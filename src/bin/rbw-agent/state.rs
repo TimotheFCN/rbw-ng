@@ -363,7 +363,6 @@ pub struct State {
     // should all send their own environment over.
     pub last_environment: rbw::protocol::Environment,
 
-    #[cfg(feature = "clipboard")]
     pub clipboard: Option<arboard::Clipboard>,
 }
 
@@ -590,7 +589,6 @@ impl State {
             #[cfg(target_os = "macos")]
             biometric_unlock: None,
             last_environment: rbw::protocol::Environment::new(None, vec![]),
-            #[cfg(feature = "clipboard")]
             clipboard: None,
         }
     }

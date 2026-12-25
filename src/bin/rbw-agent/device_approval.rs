@@ -716,7 +716,7 @@ async fn approve(
         db.protected_key.is_some() && db.protected_private_key.is_some(),
         "missing cached vault keys; run rbw sync first"
     );
-    let client = api.device_approval_client(device_id.trim()).await?;
+    let client = api.device_approval_client(device_id.trim())?;
     let check_session = async |db: &rbw::db::Db| {
         let token =
             db.access_token.as_deref().context("missing access token")?;

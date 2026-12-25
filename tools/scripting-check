@@ -1445,6 +1445,17 @@ def reprompt_get(rbw, quiet, password, protected_id):
           rbw.run("get", "Bank", env=quiet).stdout == "bank-password\n")
     check("and so does rbw code",
           len(rbw.run("code", "Bank", env=quiet).stdout.strip()) == 6)
+    # its agent has no display, and so no clipboard, but for macOS's
+    if sys.platform != "darwin":
+        for args in (["get", "Bank"], ["get", "--field", "username", "Bank"],
+                     ["get", "--full", "Bank"], ["get", "--raw", "Bank"],
+                     ["get", "--list-fields", "Bank"],
+                     ["get", "--list-editable-fields", "Bank"], ["code", "Bank"]):
+            result = rbw.run(*args, "--clipboard", env=scripted, check=False)
+            check(f"rbw {' '.join(args)} --clipboard fails without a clipboard",
+                  result.returncode == 1 and result.stdout == ""
+                  and json.loads(result.stderr)["code"] == "unsupported",
+                  f"{result.stdout!r} {result.stderr!r}")
     rbw.run("lock")
     rbw.run("unlock", "--password-stdin", stdin=password, env=quiet)
 
@@ -1663,6 +1674,9 @@ def undecryptable_values(rbw, quiet, seal, create):
         "username": seal("reader"), "password": seal("fine"), "totp": garble("lost")})
     empty = create("Read empty password", login={"password": seal("")})
     missing = create("Read no password", login={"username": seal("reader")})
+    note = create("Read plain note", type=2, secureNote={"type": 0}, notes=seal("x"))
+    bad_code = create("Read bad code", login={
+        "password": seal("fine"), "totp": seal("not base32!")})
     rbw.run("sync", env=quiet)
     json_errors = {**quiet, "RBW_ERROR_FORMAT": "json"}
 
@@ -1696,6 +1710,28 @@ def undecryptable_values(rbw, quiet, seal, create):
     result = rbw.run("get", "Read no password", env=quiet)
     check("and an entry without one still prints nothing and succeeds",
           result.stdout == "" and "had no password" in result.stderr, result.stderr)
+    result = rbw.run("get", "Read no password", "--field", "notes", env=quiet)
+    check("and so does --field", result.stdout == "" and "had no notes" in result.stderr,
+          result.stderr)
+    for args, what in (((), "password"), (("--field", "notes"), "notes"),
+                       (("--field", "Nonsense"), "Nonsense")):
+        status, out, code, message = fails("get", "Read no password", *args, "--clipboard")
+        check(f"but get {' '.join(args)} --clipboard fails, as there is nothing to copy",
+              status == 1 and out == "" and code == "not_found"
+              and f"had no {what}" in message, message)
+    for name, entry in (("a login without a secret", "Read no password"),
+                        ("a note", note)):
+        for args in ((), ("--clipboard",)):
+            got = fails("code", entry, *args)
+            check(f"{' '.join(('code', *args))} of {name} fails, as there is no code",
+                  got[:3] == (1, "", "not_found"), str(got))
+    want = fails("code", "Read bad code")
+    check("code fails when the secret makes no code",
+          want[:3] == (1, "", "other"), str(want))
+    for args in (("get", "--field", "totp"), ("get", "--field", "totp", "--clipboard"),
+                 ("code", "--clipboard")):
+        got = fails(*args, "Read bad code")
+        check(f"and so does {' '.join(args)}", got[:3] == want[:3], str(got))
     listed = rbw.run("list", env=quiet).stdout.splitlines()
     check("list still lists them", "Read broken" in listed)
     result = rbw.run("get", "Read broken", "--field", "pin", env=quiet)
@@ -1715,7 +1751,7 @@ def undecryptable_values(rbw, quiet, seal, create):
     check("get --list-fields fails when a custom field's name doesn't decrypt",
           status == 1 and out == "" and "name of custom field 1" in message, message)
     check("which get NAME doesn't need", get("Read bad name") == "named\n")
-    return [broken, no_code, empty, missing, bad_name]
+    return [broken, no_code, empty, missing, note, bad_code, bad_name]
 
 
 def unreadable_folder(rbw, quiet, call, seal, create):
@@ -1843,11 +1879,13 @@ def faked_lines(rbw, quiet, seal, create):
     check("nor of search", found == line, repr(found))
     check("list --raw has the name as it is",
           name in [entry["name"] for entry in raw], str(raw))
-    fields = out("get", fake, "--list-fields")
-    check("a field's name can't make a line of --list-fields",
-          "pin?password\n" in fields and fields.count("password") == 2, repr(fields))
-    fields = out("get", fake, "--list-editable-fields")
-    check("nor of --list-editable-fields", "pin?password\n" in fields, repr(fields))
+    fields = rbw.run("get", fake, "--list-fields", env=quiet)
+    check("a field's name can't make a line of --list-fields, and a note says so",
+          "pin?password\n" in fields.stdout and fields.stdout.count("password") == 2
+          and "--raw for the exact value" in fields.stderr, str(fields))
+    fields = rbw.run("get", fake, "--list-editable-fields", env=quiet)
+    check("nor of --list-editable-fields", "pin?password\n" in fields.stdout
+          and "--raw for the exact value" in fields.stderr, str(fields))
     uris = rbw.run("get", fake, "--field", "uris", env=quiet)
     check("an address can't make a line among the others, and a note says so",
           uris.stdout == "https://a.example?https://b.example\nhttps://c.example\n"
@@ -1860,6 +1898,22 @@ def faked_lines(rbw, quiet, seal, create):
           out("get", fake) == password + "\n"
           and out("get", fake, "--field", "notes") == "a\n\tb\n"
           and out("get", fake, "--field", "pin") == "12\n\t34\n")
+    # JSON has the name as it is, although a terminal would act on the text
+    primary, secondary = os.openpty()
+    try:
+        subprocess.run(
+            [os.path.join(BIN, "rbw"), "get", name, "--field", "nonsense", "--clipboard"],
+            stderr=secondary, timeout=120,
+            env={**rbw.env, **quiet, "RBW_ERROR_FORMAT": "json"})
+        shown = os.read(primary, 65536).decode()
+    finally:
+        os.close(secondary)
+        os.close(primary)
+    # the last line, after any warnings; splitlines would cut the name too
+    error = json.loads(shown.strip().split("\n")[-1])
+    check("an error in JSON has a name as it is, on a terminal too",
+          error["code"] == "not_found" and f"'{name}' had no nonsense" in error["message"],
+          str(error))
     return [fake]
 
 
@@ -6623,6 +6677,92 @@ def redirects(server, password):
         shutil.rmtree(home, ignore_errors=True)
 
 
+def private_authority(server, password):
+    """A server whose certificate comes from a private authority, which rbw
+    and the agent trust with ca_cert_path only."""
+    if not plain_http(server, "ca_cert_path"):
+        return
+    import datetime
+    import ssl
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    def certificate(name, public_key, issuer, key, *extensions):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        builder = (x509.CertificateBuilder()
+                   .subject_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)]))
+                   .issuer_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, issuer)]))
+                   .public_key(public_key).serial_number(x509.random_serial_number())
+                   .not_valid_before(now - datetime.timedelta(days=1))
+                   .not_valid_after(now + datetime.timedelta(days=30)))
+        for extension in extensions:
+            builder = builder.add_extension(extension, critical=False)
+        return builder.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+
+    email = f"scripting-tls-{secrets.token_hex(4)}@example.com"
+    register(server, email, password)
+    home = tempfile.mkdtemp(prefix="rbw-scripting-")
+    quiet = {"RBW_NONINTERACTIVE": "1"}
+    front = Middleman(server)
+    authority_key, key = (ec.generate_private_key(ec.SECP256R1()) for _ in range(2))
+    authority = os.path.join(home, "authority.pem")
+    with open(authority, "wb") as f:
+        f.write(certificate("authority", authority_key.public_key(), "authority", authority_key,
+                            x509.BasicConstraints(ca=True, path_length=None)))
+    identity = os.path.join(home, "server.pem")
+    with open(identity, "wb") as f:
+        f.write(certificate("server", key.public_key(), "authority", authority_key,
+                            x509.SubjectAlternativeName([x509.DNSName("localhost")]),
+                            x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.SERVER_AUTH])))
+        f.write(key.private_bytes(serialization.Encoding.PEM,
+                                  serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption()))
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(identity)
+    front.http.socket = tls.wrap_socket(front.http.socket, server_side=True)
+    rbw = Rbw(home, f"https://localhost:{front.http.server_port}", email)
+    try:
+        error = rbw.error("login", "--password-stdin", stdin=password, env=quiet)
+        check("a certificate of an unknown authority is refused",
+              error["code"] == "network" and "certificate" in error["message"], str(error))
+        for key in ("ca_cert_path", "client_cert_path"):
+            for path in (os.path.join(home, "missing.pem"), os.path.join(home, "empty.pem")):
+                if "empty" in path:
+                    open(path, "w").close()
+                error = rbw.error("config", "set", key, path)
+                check(f"{key} refuses a file that is {os.path.basename(path)[:-4]}",
+                      error["code"] == "invalid_input" and path in error["message"], str(error))
+            check(f"{key} refuses an empty path",
+                  rbw.error("config", "set", key, "")["code"] == "invalid_input")
+            check("and stays as it was", rbw.json("config", "show")[key] is None)
+        error = rbw.error("config", "set", "client_cert_path", authority)
+        check("client_cert_path refuses a certificate without its key",
+              error["code"] == "invalid_input" and "private key" in error["message"], str(error))
+        # relative to the folder that rbw runs in, which isn't the agent's
+        relative = os.path.relpath(authority)
+        rbw.run("config", "set", "ca_cert_path", relative)
+        check("a relative ca_cert_path is kept as an absolute one",
+              os.path.samefile(rbw.json("config", "show")["ca_cert_path"], authority)
+              and os.path.isabs(rbw.json("config", "show")["ca_cert_path"]))
+        rbw.run("login", "--password-stdin", stdin=password, env=quiet)
+        check("with ca_cert_path, the agent trusts the authority",
+              rbw.json("status", "--json")["status"] != "unauthenticated")
+        rbw.run("unlock", "--password-stdin", stdin=password)
+        rbw.run("item", "create", stdin=json.dumps({"type": 2, "name": "x", "notes": "y"}))
+        check("and so does rbw", len(rbw.json("item", "list")) == 1)
+        rbw.run("config", "unset", "ca_cert_path")
+        check("a change of ca_cert_path stops the agent",
+              rbw.json("status", "--json")["status"] == "locked")
+        error = rbw.error("sync", env=quiet)
+        check("and without it, the authority is refused again",
+              error["code"] == "network" and "certificate" in error["message"], str(error))
+    finally:
+        rbw.stop()
+        front.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def agent_logs(home):
     """What the agents under this HOME logged."""
     logs = ""
@@ -6745,6 +6885,7 @@ def main():
         sync_errors(args.server, args.password)
         proxies(args.server, args.password)
         redirects(args.server, args.password)
+        private_authority(args.server, args.password)
         proxied_attachments(args.server, args.password)
         cold_start(args.server)
         if args.v2:
